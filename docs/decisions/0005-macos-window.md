@@ -91,4 +91,4 @@ The trial opened no window and built no application bundle.
   How does each macOS toolkit handle a table of that size? The first
   window draws with SwiftUI, and its lists have no measurement at that
   size. A measured shortfall moves a list to AppKit, and the model beneath
-  it stays as it is.
+  it stays unchanged.

@@ -333,10 +333,11 @@ command line.
 
 ## Limits
 
-- The Slint window runs on Linux alone. The macOS window has its build and
-  its tests as evidence, and no more: its layout, its menu bar, its
-  dialogs, and a screen reader's access have no inspection on a display
-  yet, and its lists have no measurement at 100,000 rows.
+- The Slint window runs on Linux alone.
+- The macOS window has its build and its tests as its only evidence. No
+  display has shown its layout, its menu bar, or its dialogs, and no
+  screen reader has read it. Its lists have no measurement at 100,000
+  rows.
 - The registry's records have no view yet. The window shows a store trim
   in the history and starts none.
 - The history reverses no move. An undo still needs the command line.

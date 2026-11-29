@@ -103,7 +103,7 @@ tasks:
     cmds:
       # The package links the library from `target`, so the build writes it there whatever
       # target directory the environment names. The generator stands behind a feature, and
-      # the window's library is built without it.
+      # this build leaves that feature out of the window's library.
       - cargo build --locked --release -p suds-macos --target-dir target
       - cargo run --locked -p suds-macos --features bindgen --target-dir target --bin uniffi-bindgen -- generate --library target/release/libsuds_macos.a --language swift --out-dir target/suds-macos/package
       - mkdir -p apps/macos/Sources/SudsBridge apps/macos/Sources/SudsBridgeFFI/include

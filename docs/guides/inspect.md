@@ -107,13 +107,26 @@ its default beneath the home directory otherwise.
 | `sccache.cache` | `SCCACHE_DIR` | `~/.cache/sccache` |
 | `ccache.cache` | `CCACHE_DIR` | `~/.cache/ccache` |
 | `vcpkg.binary-cache` | `VCPKG_DEFAULT_BINARY_CACHE` | `~/.cache/vcpkg/archives` |
+| `conan.cache` | `CONAN_HOME` | `~/.conan2` |
+| `uv.cache` | `UV_CACHE_DIR`, `XDG_CACHE_HOME` | `~/.cache/uv` |
+| `pip.cache` | `PIP_CACHE_DIR`, `XDG_CACHE_HOME` | `~/.cache/pip` |
+| `npm.cache` | `npm_config_cache` | `~/.npm` |
+| `bazel.output-bases` | `USER` | `~/.cache/bazel` |
 | `mise.installs` | `MISE_DATA_DIR` | `~/.local/share/mise/installs` |
 | `lima.machines` | `LIMA_HOME` | `~/.lima` |
 | `colima.machines` | `COLIMA_HOME` | `~/.colima` |
 
 On macOS, the cache directory is `~/Library/Caches`, pnpm's store lies in
 `~/Library/pnpm/store`, and sccache's cache lies in
-`~/Library/Caches/Mozilla.sccache`. A store is `present` when its directory
+`~/Library/Caches/Mozilla.sccache`. uv's cache stays beneath `~/.cache`
+on macOS, and pip's lies in `~/Library/Caches/pip`. Bazel keeps its output
+bases beneath `/private/var/tmp` on macOS, which the system owns, so the
+profile looks for them on Linux alone.
+
+Each of these stores proves its owner by an entry that its program writes:
+Conan 2's database `p/cache.sqlite3`, uv's `CACHEDIR.TAG` beside the lock
+`.lock`, pip's `http-v2`, npm's `_cacache`, and Bazel's `_bazel_$USER`. A
+store is `present` when its directory
 exists, `absent` when none exists, and `unrecognized` when a directory
 exists without the entry that its program writes there. A store is
 `unreadable` when Suds cannot examine its location, or when a symbolic link

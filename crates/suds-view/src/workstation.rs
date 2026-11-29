@@ -255,10 +255,12 @@ fn language(tool: Ecosystem) -> &'static str {
     match tool {
         Ecosystem::Cargo | Ecosystem::Sccache => "Rust",
         Ecosystem::Go => "Go",
-        Ecosystem::Node | Ecosystem::Pnpm => "JavaScript",
-        Ecosystem::Ccache | Ecosystem::Cmake | Ecosystem::Vcpkg => "C and C++",
-        // Mise installs the toolchains of each language, so it belongs to none of them.
-        Ecosystem::Mise => "Polyglot",
+        Ecosystem::Node | Ecosystem::Npm | Ecosystem::Pnpm => "JavaScript",
+        Ecosystem::Pip | Ecosystem::Uv => "Python",
+        Ecosystem::Ccache | Ecosystem::Cmake | Ecosystem::Conan | Ecosystem::Vcpkg => "C and C++",
+        // Mise installs the toolchains of each language, and Bazel builds
+        // each language, so neither belongs to one of them.
+        Ecosystem::Bazel | Ecosystem::Mise => "Polyglot",
         Ecosystem::Lima => "Virtual machines",
     }
 }

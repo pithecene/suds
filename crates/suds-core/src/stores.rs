@@ -58,6 +58,13 @@ impl Default for Budgets {
             // budget of that size would trim on every run and free nothing.
             ("ccache.cache", 10),
             ("mise.installs", 20),
+            // The trim keeps every package, so the store keeps the binaries
+            // of each dependency after it and needs more room than a cache
+            // that its trim empties.
+            ("conan.cache", 20),
+            ("uv.cache", 10),
+            ("pip.cache", 10),
+            ("npm.cache", 10),
             (DOCKER_IMAGES, 20),
             (DOCKER_BUILD_CACHE, 10),
             (DOCKER_ANONYMOUS_VOLUMES, 1),
@@ -93,6 +100,13 @@ pub struct Programs {
     pub ccache: PathBuf,
     pub mise: PathBuf,
     pub docker: PathBuf,
+    pub conan: PathBuf,
+    pub uv: PathBuf,
+    /// The program `pip`, not `python3 -m pip`: an interpreter on the search
+    /// path may lack the module, and the program stands where its
+    /// installation put it.
+    pub pip: PathBuf,
+    pub npm: PathBuf,
     /// The search path of a program that Suds found beyond the process's
     /// search path. Such a program may start another, as a launcher of
     /// pnpm starts Node, and that one stands beside it.
@@ -118,6 +132,10 @@ impl Default for Programs {
             ccache: PathBuf::from("ccache"),
             mise: PathBuf::from("mise"),
             docker: PathBuf::from("docker"),
+            conan: PathBuf::from("conan"),
+            uv: PathBuf::from("uv"),
+            pip: PathBuf::from("pip"),
+            npm: PathBuf::from("npm"),
             search: None,
         }
     }
@@ -196,6 +214,8 @@ impl Programs {
         let named = Programs::default();
         let (go, pnpm, ccache) = (find(named.go), find(named.pnpm), find(named.ccache));
         let (mise, docker) = (find(named.mise), find(named.docker));
+        let (conan, uv) = (find(named.conan), find(named.uv));
+        let (pip, npm) = (find(named.pip), find(named.npm));
         // A program beyond the search path runs with the known places on its own path.
         let places = searched
             .iter()
@@ -209,6 +229,10 @@ impl Programs {
                 ccache,
                 mise,
                 docker,
+                conan,
+                uv,
+                pip,
+                npm,
                 search: search.filter(|_| beyond),
             },
             unread,
@@ -368,6 +392,40 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
             "each tool version that no tracked configuration names",
         )
         .with("MISE_DATA_DIR", path?.parent()?),
+        // The build folders and the temporaries of a finished build serve no
+        // later one, and the packages that the next build reuses stay.
+        "conan.cache" => Trim::new(
+            &programs.conan,
+            vec![
+                word("cache"),
+                word("clean"),
+                word("*"),
+                word("--build"),
+                word("--temp"),
+            ],
+            "the build folders and the temporaries of every package, while its packages stay",
+        )
+        .with("CONAN_HOME", path?),
+        // Without `--force`, uv waits for each process that holds the cache,
+        // so the trim removes no entry that a running process reads.
+        "uv.cache" => Trim::new(
+            &programs.uv,
+            vec![word("cache"), word("prune")],
+            "each entry that uv no longer reaches, such as one that an older version wrote",
+        )
+        .with("UV_CACHE_DIR", path?),
+        "pip.cache" => Trim::new(
+            &programs.pip,
+            vec![word("cache"), word("purge")],
+            "every cached download and built wheel, which the next installation fetches or builds again",
+        )
+        .with("PIP_CACHE_DIR", path?),
+        "npm.cache" => Trim::new(
+            &programs.npm,
+            vec![word("cache"), word("clean"), word("--force")],
+            "every cached package, which the next installation downloads again",
+        )
+        .with("npm_config_cache", path?),
         DOCKER_BUILD_CACHE => Trim::new(
             &programs.docker,
             vec![

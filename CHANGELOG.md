@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **The caches of Conan, uv, pip, and npm hold to budgets**: `suds stores` measures `conan.cache`, `uv.cache`, `pip.cache`, and `npm.cache`, and a store beyond its budget takes its program's own trim: `conan cache clean "*" --build --temp`, `uv cache prune`, `pip cache purge`, or `npm cache clean --force`. Conan's trim removes build folders and temporaries and keeps the packages. Each store proves its owner by its program's layout, such as Conan 2's `p/cache.sqlite3`. The development profile also reports Bazel's output bases as `bazel.output-bases` on Linux, and Suds trims none, because Bazel offers no trim of them all. On one workstation Conan's cache held 209 GB, almost all of it build folders.
+
 ### Changed
 
 - **A paused scheduled run still measures**: while `pause.json` is active, `suds maintain` takes the same bounded observation slice as `suds maintain --observe` and records the pressure. It reclaims nothing, trims no store, and leaves the pause as written. Before this change a paused scheduled run returned the last recorded pressure and refreshed nothing. Only an explicit `suds maintain --observe` refreshed the reading, and a client that held work on a hard reading waited on one.

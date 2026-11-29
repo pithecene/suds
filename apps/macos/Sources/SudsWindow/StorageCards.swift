@@ -106,7 +106,8 @@ struct NoticeList: View {
     static let most: CGFloat = 360
 
     /// The height of the popover's list for a list that asks for `asked` points: its own
-    /// height up to the limit, and the limit past it.
+    /// height up to the limit, and the limit past it. The frame keeps one point before the
+    /// first measurement, because a list without height reports none.
     static func shown(asked: CGFloat) -> CGFloat {
         min(max(asked, 1), most)
     }

@@ -518,6 +518,9 @@ pub struct Session {
     found: Mutex<Vec<Found>>,
     wake: Box<dyn Wake>,
     environment: Environment,
+    /// How many acts this session started, which a test reads to count them.
+    #[cfg(test)]
+    started: std::sync::atomic::AtomicUsize,
 }
 
 impl Session {
@@ -529,6 +532,8 @@ impl Session {
             found: Mutex::new(Vec::new()),
             wake,
             environment,
+            #[cfg(test)]
+            started: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -560,6 +565,9 @@ impl Session {
         let changes = changes(model.take_changes());
         drop(model);
         if let Some(task) = task {
+            #[cfg(test)]
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let session = Arc::clone(self);
             std::thread::spawn(move || {
                 let found = perform(task, &session.environment);
@@ -877,6 +885,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -919,9 +928,9 @@ mod tests {
             .expect("the act ends and wakes the window");
     }
 
-    /// Whether no act is in progress: no wake arrives.
-    fn quiet(wakes: &Receiver<()>) -> bool {
-        wakes.recv_timeout(Duration::from_millis(200)).is_err()
+    /// How many acts `session` has started.
+    fn started(session: &Session) -> usize {
+        session.started.load(Ordering::SeqCst)
     }
 
     #[test]
@@ -943,26 +952,31 @@ mod tests {
         assert!(opened.page && session.journal().loading);
         // A second request finds the reading in progress and starts no second act.
         assert!(!session.clone().history().page);
+        assert_eq!(started(&session), 1);
 
         woken(&wakes);
-        // The result waits for the window's main thread, so the screen still loads.
+        // One result waits for the window's main thread, so the screen still loads.
+        assert_eq!(session.found().len(), 1);
         assert!(session.journal().loading);
         let first = session.deliver();
         assert!(first.journal && first.journal_rows);
         assert!(!session.journal().loading);
         assert!(session.journal().error.is_empty());
         assert!(session.journal_rows().is_empty());
-        // One act ran, so no second wake arrives and a second delivery installs nothing.
-        assert!(quiet(&wakes));
+        // One act ran, so nothing more waits and a second delivery installs nothing.
+        assert!(session.found().is_empty());
         let second = session.deliver();
         assert!(!second.journal && !second.journal_rows);
         // The result reached the session that asked, and no other.
-        assert!(quiet(&other_wakes));
+        assert_eq!(started(&other), 0);
+        assert!(other_wakes.try_recv().is_err());
         assert!(matches!(other.page(), Page::Storage));
         assert!(!other.deliver().journal);
         // The reading ended, so the session accepts the next request.
         assert!(session.clone().history().journal_rows);
+        assert_eq!(started(&session), 2);
         woken(&wakes);
+        assert_eq!(session.found().len(), 1);
     }
 
     #[test]
@@ -977,18 +991,18 @@ mod tests {
         assert!(session.plan().planning);
         assert!(session.deliver().plan);
         assert!(!session.plan().planning);
-        assert!(quiet(&wakes));
+        assert_eq!(started(&session), 1);
     }
 
     #[test]
     fn an_approval_without_a_plan_starts_no_run() {
-        let (_home, session, wakes) = session();
+        let (_home, session, _wakes) = session();
         // The first press asks about nothing, so the second approves nothing.
         session.plan_ask();
         assert!(!session.plan().confirming);
         session.clone().plan_apply();
         assert!(!session.plan().applying && !session.plan().has_outcome);
-        assert!(quiet(&wakes));
+        assert_eq!(started(&session), 0);
     }
 
     #[test]
@@ -1001,7 +1015,7 @@ mod tests {
         let closed = session.clone().plan_close();
         assert!(closed.page && matches!(session.page(), Page::Storage));
         assert!(!session.storage().loading);
-        assert!(quiet(&wakes));
+        assert_eq!(started(&session), 1);
         assert!(session.leave().may_close);
     }
 }

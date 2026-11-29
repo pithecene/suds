@@ -99,32 +99,40 @@ struct PressureCard: View {
 /// The notices of a whole reading, one for each line.
 private struct NoticeList: View {
     let notices: [String]
+    /// The height that the whole list asks for.
+    @State private var height: CGFloat = 0
+
+    /// The most that the popover shows before its list scrolls.
+    private static let most: CGFloat = 360
 
     var body: some View {
-        // A reading may hold a notice for each store that a trim failed on, so a long list
-        // scrolls and never grows past the screen.
-        ViewThatFits(in: .vertical) {
-            list
-            ScrollView {
-                list
-            }
-            .frame(height: 360)
+        // A reading may hold a notice for each store that a trim failed on. A short list
+        // keeps its own height, and a long one scrolls beneath the limit.
+        ScrollView {
+            list.background(
+                GeometryReader { geometry in
+                    Color.clear
+                        .onAppear { height = geometry.size.height }
+                        .onChange(of: geometry.size.height) { _, new in height = new }
+                }
+            )
         }
+        .frame(width: 460, height: min(max(height, 1), Self.most))
     }
 
     private var list: some View {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(notices.indices, id: \.self) { position in
-                    if position > 0 {
-                        Divider()
-                    }
-                    Text(notices[position])
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(notices.indices, id: \.self) { position in
+                if position > 0 {
+                    Divider()
                 }
+                Text(notices[position])
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(14)
-            .frame(width: 460, alignment: .leading)
+        }
+        .padding(14)
+        .frame(width: 460, alignment: .leading)
     }
 }
 

@@ -12,9 +12,16 @@ struct ProjectsCard: View {
 
     /// The least heights of the map and of the outline, and the legend's height, which are
     /// those of the Slint window.
-    private static let leastMap: CGFloat = 120
-    private static let leastOutline: CGFloat = 114
+    static let leastMap: CGFloat = 120
+    static let leastOutline: CGFloat = 114
     private static let legendHeight: CGFloat = 26
+
+    /// The map's height where the map and the outline share `free` points. Each keeps its
+    /// least height, and the map takes two fifths of what remains.
+    static func mapHeight(free: CGFloat) -> CGFloat {
+        let surplus = max(0, free - leastMap - leastOutline)
+        return leastMap + surplus * 2 / 5
+    }
 
     var body: some View {
         @Bindable var state = state
@@ -47,7 +54,7 @@ struct ProjectsCard: View {
                 // three as in the Slint window, and neither goes beneath its least height.
                 GeometryReader { geometry in
                     let free = max(0, geometry.size.height - Self.legendHeight - 1)
-                    let mapHeight = min(max(Self.leastMap, free * 2 / 5), max(Self.leastMap, free - Self.leastOutline))
+                    let mapHeight = Self.mapHeight(free: free)
                     VStack(spacing: 0) {
                         // The storage map: a rectangle's area is its size on disk.
                         StorageMap(hover: $hover)

@@ -2,6 +2,7 @@
 // builds a plan, and none opens a window. One test shows the reading of `docs/assets`, and one
 // reads the journal of an empty home, so a result crosses from Rust to this state.
 
+import AppKit
 import Foundation
 import SudsBridge
 import SwiftUI
@@ -10,6 +11,26 @@ import Testing
 @testable import SudsWindow
 
 // Two tests change the process's environment, so the suite runs one test at a time.
+/// Sets a variable of the process's environment, and returns what puts back its value or
+/// its absence.
+private func override(_ name: String, with value: String) -> () -> Void {
+    let before = ProcessInfo.processInfo.environment[name]
+    setenv(name, value, 1)
+    return {
+        if let before {
+            setenv(name, before, 1)
+        } else {
+            unsetenv(name)
+        }
+    }
+}
+
+/// A delegate that records what reaches it and answers a close request as told.
+@MainActor
+private final class Recorder: NSObject, NSWindowDelegate {
+    func windowDidResize(_ notification: Notification) {}
+}
+
 @MainActor
 @Suite(.serialized) struct WindowStateTests {
     @Test func aNewWindowShowsTheStorageAndHoldsNoReading() {
@@ -55,8 +76,8 @@ import Testing
             root.deleteLastPathComponent()
         }
         let reading = root.appendingPathComponent("docs/assets/reading.json").path
-        setenv("SUDS_SHOW_READING", reading, 1)
-        defer { unsetenv("SUDS_SHOW_READING") }
+        let restore = override("SUDS_SHOW_READING", with: reading)
+        defer { restore() }
 
         let state = WindowState()
         // A window that shows a named reading measures nothing.
@@ -76,12 +97,9 @@ import Testing
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("suds-window-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
-        let real = ProcessInfo.processInfo.environment["HOME"]
-        setenv("HOME", home.path, 1)
+        let restore = override("HOME", with: home.path)
         defer {
-            if let real {
-                setenv("HOME", real, 1)
-            }
+            restore()
             try? FileManager.default.removeItem(at: home)
         }
 
@@ -98,5 +116,43 @@ import Testing
         #expect(!state.journal.loading)
         #expect(state.journal.error.isEmpty)
         #expect(state.journalRows.isEmpty)
+    }
+
+    @Test func theModelsRefusalKeepsTheWindowOpenWhateverTheOtherDelegateSays() {
+        let closing = ClosingDelegate()
+        var asked = 0
+        closing.mayClose = { false }
+        #expect(!closing.decide { asked += 1; return true })
+        // A refusal ends the question, so the other delegate hears nothing of it.
+        #expect(asked == 0)
+
+        closing.mayClose = { true }
+        #expect(closing.decide { asked += 1; return true })
+        #expect(!closing.decide { asked += 1; return false })
+        #expect(asked == 2)
+    }
+
+    @Test func everyOtherMessageGoesToTheDelegateThatStoodThere() {
+        let closing = ClosingDelegate()
+        let resize = #selector(NSWindowDelegate.windowDidResize(_:))
+        // Alone, the closing delegate answers the close request and nothing else.
+        #expect(closing.responds(to: #selector(NSWindowDelegate.windowShouldClose(_:))))
+        #expect(!closing.responds(to: resize))
+        #expect(closing.forwardingTarget(for: resize) == nil)
+
+        let recorder = Recorder()
+        closing.wrap(recorder)
+        #expect(closing.responds(to: resize))
+        #expect(closing.forwardingTarget(for: resize) as AnyObject? === recorder)
+        #expect(!closing.responds(to: #selector(NSWindowDelegate.windowDidMove(_:))))
+    }
+
+    @Test func theMapAndTheOutlineShareTheSurplusTwoPartsToThree() {
+        let least = ProjectsCard.leastMap + ProjectsCard.leastOutline
+        // Beneath both least heights, each keeps its own.
+        #expect(ProjectsCard.mapHeight(free: least - 40) == ProjectsCard.leastMap)
+        #expect(ProjectsCard.mapHeight(free: least) == ProjectsCard.leastMap)
+        // Thirty points more give the map twelve and the outline eighteen.
+        #expect(ProjectsCard.mapHeight(free: least + 30) == ProjectsCard.leastMap + 12)
     }
 }

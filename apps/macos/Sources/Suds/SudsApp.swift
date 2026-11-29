@@ -32,41 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Stands before the delegate that SwiftUI gave the window. It asks the model whether the
-/// window may close, and passes every other message on, so SwiftUI's own delegate keeps
-/// its work.
-@MainActor
-final class ClosingDelegate: NSObject, NSWindowDelegate {
-    var state: WindowState?
-    /// AppKit calls a window's delegate on the main thread alone, which is where this
-    /// property changes too.
-    nonisolated(unsafe) weak var inner: NSWindowDelegate?
-
-    /// Takes the place of the window's delegate and keeps the one that stood there.
-    func stand(before window: NSWindow) {
-        if window.delegate === self {
-            return
-        }
-        inner = window.delegate
-        window.delegate = self
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if let state, !state.leave() {
-            return false
-        }
-        return inner?.windowShouldClose?(sender) ?? true
-    }
-
-    nonisolated override func responds(to selector: Selector!) -> Bool {
-        super.responds(to: selector) || (inner?.responds(to: selector) ?? false)
-    }
-
-    nonisolated override func forwardingTarget(for selector: Selector!) -> Any? {
-        inner
-    }
-}
-
 /// A view that tells its owner each time a window takes it.
 private final class AttachedView: NSView {
     var attached: ((NSWindow) -> Void)?
@@ -109,7 +74,7 @@ struct SudsApp: App {
                 .background(CloseGuard(closing: delegate.closing))
                 .task {
                     delegate.state = state
-                    delegate.closing.state = state
+                    delegate.closing.mayClose = { state.leave() }
                     state.quit = { NSApp.terminate(nil) }
                     state.open()
                 }

@@ -922,10 +922,10 @@ impl Model {
     pub fn plan_close(&mut self) -> bool {
         self.screen.page = Page::Storage;
         self.changed.page = true;
+        // A first press belongs to the plan that stood here, so it leaves with that plan, and
+        // the button's words go back with it.
+        self.plan_cancel();
         self.proposal = None;
-        // A first press belongs to the plan that stood here, so it leaves with that plan.
-        self.screen.plan.confirming = false;
-        self.changed.plan = true;
         self.ran
     }
 
@@ -961,9 +961,9 @@ impl Model {
         }
         (self.history, self.run) = (None, None);
         self.screen.page = Page::History;
-        // A first press belongs to the plan's page, so it does not survive a change of page.
-        self.screen.plan.confirming = false;
-        self.changed.plan = true;
+        // A first press belongs to the plan's page, so it does not survive a change of page,
+        // and the button's words go back with it.
+        self.plan_cancel();
         self.screen.journal = Journal {
             loading: true,
             ..Journal::default()
@@ -1386,9 +1386,13 @@ mod tests {
         assert!(model.plan());
         model.show_plan(Ok(proposed(&[7])));
         model.plan_ask();
+        let asked = model.screen().plan.action.clone();
         assert!(model.screen().plan.confirming);
         assert!(model.history());
         assert!(!model.screen().plan.confirming);
+        // The words of the button and of its prompt go back with the press.
+        assert_ne!(model.screen().plan.action, asked);
+        assert_eq!(model.screen().plan.prompt, crate::plan::prompt(false));
         assert!(model.approve().is_none());
     }
 }

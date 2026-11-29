@@ -1396,20 +1396,26 @@ mod tests {
         assert!(model.plan());
         model.show_plan(Ok(proposed(&[7])));
         let before = words(&model);
+        assert_eq!(before.2, crate::plan::prompt(false));
         model.plan_ask();
         assert!(model.screen().plan.confirming);
+        assert_eq!(model.screen().plan.prompt, crate::plan::prompt(true));
         assert!(model.history());
         assert!(!model.screen().plan.confirming);
         // The words of the button, of its label, and of its prompt go back with the press.
         assert_eq!(words(&model), before);
+        // The history keeps the plan, and still no press approves it from there.
+        assert!(model.approve().is_none());
 
         // Leaving the plan's view takes the press and its words back too.
         let mut model = Model::default();
         assert!(model.plan());
         model.show_plan(Ok(proposed(&[7])));
         let before = words(&model);
+        assert_eq!(before.2, crate::plan::prompt(false));
         model.plan_ask();
         assert_ne!(words(&model), before);
+        assert_eq!(model.screen().plan.prompt, crate::plan::prompt(true));
         model.plan_close();
         assert!(!model.screen().plan.confirming);
         assert_eq!(words(&model), before);

@@ -95,4 +95,5 @@ tasks:
       - swiftc -swift-version 6 -Xcc -fmodule-map-file=target/suds-macos/bindings/SudsBridgeFFI.modulemap -I target/suds-macos/bindings target/suds-macos/bindings/SudsBridge.swift apps/macos/smoke/main.swift -L target/debug -lsuds_macos -o target/suds-macos/smoke
       # The caller reads a journal, so each run gets a new, empty home and none of this
       # environment.
-      - home=$(mktemp -d) && env -i HOME="$home" target/suds-macos/smoke && rm -r "$home"
+      # The home goes whether the caller passes or fails, and the task keeps the caller's status.
+      - home=$(mktemp -d) || exit 1; env -i HOME="$home" target/suds-macos/smoke; status=$?; rm -r "$home"; exit $status

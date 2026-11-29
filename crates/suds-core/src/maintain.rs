@@ -81,6 +81,10 @@ pub struct Context<'a> {
     pub git: &'a Git,
     /// The time of the run, in seconds since the Unix epoch.
     pub now: i64,
+    /// Reads the capacity and the free bytes of the filesystem that holds
+    /// `path`, for the pressure. A run passes `pressure::filesystem`. A test
+    /// passes fixed figures, so its level does not follow the host's disk.
+    pub filesystem: fn(&Path) -> Option<(u64, u64)>,
 }
 
 /// Measures the development storage, records the pressure, and reclaims
@@ -532,11 +536,13 @@ fn maintain_inner(
         .collect();
     let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
     let available_before = Some(audited.available_bytes);
+    let filesystem_before = (context.filesystem)(first);
     let measurement = Measurement {
         usage_bytes: measured_usage,
         ceiling_bytes: audited.ceiling_bytes,
         enforced: audited.enforced,
-        filesystem_available_bytes: available_before,
+        filesystem_available_bytes: filesystem_before.map(|(_, available)| available),
+        filesystem_capacity_bytes: filesystem_before.map(|(capacity, _)| capacity),
         complete: full_scan_complete,
         now: initial_now,
     };
@@ -748,13 +754,15 @@ fn maintain_inner(
         let post_inspection = development::build_report(&post_scan, post_now);
         let post_audited = arena::audit(first, &others, settings.ceiling_bytes)?;
         let available_after = Some(post_audited.available_bytes);
+        let filesystem_after = (context.filesystem)(first);
         let post_complete =
             post_inspection.status == ReportStatus::Complete && post_scan.outcome.is_complete();
         let post_measurement = Measurement {
             usage_bytes: pressure::usage(&post_scan),
             ceiling_bytes: post_audited.ceiling_bytes,
             enforced: post_audited.enforced,
-            filesystem_available_bytes: available_after,
+            filesystem_available_bytes: filesystem_after.map(|(_, available)| available),
+            filesystem_capacity_bytes: filesystem_after.map(|(capacity, _)| capacity),
             complete: post_complete,
             now: post_now,
         };

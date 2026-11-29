@@ -118,6 +118,7 @@ impl Fixture {
             programs: &self.programs,
             git,
             now: LATER,
+            filesystem: half_full_filesystem,
         }
     }
 
@@ -228,6 +229,28 @@ fn linked_candidate<'a>(plan: &'a ReclaimPlan, checkout: &Path) -> (usize, &'a C
             candidate.subject == Subject::LinkedCheckout && candidate.path.as_path() == checkout
         })
         .unwrap()
+}
+
+/// A filesystem of 1000 GiB with 10 GiB free, beyond the hard share.
+fn nearly_full_filesystem(_: &Path) -> Option<(u64, u64)> {
+    Some((1000 * GIB, 10 * GIB))
+}
+
+#[test]
+fn a_full_filesystem_raises_the_level_while_the_arena_is_low() {
+    let fixture = Fixture::new();
+    let git = Git::default();
+    let context = Context {
+        filesystem: nearly_full_filesystem,
+        ..fixture.context(&git)
+    };
+    let report = maintain(&fixture.settings(false), &context).unwrap();
+    let reading = read_pressure(&fixture.directories.pressure()).unwrap();
+    assert_eq!(reading, report.pressure);
+    assert_eq!(reading.level, Level::Hard);
+    assert!(reading.usage_bytes < reading.ceiling_bytes);
+    assert_eq!(reading.filesystem_capacity_bytes, Some(1000 * GIB));
+    assert_eq!(reading.filesystem_available_bytes, Some(10 * GIB));
 }
 
 #[test]
@@ -732,6 +755,7 @@ fn lock_wait_does_not_backdate_initial_observation_or_bypass_transition() {
         ceiling_bytes: 1024 * 1024,
         enforced: false,
         filesystem_available_bytes: Some(10 * 1024 * 1024),
+        filesystem_capacity_bytes: None,
         complete: true,
     };
     fs::create_dir_all(&fixture.directories.state).unwrap();
@@ -761,4 +785,10 @@ fn lock_wait_does_not_backdate_initial_observation_or_bypass_transition() {
         Some("1970-01-01T00:26:40Z"),
         "recovery transition must start at the fresh post-lock observation"
     );
+}
+
+/// A filesystem of 1000 GiB with half free, so the pressure level follows
+/// the arena alone and not the host's disk.
+fn half_full_filesystem(_: &Path) -> Option<(u64, u64)> {
+    Some((1000 * GIB, 500 * GIB))
 }

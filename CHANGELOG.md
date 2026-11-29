@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Pressure follows the filesystem**: the pressure level is the higher of the arena's level against the ceiling and the filesystem's level, from the used share of the filesystem that holds the first root, at the same 80 and 95 percent thresholds. Each reading records the filesystem's size in `filesystem_capacity_bytes`, and a reading without it still parses. When the filesystem drives the level, `suds pressure` and `suds maintain` name it, as in `hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB); development storage 96.7 GiB of 250.0 GiB`. Before this change a disk at 100 percent read as `normal`, because the state that filled it lay outside the roots.
+
 ### Changed
 
 - **A paused scheduled run still measures**: while `pause.json` is active, `suds maintain` takes the same bounded observation slice as `suds maintain --observe` and records the pressure. It reclaims nothing, trims no store, and leaves the pause as written. Before this change a paused scheduled run returned the last recorded pressure and refreshed nothing. Only an explicit `suds maintain --observe` refreshed the reading, and a client that held work on a hard reading waited on one.

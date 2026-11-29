@@ -595,11 +595,31 @@ pub(crate) fn linked_repository(dir: &Path, git: &Path) -> Option<PathBuf> {
     repository.parent().map(Path::to_path_buf)
 }
 
+/// One part of a scan in progress, handed over once the scan will change its figures no
+/// more.
+#[derive(Debug, Clone, Copy)]
+pub enum Part<'a> {
+    Workspace(&'a Workspace),
+    Checkout(&'a Checkout),
+    Store(&'a Store),
+}
+
 /// Inspects each workspace for checkouts and then each store. The checkouts
 /// come first, so a file that a checkout shares with a store through a hard
 /// link counts toward the checkout, as `du` counts it there.
 pub fn inspect(workspaces: &[PathBuf], environment: &Environment) -> DevelopmentScan {
     inspect_with_budget(workspaces, environment, Budget::default())
+}
+
+/// Like [`inspect`], and hands `report` each workspace, checkout, and store as its figures
+/// become final, so a window can draw the measurement while it runs. The scan that it
+/// returns is the one that [`inspect`] returns.
+pub fn inspect_reporting(
+    workspaces: &[PathBuf],
+    environment: &Environment,
+    report: &mut dyn FnMut(Part<'_>),
+) -> DevelopmentScan {
+    inspect_from(workspaces, environment, Budget::default(), Some(report))
 }
 
 /// Result of a bounded inspection slice, including completed and remaining
@@ -635,6 +655,16 @@ pub fn inspect_with_budget(
     environment: &Environment,
     budget: Budget,
 ) -> DevelopmentScan {
+    inspect_from(workspaces, environment, budget, None)
+}
+
+/// The scan of [`inspect_with_budget`], with the listener of [`inspect_reporting`] or none.
+fn inspect_from(
+    workspaces: &[PathBuf],
+    environment: &Environment,
+    budget: Budget,
+    report: Option<&mut dyn FnMut(Part<'_>)>,
+) -> DevelopmentScan {
     let tracker = crate::budget::BudgetTracker::new(budget);
     let empty_checkouts = HashSet::new();
     let empty_stores = HashSet::new();
@@ -651,17 +681,20 @@ pub fn inspect_with_budget(
             prior_dedup: None,
             scan_entry_cap: None,
         },
+        report,
     )
     .scan
 }
 
 /// Inspects workspaces and stores sharing an existing `tracker`, resuming
-/// cursor state in `resume` with transactional cross-slice deduplication.
+/// cursor state in `resume` with transactional cross-slice deduplication. A `report` hears
+/// of each part as its figures become final.
 pub(crate) fn inspect_with_tracker(
     workspaces: &[PathBuf],
     environment: &Environment,
     tracker: Arc<crate::budget::BudgetTracker>,
     resume: SliceResume<'_>,
+    mut report: Option<&mut dyn FnMut(Part<'_>)>,
 ) -> InspectSlice {
     let SliceResume {
         skip_checkouts,
@@ -727,6 +760,9 @@ pub(crate) fn inspect_with_tracker(
                 workspace.measured = false;
             }
             results.push(workspace);
+            if let (Some(report), Some(last)) = (report.as_mut(), results.last()) {
+                report(Part::Workspace(last));
+            }
         }
         let complete = !scan.is_stopped()
             && deferred_before_ws == scan.directories_deferred()
@@ -811,6 +847,9 @@ pub(crate) fn inspect_with_tracker(
             remaining_pending.push(checkout.path.clone());
         }
         found.checkouts.push(checkout);
+        if let (Some(report), Some(last)) = (report.as_mut(), found.checkouts.last()) {
+            report(Part::Checkout(last));
+        }
         if scan.is_stopped() {
             break;
         }
@@ -890,6 +929,9 @@ pub(crate) fn inspect_with_tracker(
                 measure,
                 owner: None,
             });
+            if let (Some(report), Some(last)) = (report.as_mut(), found.stores.last()) {
+                report(Part::Store(last));
+            }
         }
     }
     let slice_capped = tracker.is_phase_capped();

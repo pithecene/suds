@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use suds_core::development::{
     CheckoutKind, DEVELOPMENT_SCHEMA, DevelopmentReport, DevelopmentScan, Ecosystem, Environment,
-    StoreClass, StoreStatus, build_report, inspect,
+    Part, StoreClass, StoreStatus, build_report, inspect, inspect_reporting,
 };
 use suds_core::model::ReportStatus;
 use tempfile::TempDir;
@@ -158,6 +158,33 @@ fn classifies_checkouts_and_their_build_state_by_layout() {
         .collect();
     assert_eq!(ecosystems, [Ecosystem::Cmake, Ecosystem::Cargo]);
     assert_eq!(scan.error_count, 0);
+}
+
+#[test]
+fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
+    let fixture = Fixture::new();
+    let mut parts = DevelopmentScan {
+        workspaces: Vec::new(),
+        checkouts: Vec::new(),
+        stores: Vec::new(),
+        ..fixture.scan()
+    };
+    let reported = inspect_reporting(
+        std::slice::from_ref(&fixture.workspace),
+        &fixture.environment(),
+        &mut |part| match part {
+            Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
+            Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
+            Part::Store(store) => parts.stores.push(store.clone()),
+        },
+    );
+    let whole = fixture.scan();
+    assert_eq!(reported, whole);
+    // Each part arrives with the figures that the whole scan states for it, in its order.
+    assert_eq!(parts.workspaces, whole.workspaces);
+    assert_eq!(parts.checkouts, whole.checkouts);
+    assert_eq!(parts.stores, whole.stores);
+    assert!(!parts.checkouts.is_empty() && !parts.stores.is_empty());
 }
 
 #[test]

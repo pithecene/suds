@@ -23,7 +23,7 @@ pub use format::{Zone, bytes};
 pub use group::{Grouping, StoreGroup, store_groups};
 pub use history::{History, Run, Step, history};
 pub use map::{Frame, LABEL, Map, Rect, Tile, map, squarify};
-pub use observe::{Observation, observe};
+pub use observe::{Observation, Progress, observe, observe_reporting};
 pub use project::{Project, projects};
 pub use reclaim::{Entry, IDLE_SECONDS, KeptGroup, Proposal, apply, propose};
 pub use saved::{last_reading, reading_at, save_reading};

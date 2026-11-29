@@ -111,6 +111,16 @@ file. A reading of another schema counts as none. A reading that Suds
 could not save or could not read adds a notice, and the saved reading
 opens with the notices of the entries that it left unread.
 
+The window also draws a measurement while it runs. The scan hands over
+each workspace, checkout, and store once its figures are final, and the
+window redraws the cards, the map, the outline, and the stores with the
+parts so far. The storage's card states that the window measures until the
+whole reading arrives. A reading in progress states a usage that only
+grows, so its level never falls below the level of the last whole
+reading. The measuring thread builds the next reading in progress only
+once the window has drawn the last one. The Slint window and the macOS
+window both draw these readings through `Model::show_partial`.
+
 An archive of a release for Linux holds the window as `bin/suds-desktop`,
 beside the script `share/suds/desktop/install.sh`. The script installs
 the archive's binary without an argument:

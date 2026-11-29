@@ -12,6 +12,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **A native window for macOS, built from source**: the Swift package in `apps/macos` draws the window of decision 0005 with SwiftUI and the system's own controls. It shows the pressure, the classes, the projects with their map and outline, the shared stores, the reclaim plan with its approval, and the history. It draws the same model as the Slint window, so each text and each rule stands once. `task macos:build` builds it and `task macos` runs it. No release holds it, and it has no application bundle yet.
+- **Both windows draw a measurement while it runs**: the Slint window and the macOS window redraw the storage's cards, the map, the outline, and the stores as the scan finishes each workspace, checkout, and store. A first measurement no longer leaves the window empty until it ends. The usage of a reading in progress only grows, so its level never falls below the level of the last whole reading. `suds-core` adds `inspect_reporting` for this, and `suds maintain` reports nothing.
 
 ### Changed
 

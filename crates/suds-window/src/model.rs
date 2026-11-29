@@ -12,8 +12,9 @@ use suds_core::development::Environment;
 use suds_core::reclaim::execute::ReclaimReport;
 use suds_core::reclaim::plan::ReclaimPlan;
 use suds_view::{
-    Checkout, Grouping, History, Observation, Project, Proposal, Sort, Upkeep, Workstation,
-    last_reading, map, observe, projects, reading_at, save_reading, store_groups, upkeep,
+    Checkout, Grouping, History, Observation, Progress, Project, Proposal, Sort, Upkeep,
+    Workstation, last_reading, map, observe_reporting, projects, reading_at, save_reading,
+    store_groups, upkeep,
 };
 
 use crate::items::{
@@ -195,7 +196,17 @@ pub struct Reading {
 /// Measures the workstation and reads the standing of the scheduled maintenance. A window
 /// calls this on a thread of its own.
 pub fn reading(environment: &Environment) -> Reading {
-    let reading = observe(environment, now());
+    reading_reporting(environment, &mut |_| {})
+}
+
+/// Like [`reading`], and hands `report` the measurement in progress each time the scan
+/// finishes a part. A window builds a view of it with `Progress::view` when it can draw one,
+/// and hands that view to [`Model::show_partial`] on its own thread.
+pub fn reading_reporting(
+    environment: &Environment,
+    report: &mut dyn FnMut(&mut Progress<'_>),
+) -> Reading {
+    let reading = observe_reporting(environment, now(), report);
     let upkeep = upkeep(environment, now());
     // The next window opens with this reading's figures, so the thread saves a whole one.
     let unsaved = match &reading {
@@ -582,6 +593,16 @@ impl Model {
     }
 
     /// Draws one reading, with the standing of the scheduled maintenance beside it.
+    /// Draws the parts that a measurement in progress has finished. The storage still states
+    /// that it measures, and its notices wait for the whole reading. A view that arrives after
+    /// its measurement ended changes nothing.
+    pub fn show_partial(&mut self, view: Workstation) {
+        if !self.measuring {
+            return;
+        }
+        self.draw(view);
+    }
+
     pub fn show(&mut self, reading: Reading) {
         self.measuring = false;
         self.screen.storage.loading = false;
@@ -1023,7 +1044,7 @@ mod tests {
     use suds_core::development::{Checkout, CheckoutKind, DevelopmentScan};
     use suds_core::model::Measure;
     use suds_core::stores::Budgets;
-    use suds_view::{Sort, workstation};
+    use suds_view::{Sort, Workstation, workstation};
 
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
@@ -1142,6 +1163,16 @@ mod tests {
 
     /// A model that shows a reading of the named checkouts, each with its size and its repository.
     fn showing(checkouts: &[(&str, u64, Option<&str>)]) -> Model {
+        let mut model = Model {
+            view: Some(view_of(checkouts)),
+            ..Model::default()
+        };
+        model.group("", Sort::Size);
+        model
+    }
+
+    /// A reading of the named checkouts, each with its size and its repository.
+    fn view_of(checkouts: &[(&str, u64, Option<&str>)]) -> Workstation {
         let scan = DevelopmentScan {
             workspaces: Vec::new(),
             checkouts: checkouts
@@ -1170,13 +1201,7 @@ mod tests {
             directories_deferred: 0,
             draining_workers: 0,
         };
-        let view = workstation(&scan, 0, None, &Ok(Default::default()), &Budgets::default());
-        let mut model = Model {
-            view: Some(view),
-            ..Model::default()
-        };
-        model.group("", Sort::Size);
-        model
+        workstation(&scan, 0, None, &Ok(Default::default()), &Budgets::default())
     }
 
     const READING: [(&str, u64, Option<&str>); 3] = [
@@ -1273,6 +1298,33 @@ mod tests {
         assert!(!model.measure());
         model.measuring = false;
         assert!(model.measure());
+    }
+
+    #[test]
+    fn a_measurement_draws_each_part_while_it_runs() {
+        let mut model = Model::default();
+        assert!(model.measure());
+        model.take_changes();
+        model.show_partial(view_of(&READING[..1]));
+        let changed = model.take_changes();
+        assert!(changed.storage && changed.outline && changed.map);
+        assert!(model.screen().storage.measured);
+        // The measurement still runs, so the storage still states that it loads.
+        assert!(model.screen().storage.loading);
+        assert_eq!(model.screen().outline.rows.len(), 1);
+        model.show_partial(view_of(&READING));
+        assert_eq!(model.screen().outline.rows.len(), 2);
+        // A second request still starts no second measurement.
+        assert!(!model.measure());
+    }
+
+    #[test]
+    fn a_part_that_arrives_after_its_measurement_changes_nothing() {
+        let mut model = Model::default();
+        model.show_partial(view_of(&READING));
+        assert!(!model.screen().storage.measured);
+        assert!(model.screen().outline.rows.is_empty());
+        assert!(!model.take_changes().storage);
     }
 
     #[test]

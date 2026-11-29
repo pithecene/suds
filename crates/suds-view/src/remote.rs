@@ -62,11 +62,10 @@ pub fn origin(repository: &Path) -> Option<String> {
     parse(&fs::read_to_string(repository.join(".git").join("config")).ok()?)
 }
 
-/// Gives each checkout the remote `origin` of its repository. Git keeps the
-/// remote in the main checkout's configuration, which the function reads once
-/// for each repository. A repository without that remote keeps none.
-pub fn fill(checkouts: &mut [Checkout]) {
-    let mut found: HashMap<String, Option<String>> = HashMap::new();
+/// Gives each checkout the remote `origin` of its repository, read once for each
+/// repository from its main checkout's configuration and kept in `found`. A
+/// measurement in progress keeps `found` for all its readings.
+pub fn fill_from(checkouts: &mut [Checkout], found: &mut HashMap<String, Option<String>>) {
     for checkout in checkouts {
         let repository = checkout.repository.as_ref().unwrap_or(&checkout.path);
         let origin = found

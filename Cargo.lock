@@ -4578,6 +4578,7 @@ dependencies = [
 name = "suds-macos"
 version = "0.1.10"
 dependencies = [
+ "serde_json",
  "suds-build",
  "suds-core",
  "suds-view",

@@ -8,6 +8,7 @@
 //! generated interface carries no Rust type of the model.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use suds_core::development::Environment;
@@ -481,16 +482,22 @@ enum Task {
 
 /// What a slow act found.
 enum Found {
+    /// The parts that a measurement in progress has finished.
+    Partial(model::Workstation),
     Reading(model::Reading),
     Plan(Result<Proposal, String>),
     Outcome(Result<ReclaimReport, String>),
     History(Result<History, String>),
 }
 
-/// Runs one act through the core. It touches no model.
-fn perform(task: Task, environment: &Environment) -> Found {
+/// Runs one act through the core. It touches no model, and a measurement hands each reading
+/// in progress to `session`.
+fn perform(task: Task, session: &Session) -> Found {
+    let environment = &session.environment;
     match task {
-        Task::Measure => Found::Reading(model::reading(environment)),
+        Task::Measure => Found::Reading(model::reading_reporting(environment, &mut |progress| {
+            session.offer(progress);
+        })),
         Task::Plan { tolerate } => {
             Found::Plan(suds_view::propose(environment, tolerate, model::now()))
         }
@@ -516,9 +523,15 @@ pub struct Session {
     found: Mutex<Vec<Found>>,
     wake: Box<dyn Wake>,
     environment: Environment,
+    /// Whether the window has drawn the last reading in progress. A measurement builds the next
+    /// one only then, so a scan that finishes parts faster than the window draws queues none.
+    drawn: AtomicBool,
     /// How many acts this session started, which a test reads to count them.
     #[cfg(test)]
     started: std::sync::atomic::AtomicUsize,
+    /// How many readings in progress this session drew, which a test reads to count them.
+    #[cfg(test)]
+    partials: std::sync::atomic::AtomicUsize,
 }
 
 impl Session {
@@ -530,8 +543,11 @@ impl Session {
             found: Mutex::new(Vec::new()),
             wake,
             environment,
+            drawn: AtomicBool::new(true),
             #[cfg(test)]
             started: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            partials: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -554,6 +570,17 @@ impl Session {
         changes(model.take_changes())
     }
 
+    /// Hands the window a view of the measurement in progress, unless the window has still to
+    /// draw the last one.
+    fn offer(&self, progress: &mut model::Progress<'_>) {
+        if !self.drawn.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let view = progress.view();
+        self.found().push(Found::Partial(view));
+        self.wake.wake();
+    }
+
     /// Hands a request for a slow act to the model, which accepts it or refuses it. For an
     /// accepted request, a thread of its own runs the act once, keeps the result, and wakes
     /// the window. The thread holds the session, so the result reaches no other one.
@@ -568,7 +595,7 @@ impl Session {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let session = Arc::clone(self);
             std::thread::spawn(move || {
-                let found = perform(task, &session.environment);
+                let found = perform(task, &session);
                 session.found().push(found);
                 session.wake.wake();
             });
@@ -600,16 +627,25 @@ impl Session {
     /// window shows. The session installs a result once, and a call without one changes nothing.
     pub fn deliver(&self) -> Changes {
         let found = std::mem::take(&mut *self.found());
-        self.event(|model| {
+        let changes = self.event(|model| {
             for found in found {
                 match found {
+                    Found::Partial(view) => {
+                        #[cfg(test)]
+                        self.partials.fetch_add(1, Ordering::SeqCst);
+                        model.show_partial(view);
+                    }
                     Found::Reading(reading) => model.show(reading),
                     Found::Plan(proposal) => model.show_plan(proposal),
                     Found::Outcome(report) => model.show_outcome(report),
                     Found::History(read) => model.show_history(read),
                 }
             }
-        })
+        });
+        // The window has now drawn each reading in progress that waited, so the measurement
+        // may build the next.
+        self.drawn.store(true, Ordering::Release);
+        changes
     }
 
     pub fn page(&self) -> Page {
@@ -883,12 +919,14 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use suds_core::development::Environment;
+    use suds_core::state::Directories;
     use suds_window as model;
     use tempfile::TempDir;
 
@@ -975,6 +1013,32 @@ mod tests {
         assert_eq!(started(&session), 2);
         woken(&wakes);
         assert_eq!(session.found().len(), 1);
+    }
+
+    #[test]
+    fn a_measurement_draws_its_parts_before_its_whole_reading() {
+        let (_home, session, wakes) = session();
+        // Settings that name one root, which holds one checkout.
+        let home = session.environment.home.clone().unwrap();
+        let root = home.join("workspace");
+        fs::create_dir_all(root.join("app/.git")).unwrap();
+        let settings = Directories::of(&session.environment).unwrap().settings();
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let roots = serde_json::json!({ "roots": [root] }).to_string();
+        fs::write(settings, roots).unwrap();
+
+        assert!(session.clone().measure().storage);
+        assert!(session.storage().loading);
+        // Each wake brings a reading in progress or the whole reading, and a delivery may take
+        // several, so the loop ends once the storage no longer loads.
+        while session.storage().loading {
+            woken(&wakes);
+            session.deliver();
+        }
+        assert!(session.partials.load(Ordering::SeqCst) >= 1);
+        assert!(session.storage().measured);
+        assert_eq!(session.outline().rows.len(), 1);
+        assert_eq!(started(&session), 1);
     }
 
     #[test]

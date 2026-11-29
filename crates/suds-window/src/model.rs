@@ -1370,6 +1370,16 @@ mod tests {
         assert!(model.approve().is_none());
     }
 
+    /// The words of the approval: the button's, its spoken label, and the prompt beside it.
+    fn words(model: &Model) -> (String, String, String) {
+        let plan = &model.screen().plan;
+        (
+            plan.action.clone(),
+            plan.action_label.clone(),
+            plan.prompt.clone(),
+        )
+    }
+
     #[test]
     fn the_approval_needs_the_plans_page_at_both_presses() {
         let mut model = Model::default();
@@ -1385,14 +1395,24 @@ mod tests {
         let mut model = Model::default();
         assert!(model.plan());
         model.show_plan(Ok(proposed(&[7])));
+        let before = words(&model);
         model.plan_ask();
-        let asked = model.screen().plan.action.clone();
         assert!(model.screen().plan.confirming);
         assert!(model.history());
         assert!(!model.screen().plan.confirming);
-        // The words of the button and of its prompt go back with the press.
-        assert_ne!(model.screen().plan.action, asked);
-        assert_eq!(model.screen().plan.prompt, crate::plan::prompt(false));
+        // The words of the button, of its label, and of its prompt go back with the press.
+        assert_eq!(words(&model), before);
+
+        // Leaving the plan's view takes the press and its words back too.
+        let mut model = Model::default();
+        assert!(model.plan());
+        model.show_plan(Ok(proposed(&[7])));
+        let before = words(&model);
+        model.plan_ask();
+        assert_ne!(words(&model), before);
+        model.plan_close();
+        assert!(!model.screen().plan.confirming);
+        assert_eq!(words(&model), before);
         assert!(model.approve().is_none());
     }
 }

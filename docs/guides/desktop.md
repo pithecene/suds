@@ -252,7 +252,7 @@ The command `task desktop:check` builds the window, runs the tests of `suds-desk
 `suds-view`, and `suds-window`, and lints each. CI runs the same task on Linux.
 The command `task macos:check` builds, tests, and lints `suds-macos`. It then
 generates the Swift interface, links `apps/macos/smoke/main.swift` against
-the Rust library, and runs that caller in an empty home. The caller reads
+the Rust library, and runs that caller in a new, empty home. The caller reads
 that home's journal, so it also checks the wake from Rust to Swift. CI runs
 the task on macOS.
 

@@ -4,13 +4,15 @@
 // home for it. Its one slow act reads that home's journal, so it measures nothing, builds
 // no plan, and reads nothing of this workstation.
 
-import Dispatch
+import Foundation
 
 /// A window that records each wake, which arrives on the thread of a slow act.
 final class Signal: Wake {
     let woken = DispatchSemaphore(value: 0)
 
     func wake() {
+        // A wake on the main thread would mean that the act ran there and held the window.
+        precondition(!Thread.isMainThread, "the act runs on a thread of its own")
         woken.signal()
     }
 }

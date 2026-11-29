@@ -64,8 +64,9 @@ A figure that the window shows belongs in `suds-view`.
 The crate `suds-window` exists so that the window has one behavior on each
 system. Decision [0005](../decisions/0005-macos-window.md) gives macOS a
 window of its own in Swift. The Slint window draws this crate's model, and
-the crate `suds-macos` hands the same model to Swift. The Swift window
-itself is not in the repository yet. An item's
+the crate `suds-macos` hands the same model to Swift. The Swift package in
+`apps/macos` draws it with SwiftUI: the library `SudsWindow` holds the
+views, and the executable `Suds` holds the application and its menus. An item's
 text, a selection's rule, and the order of a view's states belong in
 `suds-window`. Only an element's layout and its color belong in a window.
 
@@ -253,6 +254,13 @@ The command `task macos:check` builds, tests, and lints `suds-macos`. It then
 generates the Swift interface, links `apps/macos/smoke/main.swift` against
 the Rust library, and runs that caller. CI runs the task on macOS.
 
+The command `task macos:generate` builds the bridge's release library and
+writes its Swift interface into the package, where Git ignores it. The
+command `task macos:build` then builds the application, and `task
+macos:test` runs the package's tests against a real session of the model.
+Those tests ask for no slow act and open no window. The command `task
+macos` runs the application.
+
 A contributor without a free display can still see the window. An X server
 that draws to memory holds it, and ImageMagick saves the picture.
 
@@ -316,8 +324,10 @@ command line.
 
 ## Limits
 
-- The window runs on Linux alone. On macOS, the menu bar, the dialogs, and
-  a screen reader's access have no measurement.
+- The Slint window runs on Linux alone. The macOS window has its build and
+  its tests as evidence, and no more: its layout, its menu bar, its
+  dialogs, and a screen reader's access have no inspection on a display
+  yet, and its lists have no measurement at 100,000 rows.
 - The registry's records have no view yet. The window shows a store trim
   in the history and starts none.
 - The history reverses no move. An undo still needs the command line.
@@ -328,4 +338,5 @@ command line.
 - The window shows no inspection of a root and plans no move of a
   Downloads entry. The web-view application of decision 0001 held both
   and left the repository, and the command line serves both.
-- macOS has no window. Decision 0005 proposes one in Swift.
+- The macOS window builds from source alone. No release holds it, and it
+  has no application bundle, no icon, and no installer.

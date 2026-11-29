@@ -59,6 +59,10 @@ jobs:
         if: runner.os == 'macOS'
         run: task macos:check
 
+      - name: 🍎 Test the macOS Window
+        if: runner.os == 'macOS'
+        run: task macos:test
+
       # The release binary inspects a fixture that the job generates, never the runner's home directory.
       - name: 🔍 Inspect a Fixture
         shell: bash

@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A native window for macOS, built from source**: the Swift package in `apps/macos` draws the window of decision 0005 with SwiftUI and the system's own controls. It shows the pressure, the classes, the projects with their map and outline, the shared stores, the reclaim plan with its approval, and the history. It draws the same model as the Slint window, so each text and each rule stands once. `task macos:build` builds it and `task macos` runs it. No release holds it, and it has no application bundle yet.
+
 ### Changed
 
 - **A paused scheduled run still measures**: while `pause.json` is active, `suds maintain` takes the same bounded observation slice as `suds maintain --observe` and records the pressure. It reclaims nothing, trims no store, and leaves the pause as written. Before this change a paused scheduled run returned the last recorded pressure and refreshed nothing. Only an explicit `suds maintain --observe` refreshed the reading, and a client that held work on a hard reading waited on one.

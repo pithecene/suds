@@ -94,3 +94,33 @@ tasks:
       - cargo run --locked -p suds-macos --features bindgen --target-dir target --bin uniffi-bindgen -- generate --library target/debug/libsuds_macos.a --language swift --out-dir target/suds-macos/bindings
       - swiftc -swift-version 6 -Xcc -fmodule-map-file=target/suds-macos/bindings/SudsBridgeFFI.modulemap -I target/suds-macos/bindings target/suds-macos/bindings/SudsBridge.swift apps/macos/smoke/main.swift -L target/debug -lsuds_macos -o target/suds-macos/smoke
       - target/suds-macos/smoke
+
+  macos:generate:
+    desc: Build the bridge's release library and write its Swift interface into the macOS window's package
+    cmds:
+      # The package links the library from `target`, so the build writes it there whatever
+      # target directory the environment names.
+      - cargo build --locked --release -p suds-macos --features bindgen --target-dir target
+      - cargo run --locked --release -p suds-macos --features bindgen --target-dir target --bin uniffi-bindgen -- generate --library target/release/libsuds_macos.a --language swift --out-dir target/suds-macos/package
+      - mkdir -p apps/macos/Sources/SudsBridge apps/macos/Sources/SudsBridgeFFI/include
+      - cp target/suds-macos/package/SudsBridge.swift apps/macos/Sources/SudsBridge/SudsBridge.swift
+      - cp target/suds-macos/package/SudsBridgeFFI.h apps/macos/Sources/SudsBridgeFFI/include/SudsBridgeFFI.h
+      - cp target/suds-macos/package/SudsBridgeFFI.modulemap apps/macos/Sources/SudsBridgeFFI/include/module.modulemap
+
+  macos:build:
+    desc: Build the macOS window's release binary
+    cmds:
+      - task: macos:generate
+      - swift build --package-path apps/macos -c release -Xlinker -L{{.ROOT_DIR}}/target/release
+
+  macos:test:
+    desc: Run the tests of the macOS window, which open no window
+    cmds:
+      - task: macos:generate
+      - swift test --package-path apps/macos -Xlinker -L{{.ROOT_DIR}}/target/release {{.CLI_ARGS}}
+
+  macos:
+    desc: Run the macOS window on this workstation's development storage
+    cmds:
+      - task: macos:build
+      - apps/macos/.build/release/Suds

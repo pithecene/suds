@@ -3,8 +3,8 @@
 //! UniFFI generates the Swift interface of this crate, so the Swift window calls `suds-core`
 //! in process, as decision 0005 requires. The Swift window hands each event to a `Session`
 //! on its main thread and draws the parts of the screen that the session marks as changed.
-//! A slow act runs as `Work` on a thread of the window's own, and its result returns to the
-//! session on the main thread. Each type here is a record of plain values, because the
+//! The session runs a slow act on a thread of its own and wakes the window, which takes the
+//! result on its main thread. Each type here is a record of plain values, because the
 //! generated interface carries no Rust type of the model.
 
 use std::path::Path;
@@ -282,15 +282,6 @@ pub struct Changes {
     pub quit: bool,
 }
 
-/// What a request for a slow act changed, and the work of an accepted request. The window
-/// calls `run` on the work from a thread of its own, and then calls `finish` on the work
-/// from its main thread.
-#[derive(uniffi::Record)]
-pub struct Begun {
-    pub changes: Changes,
-    pub work: Option<Arc<Work>>,
-}
-
 /// Whether the window may close now, and what the question changed.
 #[derive(uniffi::Record)]
 pub struct Leave {
@@ -488,17 +479,6 @@ enum Task {
     History,
 }
 
-impl Task {
-    fn act(&self) -> model::Act {
-        match self {
-            Task::Measure => model::Act::Measure,
-            Task::Plan { .. } => model::Act::Plan,
-            Task::Apply(_) => model::Act::Run,
-            Task::History => model::Act::History,
-        }
-    }
-}
-
 /// What a slow act found.
 enum Found {
     Reading(model::Reading),
@@ -507,95 +487,61 @@ enum Found {
     History(Result<History, String>),
 }
 
-/// The work of one accepted request. It holds the session that accepted it and what that
-/// session approved, so its result reaches no other session and no later request replaces
-/// it. It runs once and its result is installed once.
-#[derive(uniffi::Object)]
-pub struct Work {
-    session: Arc<Session>,
-    task: Mutex<Option<Task>>,
-    found: Mutex<Option<Found>>,
-}
-
-impl Work {
-    fn task(&self) -> MutexGuard<'_, Option<Task>> {
-        self.task
-            .lock()
-            .expect("no act panics while it holds its task")
-    }
-
-    fn found(&self) -> MutexGuard<'_, Option<Found>> {
-        self.found
-            .lock()
-            .expect("no act panics while it holds its result")
-    }
-
-    /// Runs the act in `environment`. A second call runs nothing.
-    fn run_in(&self, environment: &Environment) {
-        let Some(task) = self.task().take() else {
-            return;
-        };
-        let found = match task {
-            Task::Measure => Found::Reading(model::reading(environment)),
-            Task::Plan { tolerate } => {
-                Found::Plan(suds_view::propose(environment, tolerate, model::now()))
-            }
-            Task::Apply(chosen) => {
-                Found::Outcome(suds_view::apply(environment, &chosen, model::now()))
-            }
-            Task::History => Found::History(suds_view::history(environment)),
-        };
-        *self.found() = Some(found);
-    }
-}
-
-#[uniffi::export]
-impl Work {
-    /// Runs the act through the core. It touches no model, so the window calls it from a
-    /// thread of its own. A second call runs nothing.
-    pub fn run(&self) {
-        self.run_in(&Environment::of_process());
-    }
-
-    /// Installs what the act found in the session that accepted the request, and returns
-    /// what it changed. The window calls it on its main thread, so a row's position always
-    /// names the row that the window shows. Work that has not run, and a second call,
-    /// install nothing.
-    pub fn finish(&self) -> Changes {
-        let found = self.found().take();
-        self.session.event(|model| match found {
-            Some(Found::Reading(reading)) => model.show(reading),
-            Some(Found::Plan(proposal)) => model.show_plan(proposal),
-            Some(Found::Outcome(report)) => model.show_outcome(report),
-            Some(Found::History(read)) => model.show_history(read),
-            None => {}
-        })
-    }
-}
-
-impl Drop for Work {
-    /// A window may drop work that it never ran. The session's guard would then refuse
-    /// each later request of that kind, so the model releases it.
-    fn drop(&mut self) {
-        let unrun = self.task().take();
-        if let Some(task) = unrun {
-            let mut model = self.session.model();
-            model.abandon(task.act());
+/// Runs one act through the core. It touches no model.
+fn perform(task: Task, environment: &Environment) -> Found {
+    match task {
+        Task::Measure => Found::Reading(model::reading(environment)),
+        Task::Plan { tolerate } => {
+            Found::Plan(suds_view::propose(environment, tolerate, model::now()))
         }
+        Task::Apply(chosen) => Found::Outcome(suds_view::apply(environment, &chosen, model::now())),
+        Task::History => Found::History(suds_view::history(environment)),
     }
+}
+
+/// What the session calls from the thread of a slow act once the act has a result. The
+/// window answers on its main thread with `Session::deliver`.
+#[uniffi::export(callback_interface)]
+pub trait Wake: Send + Sync {
+    fn wake(&self);
 }
 
 /// One window's model. The Swift window calls it from its main thread alone.
+///
+/// The session runs each accepted act on a thread of its own, as the Slint window does, and
+/// keeps the act's result until the window's main thread takes it. The window holds no
+/// handle on an act, so it can run none twice, drop none, and hand none to another session.
 #[derive(uniffi::Object)]
 pub struct Session {
     model: Mutex<model::Model>,
+    /// The results that wait for the window's main thread, in the order of their arrival.
+    found: Mutex<Vec<Found>>,
+    wake: Box<dyn Wake>,
+    environment: Environment,
 }
 
 impl Session {
+    fn with(environment: Environment, wake: Box<dyn Wake>) -> Arc<Self> {
+        let home = environment.home.as_ref();
+        let home = home.map(|home| home.to_string_lossy().into_owned());
+        Arc::new(Session {
+            model: Mutex::new(model::Model::new(home)),
+            found: Mutex::new(Vec::new()),
+            wake,
+            environment,
+        })
+    }
+
     fn model(&self) -> MutexGuard<'_, model::Model> {
         self.model
             .lock()
             .expect("no event panics while it holds the model")
+    }
+
+    fn found(&self) -> MutexGuard<'_, Vec<Found>> {
+        self.found
+            .lock()
+            .expect("no act panics while it holds the results")
     }
 
     /// Hands one event to the model and returns what it changed.
@@ -605,34 +551,33 @@ impl Session {
         changes(model.take_changes())
     }
 
-    /// Hands a request for a slow act to the model, which accepts it or refuses it. The
-    /// work of an accepted request holds this session.
-    fn begin(self: &Arc<Self>, begin: impl FnOnce(&mut model::Model) -> Option<Task>) -> Begun {
+    /// Hands a request for a slow act to the model, which accepts it or refuses it. For an
+    /// accepted request, a thread of its own runs the act once, keeps the result, and wakes
+    /// the window. The thread holds the session, so the result reaches no other one.
+    fn begin(self: &Arc<Self>, begin: impl FnOnce(&mut model::Model) -> Option<Task>) -> Changes {
         let mut model = self.model();
         let task = begin(&mut model);
         let changes = changes(model.take_changes());
         drop(model);
-        let work = task.map(|task| {
-            Arc::new(Work {
-                session: Arc::clone(self),
-                task: Mutex::new(Some(task)),
-                found: Mutex::new(None),
-            })
-        });
-        Begun { changes, work }
+        if let Some(task) = task {
+            let session = Arc::clone(self);
+            std::thread::spawn(move || {
+                let found = perform(task, &session.environment);
+                session.found().push(found);
+                session.wake.wake();
+            });
+        }
+        changes
     }
 }
 
 #[uniffi::export]
 impl Session {
-    /// A session of a window that writes the process's home directory as a tilde.
+    /// A session of a window in the process's own environment. The session calls `wake`
+    /// from another thread each time a slow act has a result.
     #[uniffi::constructor]
-    pub fn new() -> Arc<Self> {
-        let home = Environment::of_process().home;
-        let home = home.map(|home| home.to_string_lossy().into_owned());
-        Arc::new(Session {
-            model: Mutex::new(model::Model::new(home)),
-        })
+    pub fn new(wake: Box<dyn Wake>) -> Arc<Self> {
+        Session::with(Environment::of_process(), wake)
     }
 
     /// Opens the window with a saved reading: the one of the file that the environment
@@ -640,7 +585,24 @@ impl Session {
     pub fn open(&self) -> Changes {
         self.event(|model| match std::env::var_os(SHOWN) {
             Some(path) => model.open_named(Path::new(&path)),
-            None => model.open_last(&Environment::of_process()),
+            None => model.open_last(&self.environment),
+        })
+    }
+
+    /// Installs each result that waits, and returns what they changed. The window calls it
+    /// on its main thread after a wake, so a row's position always names the row that the
+    /// window shows. A result is installed once, and a call without one changes nothing.
+    pub fn deliver(&self) -> Changes {
+        let found = std::mem::take(&mut *self.found());
+        self.event(|model| {
+            for found in found {
+                match found {
+                    Found::Reading(reading) => model.show(reading),
+                    Found::Plan(proposal) => model.show_plan(proposal),
+                    Found::Outcome(report) => model.show_outcome(report),
+                    Found::History(read) => model.show_history(read),
+                }
+            }
         })
     }
 
@@ -779,7 +741,7 @@ impl Session {
 
     /// Asks for a measurement. A measurement in progress, and a window that shows a named
     /// reading, accept none.
-    pub fn measure(self: Arc<Self>) -> Begun {
+    pub fn measure(self: Arc<Self>) -> Changes {
         self.begin(|model| model.measure().then_some(Task::Measure))
     }
 
@@ -837,7 +799,7 @@ impl Session {
     /// Opens the plan's view and asks for a plan, which changes nothing on the disk. With
     /// `tolerate`, the plan proceeds although the system hides processes. A plan or a run in
     /// progress accepts none.
-    pub fn plan_reclaim(self: Arc<Self>, tolerate: bool) -> Begun {
+    pub fn plan_reclaim(self: Arc<Self>, tolerate: bool) -> Changes {
         self.begin(|model| model.plan().then_some(Task::Plan { tolerate }))
     }
 
@@ -866,15 +828,15 @@ impl Session {
     }
 
     /// Records a person's approval of the marked part of the plan, after the window asked
-    /// once more. The work holds that part, and its run applies it through the core, which
-    /// writes the journal. A request without the first press, and one during a run, start none.
-    pub fn plan_apply(self: Arc<Self>) -> Begun {
+    /// once more. The run applies that part through the core, which writes the journal. A
+    /// request without the first press, and one during a run, start none.
+    pub fn plan_apply(self: Arc<Self>) -> Changes {
         self.begin(|model| model.approve().map(Task::Apply))
     }
 
-    /// Leaves the plan's view. A run made the storage's figures stale, so the result then
-    /// holds the work of a new measurement, where the model accepts one.
-    pub fn plan_close(self: Arc<Self>) -> Begun {
+    /// Leaves the plan's view. A run made the storage's figures stale, so the session then
+    /// measures again, where the model accepts a measurement.
+    pub fn plan_close(self: Arc<Self>) -> Changes {
         self.begin(|model| {
             let stale = model.plan_close();
             (stale && model.measure()).then_some(Task::Measure)
@@ -893,7 +855,7 @@ impl Session {
 
     /// Opens the history and asks for a reading of the journal. A reading in progress
     /// accepts none.
-    pub fn history(self: Arc<Self>) -> Begun {
+    pub fn history(self: Arc<Self>) -> Changes {
         self.begin(|model| model.history().then_some(Task::History))
     }
 
@@ -915,11 +877,52 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use suds_core::development::Environment;
     use suds_window as model;
+    use tempfile::TempDir;
 
-    use super::{Page, Reveal, Session, changes};
+    use super::{Page, Reveal, Session, Wake, changes};
+
+    /// A window that counts each wake.
+    struct Signal(Mutex<Sender<()>>);
+
+    impl Wake for Signal {
+        fn wake(&self) {
+            let sender = self
+                .0
+                .lock()
+                .expect("no wake panics while it holds the sender");
+            sender.send(()).expect("the test still listens");
+        }
+    }
+
+    /// A session in a home of its own, so no act reads this workstation, with its wakes.
+    fn session() -> (TempDir, Arc<Session>, Receiver<()>) {
+        let home = TempDir::new().unwrap();
+        let environment = Environment {
+            home: Some(home.path().canonicalize().unwrap()),
+            variables: HashMap::new(),
+        };
+        let (sender, wakes) = channel();
+        let session = Session::with(environment, Box::new(Signal(Mutex::new(sender))));
+        (home, session, wakes)
+    }
+
+    /// Waits for the wake of the one act in progress.
+    fn woken(wakes: &Receiver<()>) {
+        wakes
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the act ends and wakes the window");
+    }
+
+    /// Whether no act is in progress: no wake arrives.
+    fn quiet(wakes: &Receiver<()>) -> bool {
+        wakes.recv_timeout(Duration::from_millis(200)).is_err()
+    }
 
     #[test]
     fn the_changes_carry_each_mark_and_the_row_to_reveal() {
@@ -933,89 +936,72 @@ mod tests {
     }
 
     #[test]
-    fn a_second_request_gets_no_work_while_the_first_is_in_progress() {
-        let session = Session::new();
-        let first = session.clone().plan_reclaim(false);
-        assert!(first.work.is_some() && first.changes.page);
-        assert!(matches!(session.page(), Page::Plan));
-        assert!(session.plan().planning);
-        assert!(session.clone().plan_reclaim(false).work.is_none());
-    }
+    fn an_accepted_request_runs_one_act_and_installs_one_result() {
+        let (_home, session, wakes) = session();
+        let (_other_home, other, other_wakes) = self::session();
+        let opened = session.clone().history();
+        assert!(opened.page && session.journal().loading);
+        // A second request finds the reading in progress and starts no second act.
+        assert!(!session.clone().history().page);
 
-    #[test]
-    fn work_that_has_not_run_installs_nothing() {
-        let session = Session::new();
-        let begun = session.clone().plan_reclaim(false);
-        let work = begun.work.expect("the work of an accepted request");
-        // The plan's view is still open and still planning, because no result arrived.
-        let changes = work.finish();
-        assert!(!changes.plan && !changes.plan_rows);
-        assert!(session.plan().planning);
-    }
-
-    #[test]
-    fn work_runs_once_and_its_result_reaches_its_session_once() {
-        // A home that holds no journal, so the act reads nothing of this workstation.
-        let home = tempfile::TempDir::new().unwrap();
-        let environment = Environment {
-            home: Some(home.path().canonicalize().unwrap()),
-            variables: HashMap::new(),
-        };
-        let session = Session::new();
-        let other = Session::new();
-        let work = session
-            .clone()
-            .history()
-            .work
-            .expect("the accepted request");
+        woken(&wakes);
+        // The result waits for the window's main thread, so the screen still loads.
         assert!(session.journal().loading);
-
-        work.run_in(&environment);
-        work.run_in(&environment);
-        let first = work.finish();
+        let first = session.deliver();
         assert!(first.journal && first.journal_rows);
         assert!(!session.journal().loading);
         assert!(session.journal().error.is_empty());
         assert!(session.journal_rows().is_empty());
-        // The result is spent, and it never reached the session that did not ask.
-        let second = work.finish();
+        // One act ran, so no second wake arrives and a second delivery installs nothing.
+        assert!(quiet(&wakes));
+        let second = session.deliver();
         assert!(!second.journal && !second.journal_rows);
+        // The result reached the session that asked, and no other.
+        assert!(quiet(&other_wakes));
         assert!(matches!(other.page(), Page::Storage));
-        assert!(!other.journal().loading);
+        assert!(!other.deliver().journal);
         // The reading ended, so the session accepts the next request.
-        assert!(session.clone().history().work.is_some());
+        assert!(session.clone().history().journal_rows);
+        woken(&wakes);
     }
 
     #[test]
-    fn work_that_a_window_drops_before_it_runs_releases_the_request() {
-        let session = Session::new();
-        let begun = session.clone().plan_reclaim(false);
-        assert!(begun.work.is_some());
-        assert!(session.clone().plan_reclaim(false).work.is_none());
-        drop(begun);
+    fn a_plan_opens_its_view_at_once_and_arrives_on_delivery() {
+        let (_home, session, wakes) = session();
+        let opened = session.clone().plan_reclaim(false);
+        assert!(opened.page && matches!(session.page(), Page::Plan));
+        assert!(session.plan().planning);
+        assert!(!session.clone().plan_reclaim(false).page);
+
+        woken(&wakes);
+        assert!(session.plan().planning);
+        assert!(session.deliver().plan);
         assert!(!session.plan().planning);
-        assert!(session.clone().plan_reclaim(false).work.is_some());
+        assert!(quiet(&wakes));
     }
 
     #[test]
-    fn an_approval_without_a_plan_gets_no_work() {
-        let session = Session::new();
+    fn an_approval_without_a_plan_starts_no_run() {
+        let (_home, session, wakes) = session();
         // The first press asks about nothing, so the second approves nothing.
         session.plan_ask();
         assert!(!session.plan().confirming);
-        assert!(session.clone().plan_apply().work.is_none());
+        session.clone().plan_apply();
         assert!(!session.plan().applying && !session.plan().has_outcome);
+        assert!(quiet(&wakes));
     }
 
     #[test]
-    fn a_plan_view_that_closes_before_a_run_asks_for_no_measurement() {
-        let session = Session::new();
-        let planning = session.clone().plan_reclaim(false);
-        assert!(planning.work.is_some());
+    fn a_plan_view_that_closes_before_a_run_starts_no_measurement() {
+        let (_home, session, wakes) = session();
+        session.clone().plan_reclaim(false);
+        woken(&wakes);
+        session.deliver();
         // No run began, so the storage's figures still hold.
         let closed = session.clone().plan_close();
-        assert!(closed.work.is_none() && closed.changes.page);
-        assert!(matches!(session.page(), Page::Storage));
+        assert!(closed.page && matches!(session.page(), Page::Storage));
+        assert!(!session.storage().loading);
+        assert!(quiet(&wakes));
         assert!(session.leave().may_close);
     }
 }

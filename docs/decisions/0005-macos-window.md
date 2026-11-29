@@ -36,9 +36,10 @@ reader access still need testing on macOS.
 7. The Swift window reaches that model through the crate `suds-macos` in
    `apps/macos`. UniFFI generates the crate's Swift interface and the C
    scaffolding beneath it. The window calls the model from its main thread
-   alone. A slow act runs on another thread as the one-use work of an
-   accepted request, and its result returns to the model on the main
-   thread. The section Bindings below holds the trial.
+   alone. The bridge runs each accepted act once on a thread of its own,
+   as the Slint window does, and wakes the window. The window then takes
+   the result on its main thread. It holds no handle on an act. The
+   section Bindings below holds the trial.
 
 ## Bindings
 

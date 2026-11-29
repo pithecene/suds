@@ -209,16 +209,6 @@ pub fn reading(environment: &Environment) -> Reading {
     }
 }
 
-/// A slow act that a window runs on a thread of its own once the model accepts its request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Act {
-    Measure,
-    Plan,
-    /// The run of the approved part of a plan.
-    Run,
-    History,
-}
-
 /// One row of the outline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
@@ -847,12 +837,17 @@ impl Model {
         Some(row)
     }
 
+    /// Whether the window shows a plan that a person can read and approve now.
+    fn reviewing(&self) -> bool {
+        self.screen.page == Page::Plan && !self.working && !self.screen.plan.has_outcome
+    }
+
     /// The first press of the button that approves a run. The window then asks once more,
     /// because a removal is permanent. A plan that removes nothing has nothing to ask about.
     pub fn plan_ask(&mut self) {
-        // The question belongs to a plan that a person can still read. A run in progress and a
-        // finished run show no plan, so neither takes a press.
-        if self.working || self.screen.plan.has_outcome {
+        // The question belongs to a plan that a person can read now. Another page, a run in
+        // progress, and a finished run show no plan, so none of them takes a press.
+        if !self.reviewing() {
             return;
         }
         let Some(proposal) = &self.proposal else {
@@ -876,7 +871,7 @@ impl Model {
     /// apply. Only the second press approves: a window that has not asked once more begins
     /// no run. A run in progress, or a view without a plan, begins none either.
     pub fn approve(&mut self) -> Option<ReclaimPlan> {
-        if !self.screen.plan.confirming {
+        if !self.screen.plan.confirming || !self.reviewing() {
             return None;
         }
         let chosen = self.proposal.as_ref()?.chosen(&self.excluded);
@@ -928,6 +923,9 @@ impl Model {
         self.screen.page = Page::Storage;
         self.changed.page = true;
         self.proposal = None;
+        // A first press belongs to the plan that stood here, so it leaves with that plan.
+        self.screen.plan.confirming = false;
+        self.changed.plan = true;
         self.ran
     }
 
@@ -963,6 +961,9 @@ impl Model {
         }
         (self.history, self.run) = (None, None);
         self.screen.page = Page::History;
+        // A first press belongs to the plan's page, so it does not survive a change of page.
+        self.screen.plan.confirming = false;
+        self.changed.plan = true;
         self.screen.journal = Journal {
             loading: true,
             ..Journal::default()
@@ -1015,33 +1016,6 @@ impl Model {
         self.changed.page = true;
         self.history = None;
     }
-
-    /// Releases the guard of an act that a window accepted and then never ran, so the next
-    /// request of its kind starts one. Nothing ran, so the screen states no result.
-    pub fn abandon(&mut self, act: Act) {
-        match act {
-            Act::Measure => {
-                self.measuring = false;
-                self.screen.storage.loading = false;
-                self.changed.storage = true;
-            }
-            Act::Plan => {
-                self.working = false;
-                self.screen.plan.planning = false;
-                self.changed.plan = true;
-            }
-            Act::Run => {
-                self.changed.quit = self.finish();
-                self.screen.plan.applying = false;
-                self.changed.plan = true;
-            }
-            Act::History => {
-                self.reading = false;
-                self.screen.journal.loading = false;
-                self.changed.journal = true;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1054,7 +1028,7 @@ mod tests {
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
 
-    use super::{Act, Changed, Model, Page, Pick, Reveal, Row, chosen};
+    use super::{Changed, Model, Page, Pick, Reveal, Row, Screen, chosen};
 
     /// A model that shows a plan of removals with these candidates.
     fn planned(candidates: &[usize]) -> Model {
@@ -1077,6 +1051,11 @@ mod tests {
             evidence: Vec::new(),
         };
         Model {
+            // The plan's page shows the plan, so a person can approve it.
+            screen: Screen {
+                page: Page::Plan,
+                ..Screen::default()
+            },
             proposal: Some(Proposal {
                 removals: candidates.iter().map(entry).collect(),
                 ..Proposal::of(plan, Vec::new())
@@ -1392,21 +1371,24 @@ mod tests {
     }
 
     #[test]
-    fn an_act_that_never_ran_releases_its_guard() {
+    fn the_approval_needs_the_plans_page_at_both_presses() {
         let mut model = Model::default();
         assert!(model.plan());
-        assert!(!model.plan());
-        model.abandon(Act::Plan);
-        assert!(!model.screen().plan.planning);
+        model.show_plan(Ok(proposed(&[7])));
+        // Another page shows no plan, so it takes no first press.
+        assert!(model.history());
+        model.plan_ask();
+        assert!(!model.screen().plan.confirming);
+        assert!(model.approve().is_none());
+
+        // A first press on the plan's page does not survive a change of page.
+        let mut model = Model::default();
         assert!(model.plan());
-
-        assert!(model.measure());
-        model.abandon(Act::Measure);
-        assert!(!model.screen().storage.loading);
-        assert!(model.measure());
-
+        model.show_plan(Ok(proposed(&[7])));
+        model.plan_ask();
+        assert!(model.screen().plan.confirming);
         assert!(model.history());
-        model.abandon(Act::History);
-        assert!(model.history());
+        assert!(!model.screen().plan.confirming);
+        assert!(model.approve().is_none());
     }
 }

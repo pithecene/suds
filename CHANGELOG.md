@@ -11,6 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Pressure follows the filesystem**: the pressure level is the higher of two levels. One compares the arena with its ceiling, and the other compares the used share of the first root's filesystem with its size. Each reading records that size in `filesystem_capacity_bytes`, and an older reading still parses. When the filesystem drives the level, `suds pressure` and `suds maintain` name it. Before this change a full disk read as `normal`, because the state that filled it lay outside the roots.
 - **Container volumes in use**: `suds stores` reports the Docker volumes that a container uses in a `docker.volumes-in-use` entry, with their summed size and an `audit` reason that names the five largest volumes, the largest first. Suds trims none of them. Before this change the plan read only the volumes that no container uses, so a large volume that a running engine held appeared in no plan, journal, or report.
 
 ### Changed

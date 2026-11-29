@@ -533,6 +533,7 @@ fn bounded_maintenance_makes_forward_progress_across_runs_within_unified_budget(
         programs: &programs,
         git: &git,
         now: FUTURE_NOW,
+        filesystem: half_full_filesystem,
     };
 
     // Cap each run below the full 3-repo workspace while leaving room for one
@@ -651,6 +652,7 @@ fn nested_worktree_cursor_reaches_eligible_child_after_retained_sibling() {
         programs: &programs,
         git: &git,
         now: FUTURE_NOW,
+        filesystem: half_full_filesystem,
     };
 
     // Cap each run so run 1 completes the repo root and `a-active` but stops
@@ -726,6 +728,7 @@ fn exhausted_post_observation_preserves_lower_since_and_recovers() {
         ceiling_bytes: 100 * 1024 * 1024,
         enforced: false,
         filesystem_available_bytes: Some(1024 * 1024 * 1024),
+        filesystem_capacity_bytes: None,
         complete: true,
     };
     fs::write(dirs.pressure(), serde_json::to_vec(&seeded).unwrap()).unwrap();
@@ -748,6 +751,7 @@ fn exhausted_post_observation_preserves_lower_since_and_recovers() {
             programs: &programs,
             git: &git,
             now: ts,
+            filesystem: half_full_filesystem,
         };
         let mut clock = || ts;
         run_maintain_step(&settings, &context, cap, &mut clock)
@@ -837,6 +841,7 @@ fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters(
         programs: &programs,
         git: &git,
         now: FUTURE_NOW,
+        filesystem: half_full_filesystem,
     };
     let mut now = FUTURE_NOW;
     let report = run_maintain_step(&settings, &context, tight_cap, &mut || {
@@ -900,6 +905,7 @@ fn pause_under_hard_pressure(
         ceiling_bytes: 1024 * 1024 * 1024,
         enforced: false,
         filesystem_available_bytes: None,
+        filesystem_capacity_bytes: None,
         complete: true,
     };
     fs::write(dirs.pressure(), serde_json::to_vec_pretty(&hard).unwrap()).unwrap();
@@ -924,6 +930,7 @@ fn multi_slice_observe_completes_pressure_while_paused_and_recovers_hard() {
         programs: &programs,
         git: &git,
         now: FUTURE_NOW,
+        filesystem: half_full_filesystem,
     };
 
     // First full pass spans multiple bounded slices and establishes lower_since.
@@ -1017,6 +1024,7 @@ fn a_paused_scheduled_run_reaches_a_fresh_reading_in_bounded_slices_and_reclaims
         programs: &programs,
         git: &git,
         now: FUTURE_NOW,
+        filesystem: half_full_filesystem,
     };
 
     // The scheduled run, as `suds maintain` starts it, and not the run of `--observe`.
@@ -1088,6 +1096,7 @@ impl MaintainHarness {
             programs: &self.programs,
             git: &self.git,
             now: FUTURE_NOW,
+            filesystem: half_full_filesystem,
         }
     }
 
@@ -1377,4 +1386,11 @@ fn incomplete_checkout_dedup_stays_active_for_same_slice_without_persisting_to_c
         cursor.dedup.linked.is_empty(),
         "uncommitted hardlink from incomplete checkout must not persist to cursor"
     );
+}
+
+/// A filesystem of 1000 GiB with half free, so the pressure level follows
+/// the arena alone and not the host's disk.
+fn half_full_filesystem(_: &std::path::Path) -> Option<(u64, u64)> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    Some((1000 * GIB, 500 * GIB))
 }

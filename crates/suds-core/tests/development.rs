@@ -542,3 +542,18 @@ fn a_marker_that_is_a_symbolic_link_proves_no_store() {
         Some((StoreStatus::Unrecognized, pip))
     );
 }
+
+#[test]
+fn a_uv_cache_without_a_lock_is_found_by_its_archives() {
+    let fixture = Fixture::new();
+    let home = &fixture.home;
+    // An older uv writes no lock at the cache's root.
+    write(&home.join(".cache/uv/CACHEDIR.TAG"), 43);
+    write(&home.join(".cache/uv/archive-v0/wheel/file.py"), 70);
+    let scan = inspect(&[], &fixture.environment());
+    let store = scan.stores.iter().find(|store| store.id == "uv.cache");
+    assert_eq!(
+        store.map(|store| (store.status, store.path.clone())),
+        Some((StoreStatus::Present, home.join(".cache/uv")))
+    );
+}

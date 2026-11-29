@@ -125,9 +125,12 @@ Two stores of Python keep other defaults on macOS: uv's cache stays at
 output bases beneath `/private/var/tmp` on macOS, and the system owns that
 directory, so the profile looks for Bazel's directory on Linux alone.
 
-Each of these stores proves its owner by an entry that its program writes:
-Conan 2's database `p/cache.sqlite3`, uv's `CACHEDIR.TAG` beside the lock
-`.lock`, pip's `http-v2`, npm's `_cacache`, and Bazel's `_bazel_$USER`. A
+The cache of uv proves its owner by its tag `CACHEDIR.TAG` and one more
+entry: the lock `.lock` that uv takes, or the archives `archive-v0` that an
+older uv writes without a lock.
+Each other store proves its owner by an entry that its program writes:
+Conan 2's database `p/cache.sqlite3`, pip's `http-v2`, npm's `_cacache`,
+and Bazel's `_bazel_$USER`. A
 store is `present` when its directory exists, `absent` when none exists,
 and `unrecognized` when a directory exists without the entry that its
 program writes there. A store is

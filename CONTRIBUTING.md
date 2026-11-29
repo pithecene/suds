@@ -38,8 +38,8 @@ privilege once `mise install` has run. The `task desktop:check` command
 needs a display's libraries, and CI runs it on Linux. The `task macos:check`
 command needs a Swift compiler, and CI runs it on macOS.
 
-Each pull request passes `task check` on macOS and on Linux in CI,
-`task desktop:check` on Linux, and `task macos:check` on macOS.
+In CI, each pull request passes `task check` on macOS and Linux. It also
+passes `task desktop:check` on Linux and `task macos:check` on macOS.
 
 ## Tests
 

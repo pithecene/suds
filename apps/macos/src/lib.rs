@@ -506,11 +506,9 @@ pub trait Wake: Send + Sync {
     fn wake(&self);
 }
 
-/// One window's model. The Swift window calls it from its main thread alone.
-///
-/// The session runs each accepted act on a thread of its own, as the Slint window does, and
-/// keeps the act's result until the window's main thread takes it. The window holds no
-/// handle on an act, so it can run none twice, drop none, and hand none to another session.
+/// One window's model. The Swift window calls it from its main thread alone. The session
+/// runs each accepted act itself and keeps the result until that thread takes it, so the
+/// window holds no handle on an act.
 #[derive(uniffi::Object)]
 pub struct Session {
     model: Mutex<model::Model>,
@@ -599,7 +597,7 @@ impl Session {
 
     /// Installs each result that waits, and returns what they changed. The window calls it
     /// on its main thread after a wake, so a row's position always names the row that the
-    /// window shows. A result is installed once, and a call without one changes nothing.
+    /// window shows. The session installs a result once, and a call without one changes nothing.
     pub fn deliver(&self) -> Changes {
         let found = std::mem::take(&mut *self.found());
         self.event(|model| {

@@ -113,13 +113,13 @@ tasks:
     desc: Build the macOS window's release binary
     cmds:
       - task: macos:generate
-      - swift build --package-path apps/macos -c release -Xlinker -L{{.ROOT_DIR}}/target/release
+      - swift build --package-path apps/macos -c release -Xlinker "-L{{.ROOT_DIR}}/target/release"
 
   macos:test:
     desc: Run the tests of the macOS window, which open no window
     cmds:
       - task: macos:generate
-      - swift test --package-path apps/macos -Xlinker -L{{.ROOT_DIR}}/target/release {{.CLI_ARGS}}
+      - swift test --package-path apps/macos -Xlinker "-L{{.ROOT_DIR}}/target/release" {{.CLI_ARGS}}
 
   macos:
     desc: Run the macOS window on this workstation's development storage

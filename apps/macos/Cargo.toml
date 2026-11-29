@@ -1,0 +1,36 @@
+[package]
+name = "suds-macos"
+description = "The macOS window's bridge: the window's model as an interface that UniFFI generates for Swift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The Swift window links the static library. The tests link the Rust library.
+[lib]
+crate-type = ["staticlib", "lib"]
+
+# The generator of the Swift interface, which reads the built library. It stands behind a
+# feature, so the window's library carries no command-line parser.
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+suds-build.workspace = true
+suds-core.workspace = true
+suds-view.workspace = true
+suds-window.workspace = true
+# The bindings of decision 0005: UniFFI generates the Swift interface and the C scaffolding
+# beneath it. The scaffolding's unsafe code stays inside the macros' output, so this crate
+# writes none and the workspace's denial still holds for each line here.
+uniffi.workspace = true
+
+[lints]
+workspace = true

@@ -77,3 +77,10 @@ tasks:
       - cargo build --locked -p suds-desktop
       - cargo test --locked -p suds-desktop -p suds-view -p suds-window
       - cargo clippy --locked -p suds-desktop -p suds-view -p suds-window --all-targets -- -D warnings
+
+  macos:check:
+    desc: Build, test, and lint the bridge between the macOS window and the window's model
+    cmds:
+      - cargo build --locked -p suds-macos
+      - cargo test --locked -p suds-macos
+      - cargo clippy --locked -p suds-macos --all-targets --features bindgen -- -D warnings

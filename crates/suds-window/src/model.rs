@@ -507,10 +507,12 @@ impl Model {
     }
 
     /// Draws the figures of one reading: a measurement's, or the saved one's at the window's
-    /// opening. `now` is the time in seconds since the Unix epoch.
-    fn draw(&mut self, view: Workstation, now: i64) {
+    /// opening.
+    fn draw(&mut self, view: Workstation) {
         let storage = &mut self.screen.storage;
-        storage.observed = present::measured(&view.observed_at, now);
+        // The clock is read once the reading is in hand, so a reading of the day before states
+        // its day even when its load ran past midnight.
+        storage.observed = present::measured(&view.observed_at, now());
         if let Some(card) = &view.pressure {
             let (level, rank) = present::level(card.level);
             storage.usage = suds_view::bytes(card.usage_bytes);
@@ -534,17 +536,17 @@ impl Model {
 
     /// Draws a saved reading with its notices: the last one, or the one of a named file. The
     /// reading left entries unread when Suds saved it, so its notices open with it.
-    fn open_saved(&mut self, view: Workstation, now: i64) {
+    fn open_saved(&mut self, view: Workstation) {
         self.screen.storage.notices = present::saved_notices(&view);
-        self.draw(view, now);
+        self.draw(view);
     }
 
     /// Opens the window with the reading of the file at `path` in place of each measurement,
     /// so a picture of the window shows no real workstation.
-    pub fn open_named(&mut self, path: &Path, now: i64) {
+    pub fn open_named(&mut self, path: &Path) {
         self.fixed = true;
         match reading_at(path) {
-            Ok(view) => self.open_saved(view, now),
+            Ok(view) => self.open_saved(view),
             Err(reason) => {
                 self.screen.storage.notice = reason;
                 self.changed.storage = true;
@@ -554,9 +556,9 @@ impl Model {
 
     /// Opens the window with the reading that Suds saved last, because a measurement takes
     /// time. A window measures next.
-    pub fn open_last(&mut self, environment: &Environment, now: i64) {
+    pub fn open_last(&mut self, environment: &Environment) {
         match last_reading(environment) {
-            Ok(Some(view)) => self.open_saved(view, now),
+            Ok(Some(view)) => self.open_saved(view),
             Ok(None) => {}
             // The notices show beside the figures, so the measurement that follows states this one.
             Err(reason) => self.unread = Some(reason),
@@ -575,9 +577,8 @@ impl Model {
         true
     }
 
-    /// Draws one reading, with the standing of the scheduled maintenance beside it. `now` is
-    /// the time in seconds since the Unix epoch.
-    pub fn show(&mut self, reading: Reading, now: i64) {
+    /// Draws one reading, with the standing of the scheduled maintenance beside it.
+    pub fn show(&mut self, reading: Reading) {
         self.measuring = false;
         self.screen.storage.loading = false;
         self.changed.storage = true;
@@ -608,7 +609,7 @@ impl Model {
         // only of a reading that failed.
         self.screen.storage.notices = present::notices(&unread, &upkeep);
         self.screen.storage.notice = String::new();
-        self.draw(view, now);
+        self.draw(view);
     }
 
     /// States the filter's text and the order of the projects, and draws the outline, the
@@ -762,11 +763,16 @@ impl Model {
         true
     }
 
-    /// Draws the plan that a thread built.
+    /// Draws the plan that a thread built. A person may leave the plan's view while the plan
+    /// builds. The model then drops the plan, because nobody inspected it, and no later
+    /// approval can run it.
     pub fn show_plan(&mut self, proposal: Result<Proposal, String>) {
         self.working = false;
         self.screen.plan.planning = false;
         self.changed.plan = true;
+        if self.screen.page != Page::Plan {
+            return;
+        }
         match proposal {
             Err(reason) => {
                 self.screen.plan.error = format!("Suds could not plan: {reason}");
@@ -791,10 +797,12 @@ impl Model {
             return;
         };
         proposal.toggle(&mut self.excluded, candidate);
-        let rows = proposal.removals.iter();
-        let rows = rows.map(|entry| plan::row(entry, &self.excluded));
-        self.screen.plan.rows = rows.collect();
-        // The rows keep their places, so a list keeps its place too.
+        // One mark may change several rows, because a checkout takes its build state with it.
+        // Each row keeps its text and its place, so a list keeps its place too.
+        let rows = self.screen.plan.rows.iter_mut();
+        for (row, entry) in rows.zip(&proposal.removals) {
+            row.included = !self.excluded.contains(&entry.candidate);
+        }
         self.changed.plan_marks = true;
         self.changed.unconfirm = true;
         self.show_choice();
@@ -968,7 +976,7 @@ mod tests {
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
 
-    use super::{Model, Page, Pick, Reveal, Row, chosen};
+    use super::{Changed, Model, Page, Pick, Reveal, Row, chosen};
 
     /// A model that shows a plan of removals with these candidates.
     fn planned(candidates: &[usize]) -> Model {
@@ -1166,7 +1174,19 @@ mod tests {
     fn a_click_on_a_tile_opens_its_project_and_fills_the_detail_pane() {
         let mut model = showing(&READING);
         model.arrange("", Sort::Size);
+        // The first drawing marks the outline, the map, and the selection, and a window
+        // draws each mark once.
+        let drawn = model.take_changes();
+        assert!(drawn.outline && drawn.map && drawn.selection);
+        assert_eq!(model.take_changes(), Changed::default());
+
         model.pick(1);
+        // The click opens a project and selects a checkout, so a window draws both again.
+        // The map keeps its rectangles.
+        let clicked = model.take_changes();
+        assert!(clicked.outline && clicked.selection && !clicked.map);
+        assert_eq!(clicked.reveal, Some(Reveal::Outline));
+        assert_eq!(model.take_changes(), Changed::default());
         let selection = &model.screen().selection;
         assert!(selection.has_detail);
         assert_eq!(selection.kind, "CHECKOUT");
@@ -1175,7 +1195,6 @@ mod tests {
         assert_eq!((selection.tile, selection.frame), (Some(1), Some(0)));
         assert_eq!(selection.row, Some(2));
         assert_eq!(model.screen().outline.rows.len(), 4);
-        assert_eq!(model.take_changes().reveal, Some(Reveal::Outline));
 
         // A second click lets the selection go, and the pane states nothing.
         model.pick(1);
@@ -1204,5 +1223,51 @@ mod tests {
         assert!(model.measure());
         model.working = false;
         assert!(model.plan());
+    }
+
+    /// A plan that removes the directories of these candidates.
+    fn proposed(candidates: &[usize]) -> Proposal {
+        planned(candidates)
+            .proposal
+            .expect("the plan that the model shows")
+    }
+
+    #[test]
+    fn a_plan_that_arrives_after_its_view_closed_is_dropped() {
+        let mut model = Model::default();
+        assert!(model.plan());
+        // A person leaves the view while the plan builds, so nobody inspects the plan.
+        assert!(!model.plan_close());
+        model.show_plan(Ok(proposed(&[7])));
+        assert!(model.proposal.is_none());
+        assert!(model.screen().plan.rows.is_empty());
+        assert!(model.approve().is_none());
+        // The plan is no longer in progress, so the next request builds a new one.
+        assert!(model.plan());
+        model.show_plan(Ok(proposed(&[7])));
+        assert_eq!(model.screen().plan.rows.len(), 1);
+        assert!(model.approve().is_some());
+    }
+
+    #[test]
+    fn a_mark_changes_a_rows_mark_and_keeps_its_text_and_its_place() {
+        let mut model = Model::default();
+        assert!(model.plan());
+        model.show_plan(Ok(proposed(&[7, 3])));
+        let before = model.screen().plan.rows.clone();
+        assert!(before.iter().all(|row| row.included));
+        model.take_changes();
+
+        model.plan_toggle(3);
+        let changed = model.take_changes();
+        assert!(changed.plan_marks && !changed.plan_rows && changed.unconfirm);
+        let after = &model.screen().plan.rows;
+        assert_eq!(after[0], before[0]);
+        assert!(!after[1].included);
+        assert_eq!(
+            (&after[1].name, &after[1].size),
+            (&before[1].name, &before[1].size)
+        );
+        assert_eq!(model.screen().plan.count, 1);
     }
 }

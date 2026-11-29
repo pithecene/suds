@@ -43,9 +43,10 @@ its steps, and a step that did not succeed states its reason.
 
 ## Layers
 
-The window stands on four crates, and each one knows only the crates
-beneath it. A fifth crate, `suds-build`, holds the text that a build
-states about itself.
+The Slint window stands on four crates, and each one knows only the crates
+beneath it. The crate `suds-macos` stands on the same crates for the macOS
+window. Another crate, `suds-build`, holds the text that a build states
+about itself.
 
 | Crate | Path | Holds |
 | :--- | :--- | :--- |
@@ -54,6 +55,7 @@ states about itself.
 | `suds-view` | `crates/suds-view` | Each view as plain values, without an interface toolkit |
 | `suds-window` | `crates/suds-window` | The window's model: its state, each item's text, and the parts of the screen that changed |
 | `suds-desktop` | `apps/desktop` | The Slint interface and the code that draws the model |
+| `suds-macos` | `apps/macos` | The model as an interface that UniFFI generates for the Swift window |
 
 The crate `suds-view` exists so that a view has one definition. A test reads a view
 without a display, and the window of another system draws the same values.
@@ -61,7 +63,9 @@ A figure that the window shows belongs in `suds-view`.
 
 The crate `suds-window` exists so that the window has one behavior on each
 system. Decision [0005](../decisions/0005-macos-window.md) gives macOS a
-window of its own, and both windows draw this crate's model. An item's
+window of its own in Swift. The Slint window draws this crate's model, and
+the crate `suds-macos` hands the same model to Swift. The Swift window
+itself is not in the repository yet. An item's
 text, a selection's rule, and the order of a view's states belong in
 `suds-window`. Only an element's layout and its color belong in a window.
 
@@ -245,6 +249,8 @@ so an undo still needs `suds undo`.
 
 The command `task desktop:check` builds the window, runs the tests of `suds-desktop`,
 `suds-view`, and `suds-window`, and lints each. CI runs the same task on Linux.
+The command `task macos:check` builds, tests, and lints `suds-macos`, and CI
+runs it on macOS.
 
 A contributor without a free display can still see the window. An X server
 that draws to memory holds it, and ImageMagick saves the picture.

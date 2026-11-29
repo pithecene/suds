@@ -202,10 +202,14 @@ fn paint(window: &Window, model: &mut Model) {
         window.set_plan_rows(list(screen.plan.rows.iter().map(items::removal).collect()));
         window.set_plan_kept(list(screen.plan.kept.iter().map(items::kept).collect()));
     } else if changed.plan_marks {
-        // The rows keep their model, so the list keeps its place.
+        // The rows keep their model, so the list keeps its place. Only a row whose mark
+        // changed takes new data.
         let rows = window.get_plan_rows();
         for (position, item) in screen.plan.rows.iter().enumerate() {
-            rows.set_row_data(position, items::removal(item));
+            let marked = rows.row_data(position).map(|row| row.included);
+            if marked != Some(item.included) {
+                rows.set_row_data(position, items::removal(item));
+            }
         }
     }
     if changed.outcome {
@@ -267,7 +271,7 @@ fn measure(window: &Window, model: &mut Model) {
     background(
         window,
         || suds_window::reading(&Environment::of_process()),
-        |model, reading| model.show(reading, now()),
+        |model, reading| model.show(reading),
     );
 }
 
@@ -385,11 +389,11 @@ fn main() -> Result<(), slint::PlatformError> {
         // A named reading stands in place of each measurement, so a picture of the window shows
         // no real workstation.
         if let Some(path) = std::env::var_os(SHOWN) {
-            model.open_named(Path::new(&path), now());
+            model.open_named(Path::new(&path));
             paint(&window, model);
         } else {
             // A measurement takes time, so the window opens with the reading that it saved last.
-            model.open_last(&Environment::of_process(), now());
+            model.open_last(&Environment::of_process());
             paint(&window, model);
             measure(&window, model);
         }

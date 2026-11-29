@@ -21,7 +21,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **A pip trim stays inside its store**: `pip cache purge` follows a symbolic link in `http`, `http-v2`, or `wheels`. A plan now keeps a pip cache when one of them is a link, and the run checks them again before pip starts. A marker that is a link no longer proves a store's owner.
+- **A pip trim stays inside its store**: `pip cache purge` follows a symbolic link in `http`, `http-v2`, or `wheels`. A plan now keeps a pip cache when one of them is a link, and the run checks the cache and the three again before pip starts, refusing a link above any of them. A marker that is a link no longer proves a store's owner.
 
 ## [0.1.10] - 2026-11-27
 

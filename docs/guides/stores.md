@@ -60,8 +60,8 @@ packages of `npx` and the logs stay.
 
 The purge of pip follows a symbolic link in `http`, `http-v2`, or `wheels`,
 and `PIP_CACHE_DIR` confines nothing beyond them. A plan therefore keeps a
-pip cache when one of the three is a link, and the run checks the three
-again before pip starts. A marker that is a symbolic link proves no
+pip cache when one of the three is a link, and the run checks the cache and
+the three again before pip starts, refusing a link above any of them. A marker that is a symbolic link proves no
 store's owner, so such a store stays unrecognized.
 
 Suds runs each program from the root directory, outside any project. A

@@ -10,8 +10,8 @@ use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, re
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    Decision, EngineUsage, Inputs, Programs, StoresPlan, apply, builder_budget_option,
-    measure_after, plan_stores,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoresPlan, apply,
+    builder_budget_option, measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -138,6 +138,14 @@ fn engine() -> Result<EngineUsage, String> {
         build_cache: 13 * GIB,
         unused_anonymous_volumes: 40 * GIB,
         unused_named_volumes: vec![("database".to_owned(), 2 * GIB)],
+        volumes_in_use: vec![
+            ("engine-state".to_owned(), 118 * GIB),
+            ("postgres".to_owned(), 6 * GIB),
+            ("models".to_owned(), 5 * GIB),
+            ("cache".to_owned(), 512 * 1024 * 1024),
+            ("queue".to_owned(), 3 * 1024 * 1024),
+            ("anonymous".to_owned(), 100),
+        ],
     })
 }
 
@@ -214,6 +222,42 @@ fn decides_each_store_by_its_budget_and_its_program() {
             names: vec!["database".to_owned()]
         }
     );
+}
+
+#[test]
+fn reports_the_volumes_in_use_and_trims_none() {
+    let stubs = Stubs::new();
+    let plan = plan(&every_store(), &stubs.programs(), NOW);
+    let entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.id == DOCKER_VOLUMES_IN_USE)
+        .unwrap();
+    assert_eq!(
+        entry.measured_bytes,
+        Some(129 * GIB + 515 * 1024 * 1024 + 100)
+    );
+    assert_eq!(entry.budget_bytes, None);
+    assert_eq!(
+        entry.decision,
+        Decision::Audit {
+            reason: "a container uses each volume, so only its owner removes one: engine-state (118.0 GiB), postgres (6.0 GiB), models (5.0 GiB), cache (512.0 MiB), queue (3.0 MiB), and 1 more".to_owned()
+        }
+    );
+
+    let journal_dir = stubs.dir.path().join("journal");
+    let mut journal = Journal::open(&journal_dir).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.budget_bytes.unwrap_or(0))
+    })
+    .unwrap();
+    assert!(
+        report
+            .trims
+            .iter()
+            .all(|trim| trim.store != DOCKER_VOLUMES_IN_USE)
+    );
+    assert!(stubs.log().iter().all(|line| !line.contains("volume rm")));
 }
 
 #[test]

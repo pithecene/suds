@@ -9,7 +9,7 @@ use suds_core::arena::{self, Arena};
 use suds_core::development::{self, Environment};
 use suds_core::maintain::{self, Context, MaintenanceReport};
 use suds_core::organize::journal::{Journal, RunStatus};
-use suds_core::pressure::{Level, Pressure};
+use suds_core::pressure::{self, Level, Pressure, Thresholds};
 use suds_core::reclaim::git::Git;
 use suds_core::registry::{self, Event, Record};
 use suds_core::roots;
@@ -119,6 +119,27 @@ fn write_pressure(out: &mut impl Write, reading: &Pressure) -> io::Result<()> {
     } else {
         "no filesystem limit enforces the ceiling"
     };
+    // A client that sees a raised level while the arena stays below its
+    // ceiling needs to learn that the filesystem drove it, because
+    // reclaiming the arena may not lower it.
+    let thresholds = Thresholds::default();
+    let filesystem_drives = reading.filesystem_level(thresholds) > reading.arena_level(thresholds);
+    if let (true, Some(capacity), Some(available)) = (
+        filesystem_drives,
+        reading.filesystem_capacity_bytes,
+        reading.filesystem_available_bytes,
+    ) {
+        let used_percent = capacity.saturating_sub(available) * 100 / capacity.max(1);
+        return writeln!(
+            out,
+            "{level}: the filesystem is {used_percent}% full ({} free of {}); development storage {} of {} at {}, and {limit}",
+            format_bytes(available),
+            format_bytes(capacity),
+            format_bytes(reading.usage_bytes),
+            format_bytes(reading.ceiling_bytes),
+            reading.observed_at
+        );
+    }
     writeln!(
         out,
         "{level}: {} of {} at {}, and {limit}",
@@ -188,6 +209,7 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
         programs: &resolved_programs(),
         git: &Git::default(),
         now: now_seconds(),
+        filesystem: pressure::filesystem,
     };
     let report = if args.observe {
         maintain::maintain_observe(&settings, &context)?
@@ -420,4 +442,52 @@ fn print_units(out: &mut impl Write, files: &[UnitFile]) -> io::Result<()> {
         out.write_all(file.contents.as_bytes())?;
     }
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use suds_core::pressure::{Level, PRESSURE_SCHEMA, Pressure};
+
+    use super::write_pressure;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn reading(level: Level, capacity: Option<u64>, available: Option<u64>) -> Pressure {
+        Pressure {
+            schema: PRESSURE_SCHEMA.to_owned(),
+            observed_at: "2026-11-29T10:00:00Z".to_owned(),
+            level,
+            lower_since: None,
+            usage_bytes: 96 * GIB + 700 * 1024 * 1024,
+            ceiling_bytes: 250 * GIB,
+            enforced: false,
+            filesystem_available_bytes: available,
+            filesystem_capacity_bytes: capacity,
+            complete: true,
+        }
+    }
+
+    fn printed(reading: &Pressure) -> String {
+        let mut out = Vec::new();
+        write_pressure(&mut out, reading).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_full_filesystem_names_itself_as_the_cause() {
+        let full = reading(Level::Hard, Some(1900 * GIB), Some(19 * GIB));
+        assert_eq!(
+            printed(&full),
+            "hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB); development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling\n"
+        );
+    }
+
+    #[test]
+    fn a_reading_without_the_filesystem_prints_the_arena_alone() {
+        let older = reading(Level::Normal, None, Some(19 * GIB));
+        assert_eq!(
+            printed(&older),
+            "normal: 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling\n"
+        );
+    }
 }

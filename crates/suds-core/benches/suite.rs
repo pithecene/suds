@@ -523,6 +523,7 @@ fn run_system_profile(profile: &ScaleProfile, samples: usize) -> Result<Vec<Case
                     programs: &programs,
                     git: &git,
                     now: ts,
+                    filesystem: suds_core::pressure::filesystem,
                 },
                 &budget,
                 &mut || {
@@ -570,6 +571,7 @@ fn observe_to_completion(
                 programs,
                 git: &git,
                 now: ts,
+                filesystem: suds_core::pressure::filesystem,
             },
             budget,
             &mut || ts,
@@ -636,6 +638,7 @@ fn run_live(root: &Path, samples: usize) -> Result<Vec<CaseReport>, String> {
                     programs: &programs,
                     git: &git,
                     now: ts,
+                    filesystem: suds_core::pressure::filesystem,
                 },
                 &budget,
                 &mut || {

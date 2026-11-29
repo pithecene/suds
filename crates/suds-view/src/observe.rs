@@ -58,6 +58,7 @@ pub fn observe(environment: &Environment, now: i64) -> Result<Observation, Strin
             ceiling_bytes: audited.ceiling_bytes,
             enforced: audited.enforced,
             filesystem_available_bytes: Some(audited.available_bytes),
+            filesystem_capacity_bytes: Some(audited.capacity_bytes),
             complete,
             now,
         },

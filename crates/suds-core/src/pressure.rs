@@ -1,15 +1,11 @@
-//! The pressure of development storage against its ceiling.
+//! The pressure of development storage against its ceiling and its disk.
 //!
-//! A reading states how much of the ceiling the development storage
-//! occupies, as one of a few levels. A client reads the level before it
-//! starts work. The level rises at once and falls only after the usage has
-//! stayed lower for a transition period, so a reading near a threshold does
-//! not alternate between two levels.
-//!
-//! The level also follows the filesystem that holds the first root. State
-//! outside the roots can fill that filesystem while the arena stays below
-//! its ceiling, and a full filesystem stops the workstation, so the level is
-//! the higher of the arena's level and the filesystem's level.
+//! A reading states the pressure as one of a few levels, which a client
+//! reads before it starts work. The level is the higher of the arena's level
+//! and the level of the filesystem that holds the first root, because state
+//! outside the roots can fill the disk. The level rises at once. It falls only
+//! after both measures stay lower for a transition period, so a reading near
+//! a threshold holds one level.
 
 use std::path::Path;
 
@@ -345,12 +341,12 @@ mod tests {
         let thresholds = Thresholds::default();
         let normal = next(None, measure_filesystem(500, 0), thresholds);
         assert_eq!(normal.level, Level::Normal);
-        // 800 of 1000 GiB used reaches the soft share.
+        // A filesystem with 800 of 1000 GiB used reaches the soft share.
         let soft = next(Some(&normal), measure_filesystem(200, 10), thresholds);
         assert_eq!(soft.level, Level::Soft);
         assert_eq!(soft.arena_level(thresholds), Level::Normal);
         assert_eq!(soft.filesystem_level(thresholds), Level::Soft);
-        // 990 of 1000 GiB used reaches the hard share.
+        // A filesystem with 990 of 1000 GiB used reaches the hard share.
         let hard = next(Some(&soft), measure_filesystem(10, 20), thresholds);
         assert_eq!(hard.level, Level::Hard);
         assert_eq!(hard.filesystem_capacity_bytes, Some(1000 * GIB));

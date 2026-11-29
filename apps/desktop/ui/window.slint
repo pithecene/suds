@@ -175,6 +175,8 @@ export component Window inherits Window {
     in property <int> plan-count;
     // The words on the button that approves the run.
     in property <string> plan-action;
+    // What a screen reader says of that button.
+    in property <string> plan-action-label;
     // What the plan says of a partial inspection and of hidden processes, and whether those processes keep each directory.
     in property <string> plan-hidden;
     in property <bool> plan-held;
@@ -772,7 +774,7 @@ export component Window inherits Window {
                                         primary: true;
                                         enabled: root.plan-count > 0;
                                         text: root.plan-action;
-                                        accessible-label: root.confirming ? root.plan-action + ", " + root.plan-summary : root.plan-action + ". The window asks once more.";
+                                        accessible-label: root.plan-action-label;
                                         clicked => {
                                             if (root.confirming) {
                                                 root.plan-apply();

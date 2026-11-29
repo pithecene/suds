@@ -122,6 +122,16 @@ pub fn approval(removing: (usize, u64), confirming: bool) -> String {
     }
 }
 
+/// What a screen reader says of that button. Before the first press it states that the window
+/// asks once more, and after it, what the second press removes.
+pub fn approval_label(action: &str, summary: &str, confirming: bool) -> String {
+    if confirming {
+        format!("{action}, {summary}")
+    } else {
+        format!("{action}. The window asks once more.")
+    }
+}
+
 /// The line beside that button: what an approval does, and after the first press, what a
 /// removal costs.
 pub fn prompt(confirming: bool) -> &'static str {
@@ -222,7 +232,7 @@ mod tests {
     use suds_core::reclaim::plan::{Kept, RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, KeptGroup, Proposal};
 
-    use super::{action, approval, kept, notice, prompt, row, summary};
+    use super::{action, approval, approval_label, kept, notice, prompt, row, summary};
 
     fn proposal(hidden: &[&str], tolerate: bool) -> Proposal {
         let plan = ReclaimPlan {
@@ -315,6 +325,10 @@ mod tests {
         assert_eq!(approval((13, 9 << 30), true), "Remove permanently");
         assert!(prompt(false).starts_with("Suds removes nothing before an approval"));
         assert!(prompt(true).starts_with("A removal is permanent."));
+        let asked = approval_label("Remove 13 directories…", "13 directories", false);
+        assert_eq!(asked, "Remove 13 directories…. The window asks once more.");
+        let confirmed = approval_label("Remove permanently", "13 directories", true);
+        assert_eq!(confirmed, "Remove permanently, 13 directories");
         let group = KeptGroup {
             reason: Kept::InUse,
             count: 131,

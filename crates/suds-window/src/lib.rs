@@ -15,6 +15,6 @@ pub use items::{
     StepItem, StoreItem, TileItem,
 };
 pub use model::{
-    Changed, Drawn, Journal, Model, Outline, Page, PlanView, Reading, Reveal, Screen, Selection,
-    Storage, now, reading,
+    Act, Changed, Drawn, Journal, Model, Outline, Page, PlanView, Reading, Reveal, Screen,
+    Selection, Storage, now, reading,
 };

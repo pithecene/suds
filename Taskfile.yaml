@@ -81,7 +81,9 @@ tasks:
   macos:check:
     desc: Build, test, and lint the bridge between the macOS window and the window's model, and run its Swift caller
     cmds:
-      - cargo build --locked -p suds-macos --features bindgen
+      # The smoke test reads the library from `target`, so the build writes it there whatever
+      # target directory the environment names.
+      - cargo build --locked -p suds-macos --features bindgen --target-dir target
       - cargo test --locked -p suds-macos
       - cargo clippy --locked -p suds-macos --all-targets --features bindgen -- -D warnings
       - task: macos:smoke
@@ -89,6 +91,6 @@ tasks:
   macos:smoke:
     desc: Generate the bridge's Swift interface, link a caller against the Rust library, and run it
     cmds:
-      - cargo run --locked -p suds-macos --features bindgen --bin uniffi-bindgen -- generate --library target/debug/libsuds_macos.a --language swift --out-dir target/suds-macos/bindings
+      - cargo run --locked -p suds-macos --features bindgen --target-dir target --bin uniffi-bindgen -- generate --library target/debug/libsuds_macos.a --language swift --out-dir target/suds-macos/bindings
       - swiftc -swift-version 6 -Xcc -fmodule-map-file=target/suds-macos/bindings/SudsBridgeFFI.modulemap -I target/suds-macos/bindings target/suds-macos/bindings/SudsBridge.swift apps/macos/smoke/main.swift -L target/debug -lsuds_macos -o target/suds-macos/smoke
       - target/suds-macos/smoke

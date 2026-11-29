@@ -105,6 +105,8 @@ pub struct PlanView {
     pub confirming: bool,
     /// The words on the button that approves the run.
     pub action: String,
+    /// What a screen reader says of that button: its words, and what the press does.
+    pub action_label: String,
     /// The line beside that button, which states what an approval does.
     pub prompt: String,
     /// What the plan says of a partial inspection and of hidden processes.
@@ -205,6 +207,16 @@ pub fn reading(environment: &Environment) -> Reading {
         upkeep,
         unsaved,
     }
+}
+
+/// A slow act that a window runs on a thread of its own once the model accepts its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Measure,
+    Plan,
+    /// The run of the approved part of a plan.
+    Run,
+    History,
 }
 
 /// One row of the outline.
@@ -737,6 +749,7 @@ impl Model {
         let view = &mut self.screen.plan;
         view.summary = plan::summary(removing);
         view.action = plan::approval(removing, view.confirming);
+        view.action_label = plan::approval_label(&view.action, &view.summary, view.confirming);
         view.prompt = plan::prompt(view.confirming).to_owned();
         view.count = i32::try_from(removing.0).unwrap_or(i32::MAX);
         view.evidence = facts.unwrap_or_default();
@@ -837,6 +850,11 @@ impl Model {
     /// The first press of the button that approves a run. The window then asks once more,
     /// because a removal is permanent. A plan that removes nothing has nothing to ask about.
     pub fn plan_ask(&mut self) {
+        // The question belongs to a plan that a person can still read. A run in progress and a
+        // finished run show no plan, so neither takes a press.
+        if self.working || self.screen.plan.has_outcome {
+            return;
+        }
         let Some(proposal) = &self.proposal else {
             return;
         };
@@ -883,6 +901,9 @@ impl Model {
     /// for that during the run.
     pub fn show_outcome(&mut self, report: Result<ReclaimReport, String>) {
         let leaving = self.finish();
+        // The run spent the plan, so no later press can approve it again.
+        (self.proposal, self.evidence) = (None, None);
+        self.excluded.clear();
         self.screen.plan.applying = false;
         self.changed.plan = true;
         match report {
@@ -994,6 +1015,33 @@ impl Model {
         self.changed.page = true;
         self.history = None;
     }
+
+    /// Releases the guard of an act that a window accepted and then never ran, so the next
+    /// request of its kind starts one. Nothing ran, so the screen states no result.
+    pub fn abandon(&mut self, act: Act) {
+        match act {
+            Act::Measure => {
+                self.measuring = false;
+                self.screen.storage.loading = false;
+                self.changed.storage = true;
+            }
+            Act::Plan => {
+                self.working = false;
+                self.screen.plan.planning = false;
+                self.changed.plan = true;
+            }
+            Act::Run => {
+                self.changed.quit = self.finish();
+                self.screen.plan.applying = false;
+                self.changed.plan = true;
+            }
+            Act::History => {
+                self.reading = false;
+                self.screen.journal.loading = false;
+                self.changed.journal = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1006,7 +1054,7 @@ mod tests {
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
 
-    use super::{Changed, Model, Page, Pick, Reveal, Row, chosen};
+    use super::{Act, Changed, Model, Page, Pick, Reveal, Row, chosen};
 
     /// A model that shows a plan of removals with these candidates.
     fn planned(candidates: &[usize]) -> Model {
@@ -1320,5 +1368,45 @@ mod tests {
         model.plan_ask();
         model.plan_cancel();
         assert!(!model.screen().plan.confirming && model.approve().is_none());
+    }
+
+    #[test]
+    fn only_a_plan_that_a_person_can_read_takes_the_approval() {
+        let mut model = Model::default();
+        assert!(model.plan());
+        // A plan in progress shows no plan to approve.
+        model.plan_ask();
+        assert!(!model.screen().plan.confirming);
+        model.show_plan(Ok(proposed(&[7])));
+        model.plan_ask();
+        let label = &model.screen().plan.action_label;
+        assert_eq!(label, "Remove permanently, 1 directory · frees about 1 B");
+        assert!(model.approve().is_some());
+        // A run in progress takes no press, and its end spends the plan.
+        model.plan_ask();
+        assert!(!model.screen().plan.confirming);
+        model.show_outcome(Err("the disk is gone".into()));
+        model.plan_ask();
+        assert!(!model.screen().plan.confirming);
+        assert!(model.approve().is_none());
+    }
+
+    #[test]
+    fn an_act_that_never_ran_releases_its_guard() {
+        let mut model = Model::default();
+        assert!(model.plan());
+        assert!(!model.plan());
+        model.abandon(Act::Plan);
+        assert!(!model.screen().plan.planning);
+        assert!(model.plan());
+
+        assert!(model.measure());
+        model.abandon(Act::Measure);
+        assert!(!model.screen().storage.loading);
+        assert!(model.measure());
+
+        assert!(model.history());
+        model.abandon(Act::History);
+        assert!(model.history());
     }
 }

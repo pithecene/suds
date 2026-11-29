@@ -32,5 +32,8 @@ suds-window.workspace = true
 # writes none and the workspace's denial still holds for each line here.
 uniffi.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

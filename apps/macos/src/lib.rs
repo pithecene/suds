@@ -233,6 +233,7 @@ pub struct PlanView {
     /// Whether the window asks once more before a run. An approval runs only then.
     pub confirming: bool,
     pub action: String,
+    pub action_label: String,
     pub prompt: String,
     pub hidden: String,
     pub held: bool,
@@ -282,8 +283,8 @@ pub struct Changes {
 }
 
 /// What a request for a slow act changed, and the work of an accepted request. The window
-/// calls `run` on the work from a thread of its own, and then hands the work back to
-/// `Session::finish` on its main thread.
+/// calls `run` on the work from a thread of its own, and then calls `finish` on the work
+/// from its main thread.
 #[derive(uniffi::Record)]
 pub struct Begun {
     pub changes: Changes,
@@ -487,6 +488,17 @@ enum Task {
     History,
 }
 
+impl Task {
+    fn act(&self) -> model::Act {
+        match self {
+            Task::Measure => model::Act::Measure,
+            Task::Plan { .. } => model::Act::Plan,
+            Task::Apply(_) => model::Act::Run,
+            Task::History => model::Act::History,
+        }
+    }
+}
+
 /// What a slow act found.
 enum Found {
     Reading(model::Reading),
@@ -495,29 +507,45 @@ enum Found {
     History(Result<History, String>),
 }
 
-/// The work of one accepted request. It runs once and its result is taken once, so a second
-/// call starts no second act and installs no second result. The request holds what it
-/// approved, so no later request can replace it.
+/// The work of one accepted request. It holds the session that accepted it and what that
+/// session approved, so its result reaches no other session and no later request replaces
+/// it. It runs once and its result is installed once.
 #[derive(uniffi::Object)]
 pub struct Work {
+    session: Arc<Session>,
     task: Mutex<Option<Task>>,
     found: Mutex<Option<Found>>,
 }
 
 impl Work {
-    fn of(task: Task) -> Arc<Self> {
-        Arc::new(Work {
-            task: Mutex::new(Some(task)),
-            found: Mutex::new(None),
-        })
+    fn task(&self) -> MutexGuard<'_, Option<Task>> {
+        self.task
+            .lock()
+            .expect("no act panics while it holds its task")
     }
 
-    fn take_found(&self) -> Option<Found> {
-        let mut found = self
-            .found
+    fn found(&self) -> MutexGuard<'_, Option<Found>> {
+        self.found
             .lock()
-            .expect("no act panics while it holds its result");
-        found.take()
+            .expect("no act panics while it holds its result")
+    }
+
+    /// Runs the act in `environment`. A second call runs nothing.
+    fn run_in(&self, environment: &Environment) {
+        let Some(task) = self.task().take() else {
+            return;
+        };
+        let found = match task {
+            Task::Measure => Found::Reading(model::reading(environment)),
+            Task::Plan { tolerate } => {
+                Found::Plan(suds_view::propose(environment, tolerate, model::now()))
+            }
+            Task::Apply(chosen) => {
+                Found::Outcome(suds_view::apply(environment, &chosen, model::now()))
+            }
+            Task::History => Found::History(suds_view::history(environment)),
+        };
+        *self.found() = Some(found);
     }
 }
 
@@ -526,34 +554,38 @@ impl Work {
     /// Runs the act through the core. It touches no model, so the window calls it from a
     /// thread of its own. A second call runs nothing.
     pub fn run(&self) {
-        let task = self
-            .task
-            .lock()
-            .expect("no act panics while it holds its task")
-            .take();
-        let Some(task) = task else {
-            return;
-        };
-        let environment = Environment::of_process();
-        let found = match task {
-            Task::Measure => Found::Reading(model::reading(&environment)),
-            Task::Plan { tolerate } => {
-                Found::Plan(suds_view::propose(&environment, tolerate, model::now()))
-            }
-            Task::Apply(chosen) => {
-                Found::Outcome(suds_view::apply(&environment, &chosen, model::now()))
-            }
-            Task::History => Found::History(suds_view::history(&environment)),
-        };
-        *self
-            .found
-            .lock()
-            .expect("no act panics while it holds its result") = Some(found);
+        self.run_in(&Environment::of_process());
+    }
+
+    /// Installs what the act found in the session that accepted the request, and returns
+    /// what it changed. The window calls it on its main thread, so a row's position always
+    /// names the row that the window shows. Work that has not run, and a second call,
+    /// install nothing.
+    pub fn finish(&self) -> Changes {
+        let found = self.found().take();
+        self.session.event(|model| match found {
+            Some(Found::Reading(reading)) => model.show(reading),
+            Some(Found::Plan(proposal)) => model.show_plan(proposal),
+            Some(Found::Outcome(report)) => model.show_outcome(report),
+            Some(Found::History(read)) => model.show_history(read),
+            None => {}
+        })
     }
 }
 
-/// One window's model. The Swift window calls it from its main thread alone, so a row's
-/// position always names the row that the window shows.
+impl Drop for Work {
+    /// A window may drop work that it never ran. The session's guard would then refuse
+    /// each later request of that kind, so the model releases it.
+    fn drop(&mut self) {
+        let unrun = self.task().take();
+        if let Some(task) = unrun {
+            let mut model = self.session.model();
+            model.abandon(task.act());
+        }
+    }
+}
+
+/// One window's model. The Swift window calls it from its main thread alone.
 #[derive(uniffi::Object)]
 pub struct Session {
     model: Mutex<model::Model>,
@@ -573,14 +605,21 @@ impl Session {
         changes(model.take_changes())
     }
 
-    /// Hands a request for a slow act to the model, which accepts it or refuses it.
-    fn begin(&self, begin: impl FnOnce(&mut model::Model) -> Option<Task>) -> Begun {
+    /// Hands a request for a slow act to the model, which accepts it or refuses it. The
+    /// work of an accepted request holds this session.
+    fn begin(self: &Arc<Self>, begin: impl FnOnce(&mut model::Model) -> Option<Task>) -> Begun {
         let mut model = self.model();
         let task = begin(&mut model);
-        Begun {
-            changes: changes(model.take_changes()),
-            work: task.map(Work::of),
-        }
+        let changes = changes(model.take_changes());
+        drop(model);
+        let work = task.map(|task| {
+            Arc::new(Work {
+                session: Arc::clone(self),
+                task: Mutex::new(Some(task)),
+                found: Mutex::new(None),
+            })
+        });
+        Begun { changes, work }
     }
 }
 
@@ -602,19 +641,6 @@ impl Session {
         self.event(|model| match std::env::var_os(SHOWN) {
             Some(path) => model.open_named(Path::new(&path)),
             None => model.open_last(&Environment::of_process()),
-        })
-    }
-
-    /// Installs what an accepted request's work found, and returns what it changed. Work
-    /// that has not run, and work whose result a call already took, install nothing.
-    pub fn finish(&self, work: Arc<Work>) -> Changes {
-        let found = work.take_found();
-        self.event(|model| match found {
-            Some(Found::Reading(reading)) => model.show(reading),
-            Some(Found::Plan(proposal)) => model.show_plan(proposal),
-            Some(Found::Outcome(report)) => model.show_outcome(report),
-            Some(Found::History(read)) => model.show_history(read),
-            None => {}
         })
     }
 
@@ -695,6 +721,7 @@ impl Session {
             count: plan.count,
             confirming: plan.confirming,
             action: plan.action.clone(),
+            action_label: plan.action_label.clone(),
             prompt: plan.prompt.clone(),
             hidden: plan.hidden.clone(),
             held: plan.held,
@@ -752,7 +779,7 @@ impl Session {
 
     /// Asks for a measurement. A measurement in progress, and a window that shows a named
     /// reading, accept none.
-    pub fn measure(&self) -> Begun {
+    pub fn measure(self: Arc<Self>) -> Begun {
         self.begin(|model| model.measure().then_some(Task::Measure))
     }
 
@@ -810,7 +837,7 @@ impl Session {
     /// Opens the plan's view and asks for a plan, which changes nothing on the disk. With
     /// `tolerate`, the plan proceeds although the system hides processes. A plan or a run in
     /// progress accepts none.
-    pub fn plan_reclaim(&self, tolerate: bool) -> Begun {
+    pub fn plan_reclaim(self: Arc<Self>, tolerate: bool) -> Begun {
         self.begin(|model| model.plan().then_some(Task::Plan { tolerate }))
     }
 
@@ -841,13 +868,13 @@ impl Session {
     /// Records a person's approval of the marked part of the plan, after the window asked
     /// once more. The work holds that part, and its run applies it through the core, which
     /// writes the journal. A request without the first press, and one during a run, start none.
-    pub fn plan_apply(&self) -> Begun {
+    pub fn plan_apply(self: Arc<Self>) -> Begun {
         self.begin(|model| model.approve().map(Task::Apply))
     }
 
     /// Leaves the plan's view. A run made the storage's figures stale, so the result then
     /// holds the work of a new measurement, where the model accepts one.
-    pub fn plan_close(&self) -> Begun {
+    pub fn plan_close(self: Arc<Self>) -> Begun {
         self.begin(|model| {
             let stale = model.plan_close();
             (stale && model.measure()).then_some(Task::Measure)
@@ -866,7 +893,7 @@ impl Session {
 
     /// Opens the history and asks for a reading of the journal. A reading in progress
     /// accepts none.
-    pub fn history(&self) -> Begun {
+    pub fn history(self: Arc<Self>) -> Begun {
         self.begin(|model| model.history().then_some(Task::History))
     }
 
@@ -887,6 +914,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use suds_core::development::Environment;
     use suds_window as model;
 
     use super::{Page, Reveal, Session, changes};
@@ -905,22 +935,66 @@ mod tests {
     #[test]
     fn a_second_request_gets_no_work_while_the_first_is_in_progress() {
         let session = Session::new();
-        let first = session.plan_reclaim(false);
+        let first = session.clone().plan_reclaim(false);
         assert!(first.work.is_some() && first.changes.page);
         assert!(matches!(session.page(), Page::Plan));
         assert!(session.plan().planning);
-        assert!(session.plan_reclaim(false).work.is_none());
+        assert!(session.clone().plan_reclaim(false).work.is_none());
     }
 
     #[test]
     fn work_that_has_not_run_installs_nothing() {
         let session = Session::new();
-        let begun = session.plan_reclaim(false);
+        let begun = session.clone().plan_reclaim(false);
         let work = begun.work.expect("the work of an accepted request");
         // The plan's view is still open and still planning, because no result arrived.
-        let changes = session.finish(work);
+        let changes = work.finish();
         assert!(!changes.plan && !changes.plan_rows);
         assert!(session.plan().planning);
+    }
+
+    #[test]
+    fn work_runs_once_and_its_result_reaches_its_session_once() {
+        // A home that holds no journal, so the act reads nothing of this workstation.
+        let home = tempfile::TempDir::new().unwrap();
+        let environment = Environment {
+            home: Some(home.path().canonicalize().unwrap()),
+            variables: HashMap::new(),
+        };
+        let session = Session::new();
+        let other = Session::new();
+        let work = session
+            .clone()
+            .history()
+            .work
+            .expect("the accepted request");
+        assert!(session.journal().loading);
+
+        work.run_in(&environment);
+        work.run_in(&environment);
+        let first = work.finish();
+        assert!(first.journal && first.journal_rows);
+        assert!(!session.journal().loading);
+        assert!(session.journal().error.is_empty());
+        assert!(session.journal_rows().is_empty());
+        // The result is spent, and it never reached the session that did not ask.
+        let second = work.finish();
+        assert!(!second.journal && !second.journal_rows);
+        assert!(matches!(other.page(), Page::Storage));
+        assert!(!other.journal().loading);
+        // The reading ended, so the session accepts the next request.
+        assert!(session.clone().history().work.is_some());
+    }
+
+    #[test]
+    fn work_that_a_window_drops_before_it_runs_releases_the_request() {
+        let session = Session::new();
+        let begun = session.clone().plan_reclaim(false);
+        assert!(begun.work.is_some());
+        assert!(session.clone().plan_reclaim(false).work.is_none());
+        drop(begun);
+        assert!(!session.plan().planning);
+        assert!(session.clone().plan_reclaim(false).work.is_some());
     }
 
     #[test]
@@ -929,16 +1003,17 @@ mod tests {
         // The first press asks about nothing, so the second approves nothing.
         session.plan_ask();
         assert!(!session.plan().confirming);
-        assert!(session.plan_apply().work.is_none());
+        assert!(session.clone().plan_apply().work.is_none());
         assert!(!session.plan().applying && !session.plan().has_outcome);
     }
 
     #[test]
     fn a_plan_view_that_closes_before_a_run_asks_for_no_measurement() {
         let session = Session::new();
-        assert!(session.plan_reclaim(false).work.is_some());
+        let planning = session.clone().plan_reclaim(false);
+        assert!(planning.work.is_some());
         // No run began, so the storage's figures still hold.
-        let closed = session.plan_close();
+        let closed = session.clone().plan_close();
         assert!(closed.work.is_none() && closed.changes.page);
         assert!(matches!(session.page(), Page::Storage));
         assert!(session.leave().may_close);

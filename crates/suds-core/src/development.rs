@@ -507,6 +507,12 @@ fn is_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
+/// Whether a store's marker stands at `path`. A symbolic link names an
+/// entry elsewhere, so it proves nothing about the store's own layout.
+fn marker_stands(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+}
+
 /// Whether `own` has the layout of Go's build cache: its notice, its trim
 /// record, and the first and the last of its 256 directories.
 fn go_build_cache(own: &Layout<'_>) -> bool {
@@ -942,7 +948,7 @@ pub(crate) fn inspect_with_tracker(
             } else if spec
                 .markers
                 .iter()
-                .any(|marker| fs::symlink_metadata(path.join(marker)).is_err())
+                .any(|marker| !marker_stands(&path.join(marker)))
             {
                 StoreStatus::Unrecognized
             } else {

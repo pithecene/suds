@@ -522,3 +522,23 @@ fn reports_each_virtual_machine_with_the_checkout_that_holds_it() {
     assert_eq!(report.totals.machines.count, 3);
     assert_eq!(report.totals.machines.logical_bytes, 30 + 5000 + 7000 + 930);
 }
+
+#[test]
+fn a_marker_that_is_a_symbolic_link_proves_no_store() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.home.join("elsewhere");
+    write(&elsewhere.join("real-http/0/response"), 20);
+    let pip = elsewhere.join("pip");
+    fs::create_dir_all(&pip).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("real-http"), pip.join("http-v2")).unwrap();
+    let mut environment = fixture.environment();
+    environment
+        .variables
+        .insert("PIP_CACHE_DIR".to_owned(), pip.clone().into_os_string());
+    let scan = inspect(&[], &environment);
+    let store = scan.stores.iter().find(|store| store.id == "pip.cache");
+    assert_eq!(
+        store.map(|store| (store.status, store.path.clone())),
+        Some((StoreStatus::Unrecognized, pip))
+    );
+}

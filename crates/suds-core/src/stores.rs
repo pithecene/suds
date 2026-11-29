@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -275,6 +276,11 @@ pub struct Trim {
     pub environment: Vec<(String, NativePath)>,
     /// What the program's command removes.
     pub removes: String,
+    /// Each directory where the program starts a removal and follows a
+    /// symbolic link, so a link there would carry the removal outside the
+    /// store. The trim refuses to plan or run while one of them is a link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<NativePath>,
 }
 
 impl Trim {
@@ -284,6 +290,7 @@ impl Trim {
             arguments,
             environment: Vec::new(),
             removes: removes.to_owned(),
+            unlinked: Vec::new(),
         }
     }
 
@@ -291,6 +298,38 @@ impl Trim {
         self.environment
             .push((variable.to_owned(), NativePath::new(path.to_path_buf())));
         self
+    }
+
+    fn unlinked_beneath(mut self, store: &Path, names: &[&str]) -> Self {
+        for name in names {
+            self.unlinked.push(NativePath::new(store.join(name)));
+        }
+        self
+    }
+
+    /// The reason the trim must not run, when a directory that the program
+    /// traverses is a symbolic link or Suds cannot tell whether it is one.
+    /// An absent directory holds nothing to remove.
+    pub fn refusal(&self) -> Option<String> {
+        for path in &self.unlinked {
+            match fs::symlink_metadata(path.as_path()) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Some(format!(
+                        "{} is a symbolic link, and the program's removal would follow it outside the store",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Some(format!(
+                        "Suds could not read {} to prove that it is no symbolic link: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// The command as a person would type it, for display alone.
@@ -311,6 +350,11 @@ impl Trim {
     }
 
     fn run(&self) -> Result<(), String> {
+        // The plan checked the directories, and a link may have appeared
+        // since, so the run checks them again before the program starts.
+        if let Some(reason) = self.refusal() {
+            return Err(reason);
+        }
         let mut command = Command::new(&self.program);
         for argument in &self.arguments {
             match argument {
@@ -425,7 +469,10 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
             vec![word("cache"), word("purge")],
             "every cached download and built wheel, which the next installation fetches or builds again",
         )
-        .with("PIP_CACHE_DIR", path?),
+        .with("PIP_CACHE_DIR", path?)
+        // The purge walks these directories and follows a link in them, and
+        // the variable confines nothing else.
+        .unlinked_beneath(path?, &["http", "http-v2", "wheels"]),
         "npm.cache" => Trim::new(
             &programs.npm,
             vec![word("cache"), word("clean"), word("--force")],
@@ -718,7 +765,10 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
                             "an entry changed at {newest}, after {idle_since}, so a build may write the store"
                         ),
                     },
-                    (None, Some(trim)) => Decision::Trim { trim },
+                    (None, Some(trim)) => match trim.refusal() {
+                        Some(reason) => Decision::Keep { reason },
+                        None => Decision::Trim { trim },
+                    },
                     (None, None) => Decision::Audit {
                         reason: "the store's program offers no trim".to_owned(),
                     },

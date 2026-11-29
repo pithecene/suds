@@ -65,6 +65,12 @@ Suds reports these stores and trims none of them:
 - A named Docker volume that no container uses may hold data that nothing
   regenerates. The plan lists each one as `awaits_person`, and Suds removes
   none.
+- A Docker volume that a container uses, named or anonymous, appears in
+  `docker.volumes-in-use` with the sum of the sizes. Nothing in Docker's
+  layout proves a volume derived, and a container holds it, so only its
+  owner removes one. The plan lists the entry as `audit`, and its reason
+  names the five largest volumes with their sizes, the largest first, so a
+  person sees where the space went.
 
 Another store whose newest entry changed within the idle time stays, because
 a build may write it. The journal records each trim with the store's size

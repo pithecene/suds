@@ -300,7 +300,11 @@ impl Trim {
         self
     }
 
+    /// Names the store and each directory beneath it that the program
+    /// traverses. The store comes first, because a link swapped in at the
+    /// store would carry every directory beneath it elsewhere.
     fn unlinked_beneath(mut self, store: &Path, names: &[&str]) -> Self {
+        self.unlinked.push(NativePath::new(store.to_path_buf()));
         for name in names {
             self.unlinked.push(NativePath::new(store.join(name)));
         }
@@ -308,10 +312,33 @@ impl Trim {
     }
 
     /// The reason the trim must not run, when a directory that the program
-    /// traverses is a symbolic link or Suds cannot tell whether it is one.
-    /// An absent directory holds nothing to remove.
+    /// traverses is a symbolic link or lies beneath one, or when Suds cannot
+    /// tell. An absent directory holds nothing to remove.
     pub fn refusal(&self) -> Option<String> {
         for path in &self.unlinked {
+            // Reading an entry's own metadata still follows a link among its
+            // ancestors, so the parent must resolve to itself.
+            if let Some(parent) = path.as_path().parent() {
+                match fs::canonicalize(parent) {
+                    Ok(resolved) if resolved == parent => {}
+                    Ok(resolved) => {
+                        return Some(format!(
+                            "{} lies beneath a symbolic link and resolves to {}",
+                            path.display(),
+                            resolved
+                                .join(path.as_path().file_name().unwrap_or_default())
+                                .display()
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Some(format!(
+                            "Suds could not resolve the directory above {}: {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
             match fs::symlink_metadata(path.as_path()) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Some(format!(

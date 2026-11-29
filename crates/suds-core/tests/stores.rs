@@ -31,12 +31,14 @@ struct Stubs {
 impl Stubs {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
-        for name in ["go", "pnpm", "ccache", "mise", "docker"] {
+        for name in [
+            "go", "pnpm", "ccache", "mise", "docker", "conan", "uv", "pip", "npm",
+        ] {
             let status = if name == "pnpm" { 1 } else { 0 };
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
                 dir.path().join("log").display()
             );
             program(&dir.path().join(name), &script, "755");
@@ -52,6 +54,10 @@ impl Stubs {
             ccache: stub("ccache"),
             mise: stub("mise"),
             docker: stub("docker"),
+            conan: stub("conan"),
+            uv: stub("uv"),
+            pip: stub("pip"),
+            npm: stub("npm"),
             search: None,
         }
     }
@@ -118,6 +124,11 @@ fn every_store() -> DevelopmentScan {
             9,
             StoreStatus::Unrecognized,
         ),
+        store("conan.cache", Ecosystem::Conan, 25, present),
+        store("uv.cache", Ecosystem::Uv, 11, present),
+        store("pip.cache", Ecosystem::Pip, 11, present),
+        store("npm.cache", Ecosystem::Npm, 11, present),
+        store("bazel.output-bases", Ecosystem::Bazel, 40, present),
     ])
 }
 
@@ -179,6 +190,10 @@ fn decides_each_store_by_its_budget_and_its_program() {
         "pnpm.store",
         "ccache.cache",
         "mise.installs",
+        "conan.cache",
+        "uv.cache",
+        "pip.cache",
+        "npm.cache",
         DOCKER_IMAGES,
         DOCKER_BUILD_CACHE,
         DOCKER_ANONYMOUS_VOLUMES,
@@ -192,6 +207,12 @@ fn decides_each_store_by_its_budget_and_its_program() {
     ));
     assert!(matches!(
         decision(&plan, "vcpkg.binary-cache"),
+        Decision::Audit { .. }
+    ));
+    // Bazel cleans one workspace's output base at a time and offers no trim
+    // of them all, so the store has no budget here.
+    assert!(matches!(
+        decision(&plan, "bazel.output-bases"),
         Decision::Audit { .. }
     ));
     assert!(plan.entries.iter().all(|entry| entry.id != "sccache.cache"));
@@ -312,6 +333,10 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
             "pnpm store prune --store-dir /stores/pnpm.store | | /".to_owned(),
             "ccache --trim-dir /stores/ccache.cache --trim-max-size 10485760Ki | | /".to_owned(),
             "mise prune --yes | MISE_DATA_DIR=/stores | /".to_owned(),
+            "conan cache clean * --build --temp | CONAN_HOME=/stores/conan.cache | /".to_owned(),
+            "uv cache prune | UV_CACHE_DIR=/stores/uv.cache | /".to_owned(),
+            "pip cache purge | PIP_CACHE_DIR=/stores/pip.cache | /".to_owned(),
+            "npm cache clean --force | npm_config_cache=/stores/npm.cache | /".to_owned(),
             "docker image prune --all --force | | /".to_owned(),
             format!("docker builder prune --force --keep-storage {cache_budget} | | /"),
             "docker volume prune --force | | /".to_owned(),
@@ -328,12 +353,15 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
         .map(|trim| trim.store.as_str())
         .collect();
     assert_eq!(failed, ["go.build-cache", "pnpm.store"]);
-    assert_eq!(report.freed_bytes, (1 + 2 + 13 + 114 + 3 + 39) * GIB);
+    assert_eq!(
+        report.freed_bytes,
+        (1 + 2 + 13 + 5 + 1 + 1 + 1 + 114 + 3 + 39) * GIB
+    );
 
     let summaries = JournalState::from_records(&read(&journal_dir).unwrap()).summaries();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].kind, RunKind::Stores);
-    assert_eq!(summaries[0].trims.len(), 8);
+    assert_eq!(summaries[0].trims.len(), 12);
     assert!(
         summaries[0].trims[0]
             .command

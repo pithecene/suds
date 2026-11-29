@@ -200,6 +200,123 @@ fn reports_each_store_with_the_proof_of_its_owner() {
 }
 
 #[test]
+fn finds_each_package_cache_by_its_programs_layout() {
+    let fixture = Fixture::new();
+    let home = &fixture.home;
+    write(&home.join(".conan2/p/cache.sqlite3"), 11);
+    write(&home.join(".conan2/p/b/boost1234/b/lib.a"), 300);
+    write(&home.join(".cache/uv/CACHEDIR.TAG"), 43);
+    write(&home.join(".cache/uv/.lock"), 0);
+    write(&home.join(".cache/uv/archive-v0/wheel/file.py"), 70);
+    let pip = if cfg!(target_os = "macos") {
+        home.join("Library/Caches/pip")
+    } else {
+        home.join(".cache/pip")
+    };
+    write(&pip.join("http-v2/0/response"), 90);
+    write(&home.join(".npm/_cacache/index-v5/entry"), 30);
+    write(&home.join(".cache/bazel/_bazel_tester/install/blob"), 60);
+    let mut environment = fixture.environment();
+    environment
+        .variables
+        .insert("USER".to_owned(), "tester".into());
+    let scan = inspect(&[], &environment);
+    let found = |id: &str| {
+        let store = scan.stores.iter().find(|store| store.id == id);
+        store.map(|store| {
+            (
+                store.status,
+                store.path.clone(),
+                store.measure.logical_bytes,
+            )
+        })
+    };
+    let present = StoreStatus::Present;
+    assert_eq!(
+        found("conan.cache"),
+        Some((present, home.join(".conan2"), 311))
+    );
+    assert_eq!(
+        found("uv.cache"),
+        Some((present, home.join(".cache/uv"), 113))
+    );
+    assert_eq!(found("pip.cache"), Some((present, pip, 90)));
+    assert_eq!(found("npm.cache"), Some((present, home.join(".npm"), 30)));
+    let bazel = found("bazel.output-bases");
+    if cfg!(target_os = "linux") {
+        assert_eq!(bazel, Some((present, home.join(".cache/bazel"), 60)));
+    } else {
+        assert_eq!(bazel, None);
+    }
+}
+
+#[test]
+fn a_package_cache_without_its_programs_layout_is_unrecognized() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.home.join("elsewhere");
+    // Conan 1's cache, a cache directory that another tool tagged, a pip
+    // cache of a release before `http-v2`, an npm directory with logs
+    // alone, and the output root of another user.
+    write(&elsewhere.join("conan/data/zlib/conanfile.py"), 10);
+    write(&elsewhere.join("uv/CACHEDIR.TAG"), 43);
+    write(&elsewhere.join("pip/http/0/response"), 20);
+    write(&elsewhere.join("npm/_logs/debug.log"), 30);
+    write(
+        &fixture.home.join(".cache/bazel/_bazel_other/install/blob"),
+        60,
+    );
+    let mut environment = fixture.environment();
+    for (name, directory) in [
+        ("CONAN_HOME", "conan"),
+        ("UV_CACHE_DIR", "uv"),
+        ("PIP_CACHE_DIR", "pip"),
+        ("npm_config_cache", "npm"),
+    ] {
+        let path = elsewhere.join(directory).into_os_string();
+        environment.variables.insert(name.to_owned(), path);
+    }
+    environment
+        .variables
+        .insert("USER".to_owned(), "tester".into());
+    let scan = inspect(&[], &environment);
+    let status = |id: &str| {
+        let store = scan.stores.iter().find(|store| store.id == id);
+        store.map(|store| (store.status, store.path.clone()))
+    };
+    let unrecognized = StoreStatus::Unrecognized;
+    assert_eq!(
+        status("conan.cache"),
+        Some((unrecognized, elsewhere.join("conan")))
+    );
+    assert_eq!(
+        status("uv.cache"),
+        Some((unrecognized, elsewhere.join("uv")))
+    );
+    assert_eq!(
+        status("pip.cache"),
+        Some((unrecognized, elsewhere.join("pip")))
+    );
+    assert_eq!(
+        status("npm.cache"),
+        Some((unrecognized, elsewhere.join("npm")))
+    );
+    if cfg!(target_os = "linux") {
+        let bazel = status("bazel.output-bases").map(|(status, _)| status);
+        assert_eq!(bazel, Some(unrecognized));
+    }
+
+    // Without the user's name, nothing names Bazel's directory, so the
+    // profile looks for none.
+    environment.variables.remove("USER");
+    let scan = inspect(&[], &environment);
+    assert!(
+        scan.stores
+            .iter()
+            .all(|store| store.id != "bazel.output-bases")
+    );
+}
+
+#[test]
 fn a_variable_moves_a_store_and_a_relative_value_does_not() {
     let fixture = Fixture::new();
     let elsewhere = fixture.home.join("elsewhere");

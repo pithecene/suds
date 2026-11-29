@@ -43,8 +43,8 @@ its steps, and a step that did not succeed states its reason.
 
 ## Layers
 
-The window stands on three crates, and each one knows only the crate
-beneath it. A fourth crate, `suds-build`, holds the text that a build
+The window stands on four crates, and each one knows only the crates
+beneath it. A fifth crate, `suds-build`, holds the text that a build
 states about itself.
 
 | Crate | Path | Holds |
@@ -52,12 +52,30 @@ states about itself.
 | `suds-core` | `crates/suds-core` | The measurements, the plans, the registry, and the journal |
 | `suds-build` | `crates/suds-build` | The version, the commit, the owner, and the licence that a build states |
 | `suds-view` | `crates/suds-view` | Each view as plain values, without an interface toolkit |
-| `suds-desktop` | `apps/desktop` | The Slint interface and its filling code |
+| `suds-window` | `crates/suds-window` | The window's model: its state, each item's text, and the parts of the screen that changed |
+| `suds-desktop` | `apps/desktop` | The Slint interface and the code that draws the model |
 
 The crate `suds-view` exists so that a view has one definition. A test reads a view
 without a display, and the window of another system draws the same values.
-A figure that the window shows belongs in `suds-view`. Only its text and
-its color belong in `apps/desktop`.
+A figure that the window shows belongs in `suds-view`.
+
+The crate `suds-window` exists so that the window has one behavior on each
+system. Decision [0005](../decisions/0005-macos-window.md) gives macOS a
+window of its own, and both windows draw this crate's model. An item's
+text, a selection's rule, and the order of a view's states belong in
+`suds-window`. Only an element's layout and its color belong in a window.
+
+Inside `crates/suds-window`, these files divide the work.
+
+- `src/present.rs` turns a value of the view model into an item's text. Its
+  functions are pure, and its tests need no display. The file `src/plan.rs`
+  does the same for a reclaim plan, and `src/history.rs` for the journal's
+  runs.
+- `src/items.rs` declares each item as plain text and values. A tint is a
+  color as `0xRRGGBB`.
+- `src/model.rs` holds the window's state and its screen. A window hands
+  each event to the model and then draws the parts that the model marks as
+  changed. The model starts no thread.
 
 Inside `apps/desktop`, these files divide the work.
 
@@ -66,12 +84,10 @@ Inside `apps/desktop`, these files divide the work.
 - `ui/controls.slint` declares the window's own buttons and its tones. The
   test `tests/keys.rs` imports it and sends each button its keys without a
   display, through the toolkit's test backend.
-- `src/present.rs` turns a value of the view model into an item's text. Its
-  functions are pure, and its tests need no display. The file `src/plan.rs`
-  does the same for a reclaim plan, and `src/history.rs` for the journal's
-  runs.
-- `src/main.rs` measures on a thread of its own, keeps the last reading,
-  and answers the interface's callbacks.
+- `src/items.rs` turns each item of the model into the interface's type.
+- `src/main.rs` hands each callback to the model, runs each measurement,
+  plan, and run on a thread of its own, and sets the interface's
+  properties from the parts of the screen that changed.
 
 ## Run
 
@@ -147,7 +163,7 @@ run could not trim. A sound schedule adds no notice.
 The window installs nothing. A notice names the command
 `suds schedule --install`, which plans the units, and `--apply`, which
 places them. The function `suds_view::upkeep` reads the standing, and
-`present::upkeep` holds the text.
+`suds_window::present::upkeep` holds the text.
 
 ### Projects
 
@@ -201,7 +217,7 @@ A plan of a partial inspection can miss a directory. The view then states
 the count of roots and of entries that Suds could not read.
 
 The function `suds_view::propose` builds the plan, and `suds_view::apply`
-runs it. The file `src/plan.rs` holds the view's text.
+runs it. The file `src/plan.rs` of `suds-window` holds the view's text.
 
 ### History
 
@@ -222,13 +238,13 @@ apart, and a screen reader receives the whole path. A step that did not
 succeed states its reason.
 
 The function `suds_view::history` reads the journal, and the file
-`src/history.rs` holds the view's text. The history reverses no move yet,
+`src/history.rs` of `suds-window` holds the view's text. The history reverses no move yet,
 so an undo still needs `suds undo`.
 
 ## Check
 
-The command `task desktop:check` builds the window, runs the tests of `suds-desktop` and
-`suds-view`, and lints both. CI runs the same task on Linux.
+The command `task desktop:check` builds the window, runs the tests of `suds-desktop`,
+`suds-view`, and `suds-window`, and lints each. CI runs the same task on Linux.
 
 A contributor without a free display can still see the window. An X server
 that draws to memory holds it, and ImageMagick saves the picture.
@@ -272,16 +288,19 @@ screen reader as nothing, so each new element takes `accessible-role` and
 
 ## New Views
 
-A new view takes four steps, in this order.
+A new view takes five steps, in this order.
 
 1. Add the view's values and their test to `suds-view`. Read the core
    through its public functions. Only an approved run writes, as
    `reclaim.rs` applies a plan through the core.
-2. Add the items' text to `present.rs`, with a test for each rule of
-   wording.
-3. Declare the view's elements in `window.slint`, each with its role and
+2. Add the items' text to `present.rs` in `suds-window`, with a test for
+   each rule of wording.
+3. Add the view's state and its part of the screen to `model.rs`, with a
+   test for each rule of its behavior.
+4. Declare the view's elements in `window.slint`, each with its role and
    its label.
-4. Fill the elements from `main.rs`, on the interface's thread.
+5. Set the elements' properties in `main.rs` from the part of the screen
+   that changed, on the interface's thread.
 
 A view that changes the disk follows item 5 of decision 0003. It builds a
 plan through the core, shows the plan, and applies it only on a person's

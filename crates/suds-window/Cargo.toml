@@ -1,0 +1,16 @@
+[package]
+name = "suds-window"
+description = "What the Suds window states and holds, as plain text and values that each system's window draws"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+suds-core.workspace = true
+suds-view.workspace = true
+
+[lints]
+workspace = true

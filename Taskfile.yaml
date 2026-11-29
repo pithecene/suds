@@ -72,8 +72,8 @@ tasks:
       - sh apps/desktop/install.sh target/release/suds-desktop
 
   desktop:check:
-    desc: Build, test, and lint the desktop application and its view model
+    desc: Build, test, and lint the desktop application, its view model, and the window's model
     cmds:
       - cargo build --locked -p suds-desktop
-      - cargo test --locked -p suds-desktop -p suds-view
-      - cargo clippy --locked -p suds-desktop -p suds-view --all-targets -- -D warnings
+      - cargo test --locked -p suds-desktop -p suds-view -p suds-window
+      - cargo clippy --locked -p suds-desktop -p suds-view -p suds-window --all-targets -- -D warnings

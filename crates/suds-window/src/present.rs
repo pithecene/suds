@@ -1,6 +1,5 @@
 //! The text and the figures of each item in the window, from the view model.
 
-use slint::{Color, SharedString};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use suds_core::pressure::Level;
@@ -11,14 +10,13 @@ use suds_view::{
     Upkeep, Workstation, Zone, bytes,
 };
 
-use crate::{BuildItem, ClassItem, FactItem, FrameItem, RowItem, StoreItem, TileItem};
+use crate::items::{BuildItem, ClassItem, FactItem, FrameItem, RowItem, StoreItem, TileItem};
 
 /// One tint for each class, in the order of the view model's classes.
 const TINTS: [u32; 6] = [0x4c7fe0, 0x8a72f0, 0xe0951c, 0x2f9e6b, 0xd9659a, 0x3fb1c4];
 
-fn tint(position: usize) -> Color {
-    let rgb = TINTS[position % TINTS.len()];
-    Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+fn tint(position: usize) -> u32 {
+    TINTS[position % TINTS.len()]
 }
 
 pub fn level(level: Level) -> (&'static str, i32) {
@@ -85,7 +83,7 @@ pub fn unread_saved(reason: Option<&str>) -> String {
 
 /// The notices of the saved reading that the window opens with: what that reading left
 /// unread. The measurement that follows states the schedule's.
-pub fn saved_notices(view: &Workstation) -> Vec<SharedString> {
+pub fn saved_notices(view: &Workstation) -> Vec<String> {
     let unread = notice(view.error_count, view.registry_error.as_deref());
     notices(&unread, "")
 }
@@ -127,10 +125,10 @@ pub fn notice(error_count: u64, registry_error: Option<&str>) -> String {
 
 /// Each notice of a whole reading: what the reading left unread, then what the scheduled
 /// maintenance needs from a person.
-pub fn notices(unread: &str, upkeep: &str) -> Vec<SharedString> {
+pub fn notices(unread: &str, upkeep: &str) -> Vec<String> {
     let lines = unread.lines().chain(upkeep.lines());
     let stated = lines.filter(|line| !line.is_empty());
-    stated.map(SharedString::from).collect()
+    stated.map(str::to_owned).collect()
 }
 
 /// What the scheduled maintenance needs from a person, or nothing for a sound schedule.
@@ -177,7 +175,7 @@ pub fn upkeep(upkeep: &Upkeep) -> String {
 pub fn class(position: usize, class: &Class) -> ClassItem {
     ClassItem {
         label: class.label.as_str().into(),
-        detail: format!("{} · {}", bytes(class.bytes), class.count).into(),
+        detail: format!("{} · {}", bytes(class.bytes), class.count),
         share: class.share,
         tint: tint(position),
     }
@@ -241,7 +239,7 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
 }
 
 /// The tint of a checkout's source: one for a repository's main checkout, one for a worktree.
-fn source_tint(linked: bool) -> Color {
+fn source_tint(linked: bool) -> u32 {
     tint(usize::from(linked))
 }
 
@@ -268,13 +266,13 @@ pub fn project_row(project: &Project, open: bool, home: Option<&str>) -> RowItem
         project: true,
         open,
         name: project.name.as_str().into(),
-        caption: format!("{caption} · {}", short(&project.key, home)).into(),
-        total: bytes(project.total_bytes()).into(),
-        build: build(project.build_bytes).into(),
-        modified: day(&project.newest_modified).into(),
+        caption: format!("{caption} · {}", short(&project.key, home)),
+        total: bytes(project.total_bytes()),
+        build: build(project.build_bytes),
+        modified: day(&project.newest_modified),
         share: project.share,
         build_share: share(project.build_bytes, project.total_bytes()),
-        state: SharedString::new(),
+        state: String::new(),
         state_rank: 0,
         tint: source_tint(false),
     }
@@ -292,14 +290,13 @@ pub fn checkout_row(checkout: &Checkout, largest: u64, home: Option<&str>) -> Ro
             format!("worktree · {}", short(&checkout.parent, home))
         } else {
             format!("clone · {}", short(&checkout.parent, home))
-        }
-        .into(),
-        total: bytes(checkout.total_bytes()).into(),
-        build: build(checkout.build_bytes).into(),
-        modified: day(&checkout.newest_modified).into(),
+        },
+        total: bytes(checkout.total_bytes()),
+        build: build(checkout.build_bytes),
+        modified: day(&checkout.newest_modified),
         share: share(checkout.total_bytes(), largest),
         build_share: share(checkout.build_bytes, checkout.total_bytes()),
-        state: state.into(),
+        state,
         state_rank,
         tint: source_tint(checkout.linked),
     }
@@ -308,7 +305,7 @@ pub fn checkout_row(checkout: &Checkout, largest: u64, home: Option<&str>) -> Ro
 fn fact(label: &str, value: String) -> FactItem {
     FactItem {
         label: label.into(),
-        value: value.into(),
+        value,
     }
 }
 
@@ -379,8 +376,7 @@ pub fn frame(frame: &Frame, project: &Project) -> FrameItem {
             count(project.members.len(), "checkout", "checkouts"),
             bytes(project.total_bytes()),
             build(project.build_bytes)
-        )
-        .into(),
+        ),
         labelled: frame.labelled,
         detailed: frame.detailed,
     }
@@ -412,7 +408,7 @@ pub fn tile(tile: &Tile, checkout: &Checkout, project: &Project) -> TileItem {
         bh,
         id: i32::try_from(tile.checkout).unwrap_or(-1),
         name: checkout.name.as_str().into(),
-        tip: tip.into(),
+        tip,
         tint: source_tint(checkout.linked),
     }
 }
@@ -431,8 +427,8 @@ pub fn builds(checkout: &Checkout) -> Vec<BuildItem> {
                 .map_or(build.path.as_str(), |rest| rest.trim_start_matches('/'))
                 .into(),
             ecosystem: build.ecosystem.as_str().into(),
-            size: bytes(build.bytes).into(),
-            modified: day(&build.newest_modified).into(),
+            size: bytes(build.bytes),
+            modified: day(&build.newest_modified),
         })
         .collect()
 }
@@ -448,8 +444,8 @@ fn store(store: &Store) -> StoreItem {
     StoreItem {
         id: store.id.as_str().into(),
         path: store.path.as_str().into(),
-        size: bytes(store.bytes).into(),
-        budget: budget.into(),
+        size: bytes(store.bytes),
+        budget,
         share: store.share,
         over: store.standing == StoreStanding::Over,
         absent: matches!(
@@ -473,8 +469,8 @@ fn store_group(group: &StoreGroup, open: bool) -> StoreItem {
     StoreItem {
         id: group.label.as_str().into(),
         path: "".into(),
-        size: bytes(group.bytes).into(),
-        budget: caption.into(),
+        size: bytes(group.bytes),
+        budget: caption,
         share: group.share,
         over: group.over > 0,
         absent: group.absent(),

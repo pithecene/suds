@@ -4415,6 +4415,7 @@ dependencies = [
  "suds-build",
  "suds-core",
  "suds-view",
+ "suds-window",
  "tempfile",
 ]
 
@@ -4427,6 +4428,14 @@ dependencies = [
  "serde_json",
  "suds-core",
  "tempfile",
+]
+
+[[package]]
+name = "suds-window"
+version = "0.1.10"
+dependencies = [
+ "suds-core",
+ "suds-view",
 ]
 
 [[package]]

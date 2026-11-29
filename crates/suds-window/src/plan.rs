@@ -7,8 +7,8 @@ use suds_core::reclaim::execute::ReclaimReport;
 use suds_core::reclaim::plan::{Kept, Subject};
 use suds_view::{Entry, KeptGroup, Proposal, bytes};
 
+use crate::items::{KeptItem, OutcomeItem, PlanItem};
 use crate::present::{count, short};
-use crate::{KeptItem, OutcomeItem, PlanItem};
 
 /// The last part of a path, which names a directory in a row.
 fn last(path: &str) -> &str {
@@ -43,11 +43,11 @@ pub fn row(entry: &Entry, excluded: &BTreeSet<usize>) -> PlanItem {
     }
     PlanItem {
         id: i32::try_from(entry.candidate).unwrap_or(-1),
-        name: name(entry).into(),
-        caption: caption.into(),
+        name: name(entry),
+        caption,
         // The plan's last fact is the one that decided it, as the command prints it.
         reason: entry.evidence.last().map_or("", String::as_str).into(),
-        size: bytes(entry.bytes).into(),
+        size: bytes(entry.bytes),
         included: !excluded.contains(&entry.candidate),
         checkout: entry.subject == Subject::LinkedCheckout,
     }
@@ -89,8 +89,7 @@ pub fn kept(group: &KeptGroup) -> KeptItem {
             "{} · {}",
             count(group.count, "directory", "directories"),
             bytes(group.bytes)
-        )
-        .into(),
+        ),
     }
 }
 
@@ -172,12 +171,11 @@ pub fn evidence(proposal: &Proposal, candidate: usize, home: Option<&str>) -> Ve
 /// One row for each removal of a run, and the line that sums the run up.
 pub fn outcome(report: &ReclaimReport, home: Option<&str>) -> (Vec<OutcomeItem>, String) {
     let rows = report.removals.iter().map(|removal| OutcomeItem {
-        path: short(&removal.path.display(), home).into(),
+        path: short(&removal.path.display(), home),
         detail: match &removal.refusal {
             None => format!("removed · {}", bytes(removal.freed_bytes)),
             Some(reason) => format!("kept · {reason}"),
-        }
-        .into(),
+        },
         removed: removal.removed,
     });
     let rows: Vec<OutcomeItem> = rows.collect();

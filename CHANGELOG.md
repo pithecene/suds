@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Container volumes in use**: `suds stores` reports the Docker volumes that a container uses in a `docker.volumes-in-use` entry, with their summed size and an `audit` reason that names the five largest volumes, the largest first. Suds trims none of them. Before this change the plan read only the volumes that no container uses, so a large volume that a running engine held appeared in no plan, journal, or report.
+
 ### Changed
 
 - **A paused scheduled run still measures**: while `pause.json` is active, `suds maintain` takes the same bounded observation slice as `suds maintain --observe` and records the pressure. It reclaims nothing, trims no store, and leaves the pause as written. Before this change a paused scheduled run returned the last recorded pressure and refreshed nothing. Only an explicit `suds maintain --observe` refreshed the reading, and a client that held work on a hard reading waited on one.

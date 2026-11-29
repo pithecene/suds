@@ -41,6 +41,12 @@ pub const DOCKER_BUILD_CACHE: &str = "docker.build-cache";
 pub const DOCKER_ANONYMOUS_VOLUMES: &str = "docker.anonymous-volumes";
 /// The identifier of the named volumes that no container uses.
 pub const DOCKER_NAMED_VOLUMES: &str = "docker.named-volumes";
+/// The identifier of the volumes that a container uses.
+pub const DOCKER_VOLUMES_IN_USE: &str = "docker.volumes-in-use";
+
+/// How many volumes in use the reason of a plan names. A person looks for
+/// the volume that holds the space, and the largest ones come first.
+const VOLUMES_IN_USE_NAMED: usize = 5;
 
 /// The size in bytes that each store may reach before its program trims it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,6 +457,9 @@ pub struct EngineUsage {
     pub unused_anonymous_volumes: u64,
     /// The named volumes that no container uses, each with its size.
     pub unused_named_volumes: Vec<(String, u64)>,
+    /// The volumes that a container uses, named or anonymous, each with its
+    /// size, the largest first.
+    pub volumes_in_use: Vec<(String, u64)>,
 }
 
 /// Asks the container engine for its disk usage. The engine reports each
@@ -494,10 +503,13 @@ fn parse_engine_usage(json: &[u8]) -> Result<EngineUsage, String> {
         ..EngineUsage::default()
     };
     for volume in rows("Volumes") {
+        let bytes = size(volume, "Size");
         if volume["Links"].as_str() != Some("0") {
+            if let Some(name) = volume["Name"].as_str() {
+                usage.volumes_in_use.push((name.to_owned(), bytes));
+            }
             continue;
         }
-        let bytes = size(volume, "Size");
         let anonymous = volume["Labels"]
             .as_str()
             .is_some_and(|labels| labels.contains("com.docker.volume.anonymous"));
@@ -507,6 +519,15 @@ fn parse_engine_usage(json: &[u8]) -> Result<EngineUsage, String> {
             usage.unused_named_volumes.push((name.to_owned(), bytes));
         }
     }
+    // The largest volume leads, so the plan names the one that holds the
+    // space. The name breaks a tie, so two runs list the volumes alike.
+    usage
+        .volumes_in_use
+        .sort_by(|(left_name, left_bytes), (right_name, right_bytes)| {
+            right_bytes
+                .cmp(left_bytes)
+                .then_with(|| left_name.cmp(right_name))
+        });
     Ok(usage)
 }
 
@@ -723,7 +744,56 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             },
         });
     }
+    if !usage.volumes_in_use.is_empty() {
+        entries.push(Entry {
+            id: DOCKER_VOLUMES_IN_USE.to_owned(),
+            path: None,
+            measured_bytes: Some(usage.volumes_in_use.iter().map(|(_, bytes)| bytes).sum()),
+            budget_bytes: None,
+            decision: Decision::Audit {
+                reason: volumes_in_use_reason(&usage.volumes_in_use),
+            },
+        });
+    }
     entries
+}
+
+/// The reason that a plan states for the volumes in use. Nothing in the
+/// engine's layout proves a volume derived, and a container holds each one,
+/// so Suds trims none and names the largest for a person to see.
+fn volumes_in_use_reason(volumes: &[(String, u64)]) -> String {
+    let named: Vec<String> = volumes
+        .iter()
+        .take(VOLUMES_IN_USE_NAMED)
+        .map(|(name, bytes)| format!("{name} ({})", binary_size(*bytes)))
+        .collect();
+    let mut reason = format!(
+        "a container uses each volume, so only its owner removes one: {}",
+        named.join(", ")
+    );
+    let others = volumes.len().saturating_sub(VOLUMES_IN_USE_NAMED);
+    if others > 0 {
+        reason.push_str(&format!(", and {others} more"));
+    }
+    reason
+}
+
+/// A size in binary units with one decimal place, as a person reads it in
+/// a reason.
+fn binary_size(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the figure is for display, and one decimal place hides the loss"
+    )]
+    let value = bytes as f64;
+    if bytes >= GIB {
+        format!("{:.1} GiB", value / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", value / MIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// The result of one stores run.
@@ -938,7 +1008,9 @@ mod tests {
             "Volumes": [
                 {"Name": "aaa", "Labels": "com.docker.volume.anonymous=", "Links": "0", "Size": "100MB"},
                 {"Name": "bbb", "Labels": "com.docker.volume.anonymous=", "Links": "1", "Size": "900MB"},
-                {"Name": "database", "Labels": "", "Links": "0", "Size": "300MB"}
+                {"Name": "database", "Labels": "", "Links": "0", "Size": "300MB"},
+                {"Name": "postgres", "Labels": "", "Links": "1", "Size": "6.4GB"},
+                {"Name": "engine-state", "Labels": "", "Links": "2", "Size": "127.5GB"}
             ],
             "Containers": []
         }"#;
@@ -949,6 +1021,16 @@ mod tests {
         assert_eq!(
             usage.unused_named_volumes,
             [("database".to_owned(), 300_000_000)]
+        );
+        // A volume that a container uses joins no trimmed store, and the
+        // largest leads.
+        assert_eq!(
+            usage.volumes_in_use,
+            [
+                ("engine-state".to_owned(), 127_500_000_000),
+                ("postgres".to_owned(), 6_400_000_000),
+                ("bbb".to_owned(), 900_000_000),
+            ]
         );
     }
 }

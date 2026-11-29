@@ -43,9 +43,9 @@ reader access still need testing on macOS.
 
 ## Bindings
 
-The trial of 2026-11-29 ran on a macOS workstation with the pinned Rust
-1.98.1 and with Swift 6.3.3 from the Command Line Tools. The workstation
-held no Xcode.
+The trial of 2026-11-29 ran on a macOS workstation. It used the pinned Rust
+1.98.1 and Swift 6.3.3, which the Command Line Tools supply. The
+workstation held no Xcode.
 
 | Binding | Result under `unsafe_code = "deny"` |
 | :--- | :--- |
@@ -71,7 +71,7 @@ The trial opened no window and built no application bundle.
 - **The web view of decision 0001.** Developers could reuse the React
   components. The owner asked for the system's own controls.
 - **A second copy of the window's rules in Swift.** The Slint window's
-  code would stay as it was. Each rule of wording and of selection would
+  code would stay unchanged. Each rule of wording and of selection would
   then stand twice, and the two windows would drift apart.
 - **A hand-written C interface.** The workspace would gain no dependency.
   Each exported function needs `unsafe` code, which the workspace denies.

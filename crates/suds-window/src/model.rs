@@ -514,7 +514,7 @@ impl Model {
     /// opening.
     fn draw(&mut self, view: Workstation) {
         let storage = &mut self.screen.storage;
-        // The clock is read once the reading is in hand, so a reading of the day before states
+        // The model reads the clock once it holds the reading, so a reading of the day before states
         // its day even when its load ran past midnight.
         storage.observed = present::measured(&view.observed_at, now());
         if let Some(card) = &view.pressure {

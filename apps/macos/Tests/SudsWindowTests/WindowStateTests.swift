@@ -28,7 +28,11 @@ private func override(_ name: String, with value: String) -> () -> Void {
 /// A delegate that records what reaches it and answers a close request as told.
 @MainActor
 private final class Recorder: NSObject, NSWindowDelegate {
-    func windowDidResize(_ notification: Notification) {}
+    private(set) var resizes = 0
+
+    func windowDidResize(_ notification: Notification) {
+        resizes += 1
+    }
 }
 
 @MainActor
@@ -144,6 +148,10 @@ private final class Recorder: NSObject, NSWindowDelegate {
         closing.wrap(recorder)
         #expect(closing.responds(to: resize))
         #expect(closing.forwardingTarget(for: resize) as AnyObject? === recorder)
+        // A message that the closing delegate does not answer reaches the other one, once.
+        let proxy: NSWindowDelegate = closing
+        proxy.windowDidResize?(Notification(name: NSWindow.didResizeNotification))
+        #expect(recorder.resizes == 1)
         #expect(!closing.responds(to: #selector(NSWindowDelegate.windowDidMove(_:))))
     }
 
@@ -154,5 +162,16 @@ private final class Recorder: NSObject, NSWindowDelegate {
         #expect(ProjectsCard.mapHeight(free: least) == ProjectsCard.leastMap)
         // Thirty points more give the map twelve and the outline eighteen.
         #expect(ProjectsCard.mapHeight(free: least + 30) == ProjectsCard.leastMap + 12)
+    }
+
+    @Test func theNoticeListKeepsItsOwnHeightUpToTheLimit() {
+        let most = NoticeList.most
+        #expect(NoticeList.shown(asked: 120) == 120)
+        #expect(NoticeList.shown(asked: most) == most)
+        #expect(NoticeList.shown(asked: most + 500) == most)
+        // A list that grows short again takes its own height again.
+        #expect(NoticeList.shown(asked: 80) == 80)
+        // Before the first measurement the list still has a height to measure in.
+        #expect(NoticeList.shown(asked: 0) == 1)
     }
 }

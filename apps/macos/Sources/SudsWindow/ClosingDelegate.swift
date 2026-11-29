@@ -18,7 +18,7 @@ public final class ClosingDelegate: NSObject, NSWindowDelegate {
         if window.delegate === self {
             return
         }
-        inner = window.delegate
+        wrap(window.delegate)
         window.delegate = self
     }
 

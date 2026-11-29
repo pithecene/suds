@@ -97,13 +97,19 @@ struct PressureCard: View {
 }
 
 /// The notices of a whole reading, one for each line.
-private struct NoticeList: View {
+struct NoticeList: View {
     let notices: [String]
     /// The height that the whole list asks for.
     @State private var height: CGFloat = 0
 
     /// The most that the popover shows before its list scrolls.
-    private static let most: CGFloat = 360
+    static let most: CGFloat = 360
+
+    /// The height of the popover's list for a list that asks for `asked` points: its own
+    /// height up to the limit, and the limit past it.
+    static func shown(asked: CGFloat) -> CGFloat {
+        min(max(asked, 1), most)
+    }
 
     var body: some View {
         // A reading may hold a notice for each store that a trim failed on. A short list
@@ -117,7 +123,7 @@ private struct NoticeList: View {
                 }
             )
         }
-        .frame(width: 460, height: min(max(height, 1), Self.most))
+        .frame(width: 460, height: Self.shown(asked: height))
     }
 
     private var list: some View {

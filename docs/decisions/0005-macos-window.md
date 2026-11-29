@@ -29,11 +29,16 @@ reader access still need testing on macOS.
    maintenance rules, as item 2 of decision 0003 requires.
 6. Both windows draw one model. The crate `suds-window` holds the window's
    state, each item's text, and the parts of the screen that changed, and
-   it names no interface toolkit. A window holds an element's layout and
-   its color alone, so the two windows state one text and follow one rule.
+   it names no interface toolkit. The model also holds the approval of a
+   run: its first press asks once more, and only its second press returns
+   a plan to apply. A window holds an element's layout and its color alone,
+   so the two windows state one text and follow one rule.
 7. The Swift window reaches that model through the crate `suds-macos` in
    `apps/macos`. UniFFI generates the crate's Swift interface and the C
-   scaffolding beneath it. The section Bindings below holds the trial.
+   scaffolding beneath it. The window calls the model from its main thread
+   alone. A slow act runs on another thread as the one-use work of an
+   accepted request, and its result returns to the model on the main
+   thread. The section Bindings below holds the trial.
 
 ## Bindings
 

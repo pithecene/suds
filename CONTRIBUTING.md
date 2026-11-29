@@ -27,14 +27,16 @@ application. Neither interface invokes the other.
 | `task inspect -- ARGS` | Run the debug build of `suds inspect` with `ARGS` |
 | `task desktop` | Run the desktop application |
 | `task desktop:install` | Install the desktop application for this user |
-| `task desktop:check` | Build, test, and lint the desktop application and its view model |
+| `task desktop:check` | Build, test, and lint the desktop application, its view model, and the window's model |
+| `task macos:check` | Build, test, and lint the macOS window's bridge, and run its Swift caller |
 
 The `task check` command needs no network service, container, or elevated
 privilege once `mise install` has run. The `task desktop:check` command
-needs a display's libraries, and CI runs it on Linux.
+needs a display's libraries, and CI runs it on Linux. The `task macos:check`
+command needs a Swift compiler, and CI runs it on macOS.
 
-Each pull request passes `task check` on macOS and on Linux in CI, and
-`task desktop:check` on Linux.
+Each pull request passes `task check` on macOS and on Linux in CI,
+`task desktop:check` on Linux, and `task macos:check` on macOS.
 
 ## Tests
 

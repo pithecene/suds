@@ -2,15 +2,18 @@
 //!
 //! UniFFI generates the Swift interface of this crate, so the Swift window calls `suds-core`
 //! in process, as decision 0005 requires. The Swift window hands each event to a `Session`
-//! and draws the parts of the screen that the session marks as changed. Each type here is a
-//! record of plain values, because the generated interface carries no Rust type of the model.
+//! on its main thread and draws the parts of the screen that the session marks as changed.
+//! A slow act runs as `Work` on a thread of the window's own, and its result returns to the
+//! session on the main thread. Each type here is a record of plain values, because the
+//! generated interface carries no Rust type of the model.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use suds_core::development::Environment;
+use suds_core::reclaim::execute::ReclaimReport;
 use suds_core::reclaim::plan::ReclaimPlan;
-use suds_view::{Grouping, Sort};
+use suds_view::{Grouping, History, Proposal, Sort};
 use suds_window as model;
 
 uniffi::setup_scaffolding!();
@@ -219,38 +222,47 @@ pub struct Selection {
     pub row: Option<i32>,
 }
 
+/// The plan's view apart from its lists, which `PlanRows`, the marks, and the results carry.
 #[derive(uniffi::Record)]
 pub struct PlanView {
     pub planning: bool,
     pub applying: bool,
     pub error: String,
-    pub rows: Vec<PlanItem>,
-    pub kept: Vec<KeptItem>,
     pub summary: String,
     pub count: i32,
+    /// Whether the window asks once more before a run. An approval runs only then.
+    pub confirming: bool,
     pub action: String,
+    pub prompt: String,
     pub hidden: String,
     pub held: bool,
     pub selected: Option<i32>,
     pub closing: bool,
     pub evidence: Vec<String>,
     pub has_outcome: bool,
-    pub outcome_rows: Vec<OutcomeItem>,
     pub outcome_summary: String,
 }
 
+/// The plan's removals and the groups that it keeps.
+#[derive(uniffi::Record)]
+pub struct PlanRows {
+    pub rows: Vec<PlanItem>,
+    pub kept: Vec<KeptItem>,
+}
+
+/// The history apart from its list of runs.
 #[derive(uniffi::Record)]
 pub struct Journal {
     pub loading: bool,
     pub error: String,
-    pub rows: Vec<RunItem>,
     pub summary: String,
     pub selected: Option<i32>,
     pub run: String,
     pub steps: Vec<StepItem>,
 }
 
-/// The parts of the screen that changed since the window last drew them.
+/// The parts of the screen that changed since the window last drew them. Each part has a
+/// reader of its own on the session, so the window copies only what changed.
 #[derive(uniffi::Record)]
 pub struct Changes {
     pub page: bool,
@@ -263,18 +275,25 @@ pub struct Changes {
     pub plan_rows: bool,
     pub plan_marks: bool,
     pub outcome: bool,
-    pub unconfirm: bool,
     pub journal: bool,
     pub journal_rows: bool,
     pub reveal: Option<Reveal>,
     pub quit: bool,
 }
 
-/// What the first half of a slow act changed, and whether the window should run its second
-/// half on a thread of its own.
+/// What a request for a slow act changed, and the work of an accepted request. The window
+/// calls `run` on the work from a thread of its own, and then hands the work back to
+/// `Session::finish` on its main thread.
 #[derive(uniffi::Record)]
 pub struct Begun {
-    pub started: bool,
+    pub changes: Changes,
+    pub work: Option<Arc<Work>>,
+}
+
+/// Whether the window may close now, and what the question changed.
+#[derive(uniffi::Record)]
+pub struct Leave {
+    pub may_close: bool,
     pub changes: Changes,
 }
 
@@ -433,7 +452,6 @@ fn changes(changed: model::Changed) -> Changes {
         plan_rows: changed.plan_rows,
         plan_marks: changed.plan_marks,
         outcome: changed.outcome,
-        unconfirm: changed.unconfirm,
         journal: changed.journal,
         journal_rows: changed.journal_rows,
         reveal: changed.reveal.map(|reveal| match reveal {
@@ -457,13 +475,88 @@ pub fn build_notice() -> Vec<String> {
     suds_build::notice().map(str::to_owned).to_vec()
 }
 
-/// One window's model, which the Swift window reaches from its main thread and from the
-/// thread of each slow act.
+/// The slow act of one accepted request.
+enum Task {
+    Measure,
+    /// A plan, with whether it proceeds although the system hides processes.
+    Plan {
+        tolerate: bool,
+    },
+    /// The run of the part of a plan that a person approved.
+    Apply(ReclaimPlan),
+    History,
+}
+
+/// What a slow act found.
+enum Found {
+    Reading(model::Reading),
+    Plan(Result<Proposal, String>),
+    Outcome(Result<ReclaimReport, String>),
+    History(Result<History, String>),
+}
+
+/// The work of one accepted request. It runs once and its result is taken once, so a second
+/// call starts no second act and installs no second result. The request holds what it
+/// approved, so no later request can replace it.
+#[derive(uniffi::Object)]
+pub struct Work {
+    task: Mutex<Option<Task>>,
+    found: Mutex<Option<Found>>,
+}
+
+impl Work {
+    fn of(task: Task) -> Arc<Self> {
+        Arc::new(Work {
+            task: Mutex::new(Some(task)),
+            found: Mutex::new(None),
+        })
+    }
+
+    fn take_found(&self) -> Option<Found> {
+        let mut found = self
+            .found
+            .lock()
+            .expect("no act panics while it holds its result");
+        found.take()
+    }
+}
+
+#[uniffi::export]
+impl Work {
+    /// Runs the act through the core. It touches no model, so the window calls it from a
+    /// thread of its own. A second call runs nothing.
+    pub fn run(&self) {
+        let task = self
+            .task
+            .lock()
+            .expect("no act panics while it holds its task")
+            .take();
+        let Some(task) = task else {
+            return;
+        };
+        let environment = Environment::of_process();
+        let found = match task {
+            Task::Measure => Found::Reading(model::reading(&environment)),
+            Task::Plan { tolerate } => {
+                Found::Plan(suds_view::propose(&environment, tolerate, model::now()))
+            }
+            Task::Apply(chosen) => {
+                Found::Outcome(suds_view::apply(&environment, &chosen, model::now()))
+            }
+            Task::History => Found::History(suds_view::history(&environment)),
+        };
+        *self
+            .found
+            .lock()
+            .expect("no act panics while it holds its result") = Some(found);
+    }
+}
+
+/// One window's model. The Swift window calls it from its main thread alone, so a row's
+/// position always names the row that the window shows.
 #[derive(uniffi::Object)]
 pub struct Session {
     model: Mutex<model::Model>,
-    /// The approved part of a plan, between the approval and its run.
-    chosen: Mutex<Option<ReclaimPlan>>,
 }
 
 impl Session {
@@ -480,13 +573,13 @@ impl Session {
         changes(model.take_changes())
     }
 
-    /// Hands the first half of a slow act to the model.
-    fn begin(&self, begin: impl FnOnce(&mut model::Model) -> bool) -> Begun {
+    /// Hands a request for a slow act to the model, which accepts it or refuses it.
+    fn begin(&self, begin: impl FnOnce(&mut model::Model) -> Option<Task>) -> Begun {
         let mut model = self.model();
-        let started = begin(&mut model);
+        let task = begin(&mut model);
         Begun {
-            started,
             changes: changes(model.take_changes()),
+            work: task.map(Work::of),
         }
     }
 }
@@ -500,7 +593,6 @@ impl Session {
         let home = home.map(|home| home.to_string_lossy().into_owned());
         Arc::new(Session {
             model: Mutex::new(model::Model::new(home)),
-            chosen: Mutex::new(None),
         })
     }
 
@@ -510,6 +602,19 @@ impl Session {
         self.event(|model| match std::env::var_os(SHOWN) {
             Some(path) => model.open_named(Path::new(&path)),
             None => model.open_last(&Environment::of_process()),
+        })
+    }
+
+    /// Installs what an accepted request's work found, and returns what it changed. Work
+    /// that has not run, and work whose result a call already took, install nothing.
+    pub fn finish(&self, work: Arc<Work>) -> Changes {
+        let found = work.take_found();
+        self.event(|model| match found {
+            Some(Found::Reading(reading)) => model.show(reading),
+            Some(Found::Plan(proposal)) => model.show_plan(proposal),
+            Some(Found::Outcome(report)) => model.show_outcome(report),
+            Some(Found::History(read)) => model.show_history(read),
+            None => {}
         })
     }
 
@@ -578,6 +683,7 @@ impl Session {
         self.model().screen().stores.iter().map(store).collect()
     }
 
+    /// The plan's view apart from its lists. The change `plan` marks it.
     pub fn plan(&self) -> PlanView {
         let model = self.model();
         let plan = &model.screen().plan;
@@ -585,29 +691,53 @@ impl Session {
             planning: plan.planning,
             applying: plan.applying,
             error: plan.error.clone(),
-            rows: plan.rows.iter().map(removal).collect(),
-            kept: plan.kept.iter().map(kept).collect(),
             summary: plan.summary.clone(),
             count: plan.count,
+            confirming: plan.confirming,
             action: plan.action.clone(),
+            prompt: plan.prompt.clone(),
             hidden: plan.hidden.clone(),
             held: plan.held,
             selected: plan.selected,
             closing: plan.closing,
             evidence: plan.evidence.clone(),
             has_outcome: plan.has_outcome,
-            outcome_rows: plan.outcome_rows.iter().map(outcome).collect(),
             outcome_summary: plan.outcome_summary.clone(),
         }
     }
 
+    /// The plan's removals and kept groups. The change `plan_rows` marks them.
+    pub fn plan_rows(&self) -> PlanRows {
+        let model = self.model();
+        let plan = &model.screen().plan;
+        PlanRows {
+            rows: plan.rows.iter().map(removal).collect(),
+            kept: plan.kept.iter().map(kept).collect(),
+        }
+    }
+
+    /// Whether a run removes each of the plan's rows, in the rows' order. The change
+    /// `plan_marks` marks them, and a row keeps its text.
+    pub fn plan_marks(&self) -> Vec<bool> {
+        let model = self.model();
+        let rows = model.screen().plan.rows.iter();
+        rows.map(|row| row.included).collect()
+    }
+
+    /// What a run did with each directory. The change `outcome` marks them.
+    pub fn outcome_rows(&self) -> Vec<OutcomeItem> {
+        let model = self.model();
+        let rows = model.screen().plan.outcome_rows.iter();
+        rows.map(outcome).collect()
+    }
+
+    /// The history apart from its list of runs. The change `journal` marks it.
     pub fn journal(&self) -> Journal {
         let model = self.model();
         let journal = &model.screen().journal;
         Journal {
             loading: journal.loading,
             error: journal.error.clone(),
-            rows: journal.rows.iter().map(run).collect(),
             summary: journal.summary.clone(),
             selected: journal.selected,
             run: journal.run.clone(),
@@ -615,16 +745,15 @@ impl Session {
         }
     }
 
-    /// Begins a measurement. The window runs `measure` on a thread of its own when it started.
-    pub fn begin_measure(&self) -> Begun {
-        self.begin(model::Model::measure)
+    /// The history's runs. The change `journal_rows` marks them.
+    pub fn journal_rows(&self) -> Vec<RunItem> {
+        self.model().screen().journal.rows.iter().map(run).collect()
     }
 
-    /// Measures the workstation and draws the reading. The model stays free for other events
-    /// while the measurement runs.
-    pub fn measure(&self) -> Changes {
-        let reading = model::reading(&Environment::of_process());
-        self.event(|model| model.show(reading))
+    /// Asks for a measurement. A measurement in progress, and a window that shows a named
+    /// reading, accept none.
+    pub fn measure(&self) -> Begun {
+        self.begin(|model| model.measure().then_some(Task::Measure))
     }
 
     pub fn arrange(&self, query: String, order: Order) -> Changes {
@@ -678,15 +807,11 @@ impl Session {
         self.event(|model| model.toggle_store(&label))
     }
 
-    /// Opens the plan's view. The window runs `plan` on a thread of its own when it started.
-    pub fn begin_plan(&self) -> Begun {
-        self.begin(model::Model::plan)
-    }
-
-    /// Builds a reclaim plan and draws it. A plan changes nothing on the disk.
-    pub fn plan_reclaim(&self, tolerate: bool) -> Changes {
-        let proposal = suds_view::propose(&Environment::of_process(), tolerate, model::now());
-        self.event(|model| model.show_plan(proposal))
+    /// Opens the plan's view and asks for a plan, which changes nothing on the disk. With
+    /// `tolerate`, the plan proceeds although the system hides processes. A plan or a run in
+    /// progress accepts none.
+    pub fn plan_reclaim(&self, tolerate: bool) -> Begun {
+        self.begin(|model| model.plan().then_some(Task::Plan { tolerate }))
     }
 
     pub fn plan_toggle(&self, candidate: i32) -> Changes {
@@ -703,56 +828,46 @@ impl Session {
         })
     }
 
-    /// Records a person's approval of the marked part of the plan. The window runs `apply`
-    /// on a thread of its own when a run started.
-    pub fn begin_apply(&self) -> Begun {
+    /// The first press of the button that approves a run. The window then asks once more.
+    pub fn plan_ask(&self) -> Changes {
+        self.event(model::Model::plan_ask)
+    }
+
+    /// Takes the first press back.
+    pub fn plan_cancel(&self) -> Changes {
+        self.event(model::Model::plan_cancel)
+    }
+
+    /// Records a person's approval of the marked part of the plan, after the window asked
+    /// once more. The work holds that part, and its run applies it through the core, which
+    /// writes the journal. A request without the first press, and one during a run, start none.
+    pub fn plan_apply(&self) -> Begun {
+        self.begin(|model| model.approve().map(Task::Apply))
+    }
+
+    /// Leaves the plan's view. A run made the storage's figures stale, so the result then
+    /// holds the work of a new measurement, where the model accepts one.
+    pub fn plan_close(&self) -> Begun {
+        self.begin(|model| {
+            let stale = model.plan_close();
+            (stale && model.measure()).then_some(Task::Measure)
+        })
+    }
+
+    /// Whether the window may close now. A run in progress keeps it open until the run ends.
+    pub fn leave(&self) -> Leave {
         let mut model = self.model();
-        let chosen = model.approve();
-        let started = chosen.is_some();
-        *self
-            .chosen
-            .lock()
-            .expect("no approval panics while it holds the chosen plan") = chosen;
-        Begun {
-            started,
+        let may_close = model.leave();
+        Leave {
+            may_close,
             changes: changes(model.take_changes()),
         }
     }
 
-    /// Applies the approved part of the plan through the core, which writes the journal,
-    /// and shows what the run did. A call without an approval applies nothing.
-    pub fn apply(&self) -> Changes {
-        let chosen = self
-            .chosen
-            .lock()
-            .expect("no approval panics while it holds the chosen plan")
-            .take();
-        let Some(chosen) = chosen else {
-            return self.event(|_| {});
-        };
-        let report = suds_view::apply(&Environment::of_process(), &chosen, model::now());
-        self.event(|model| model.show_outcome(report))
-    }
-
-    /// Leaves the plan's view. The window measures again when the result says started.
-    pub fn plan_close(&self) -> Begun {
-        self.begin(model::Model::plan_close)
-    }
-
-    /// Whether the window may close now. A run in progress keeps it open until the run ends.
-    pub fn leave(&self) -> Begun {
-        self.begin(model::Model::leave)
-    }
-
-    /// Opens the history. The window runs `read_history` on a thread of its own when it started.
-    pub fn begin_history(&self) -> Begun {
-        self.begin(model::Model::history)
-    }
-
-    /// Reads the journal and draws its runs.
-    pub fn read_history(&self) -> Changes {
-        let read = suds_view::history(&Environment::of_process());
-        self.event(|model| model.show_history(read))
+    /// Opens the history and asks for a reading of the journal. A reading in progress
+    /// accepts none.
+    pub fn history(&self) -> Begun {
+        self.begin(|model| model.history().then_some(Task::History))
     }
 
     pub fn history_pick(&self, run: i32) -> Changes {
@@ -788,21 +903,44 @@ mod tests {
     }
 
     #[test]
-    fn a_second_request_starts_no_plan_while_the_first_is_in_progress() {
+    fn a_second_request_gets_no_work_while_the_first_is_in_progress() {
         let session = Session::new();
-        let first = session.begin_plan();
-        assert!(first.started && first.changes.page);
+        let first = session.plan_reclaim(false);
+        assert!(first.work.is_some() && first.changes.page);
         assert!(matches!(session.page(), Page::Plan));
         assert!(session.plan().planning);
-        assert!(!session.begin_plan().started);
+        assert!(session.plan_reclaim(false).work.is_none());
     }
 
     #[test]
-    fn a_run_without_an_approval_applies_nothing() {
+    fn work_that_has_not_run_installs_nothing() {
         let session = Session::new();
-        assert!(!session.begin_apply().started);
-        let changes = session.apply();
-        assert!(!changes.plan && !changes.outcome);
-        assert!(!session.plan().has_outcome);
+        let begun = session.plan_reclaim(false);
+        let work = begun.work.expect("the work of an accepted request");
+        // The plan's view is still open and still planning, because no result arrived.
+        let changes = session.finish(work);
+        assert!(!changes.plan && !changes.plan_rows);
+        assert!(session.plan().planning);
+    }
+
+    #[test]
+    fn an_approval_without_a_plan_gets_no_work() {
+        let session = Session::new();
+        // The first press asks about nothing, so the second approves nothing.
+        session.plan_ask();
+        assert!(!session.plan().confirming);
+        assert!(session.plan_apply().work.is_none());
+        assert!(!session.plan().applying && !session.plan().has_outcome);
+    }
+
+    #[test]
+    fn a_plan_view_that_closes_before_a_run_asks_for_no_measurement() {
+        let session = Session::new();
+        assert!(session.plan_reclaim(false).work.is_some());
+        // No run began, so the storage's figures still hold.
+        let closed = session.plan_close();
+        assert!(closed.work.is_none() && closed.changes.page);
+        assert!(matches!(session.page(), Page::Storage));
+        assert!(session.leave().may_close);
     }
 }

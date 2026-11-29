@@ -145,7 +145,9 @@ fn paint_plan(window: &Window, screen: &Screen) {
     window.set_plan_error(plan.error.as_str().into());
     window.set_plan_summary(plan.summary.as_str().into());
     window.set_plan_count(plan.count);
+    window.set_confirming(plan.confirming);
     window.set_plan_action(plan.action.as_str().into());
+    window.set_plan_prompt(plan.prompt.as_str().into());
     window.set_plan_hidden(plan.hidden.as_str().into());
     window.set_plan_held(plan.held);
     window.set_plan_selected(selected(plan.selected));
@@ -215,9 +217,6 @@ fn paint(window: &Window, model: &mut Model) {
     if changed.outcome {
         let rows = screen.plan.outcome_rows.iter().map(items::outcome);
         window.set_outcome_rows(list(rows.collect()));
-    }
-    if changed.unconfirm {
-        window.set_confirming(false);
     }
     if changed.journal {
         paint_journal(window, screen);
@@ -346,6 +345,8 @@ fn main() -> Result<(), slint::PlatformError> {
     window.on_plan_step(on!(|window, model, step| {
         model.plan_step(step);
     }));
+    window.on_plan_ask(on!(|window, model| model.plan_ask()));
+    window.on_plan_cancel(on!(|window, model| model.plan_cancel()));
     window.on_plan_apply(on!(|window, model| {
         if let Some(chosen) = model.approve() {
             background(

@@ -101,8 +101,12 @@ pub struct PlanView {
     pub kept: Vec<KeptItem>,
     pub summary: String,
     pub count: i32,
+    /// Whether the window asks once more before a run. An approval runs only then.
+    pub confirming: bool,
     /// The words on the button that approves the run.
     pub action: String,
+    /// The line beside that button, which states what an approval does.
+    pub prompt: String,
     /// What the plan says of a partial inspection and of hidden processes.
     pub hidden: String,
     /// Whether those processes keep each directory.
@@ -169,8 +173,6 @@ pub struct Changed {
     pub plan_marks: bool,
     /// The run's results are a new list.
     pub outcome: bool,
-    /// The window no longer asks once more before a run.
-    pub unconfirm: bool,
     /// The history apart from its list of runs.
     pub journal: bool,
     /// The history's runs are a new list.
@@ -734,7 +736,8 @@ impl Model {
             picked.map(|candidate| plan::evidence(proposal, candidate, self.home.as_deref()));
         let view = &mut self.screen.plan;
         view.summary = plan::summary(removing);
-        view.action = plan::action(removing);
+        view.action = plan::approval(removing, view.confirming);
+        view.prompt = plan::prompt(view.confirming).to_owned();
         view.count = i32::try_from(removing.0).unwrap_or(i32::MAX);
         view.evidence = facts.unwrap_or_default();
         view.selected = picked.and_then(|candidate| i32::try_from(candidate).ok());
@@ -752,14 +755,14 @@ impl Model {
         self.screen.page = Page::Plan;
         self.screen.plan = PlanView {
             planning: true,
-            action: plan::action((0, 0)),
+            action: plan::approval((0, 0), false),
+            prompt: plan::prompt(false).to_owned(),
             ..PlanView::default()
         };
         self.changed.page = true;
         self.changed.plan = true;
         self.changed.plan_rows = true;
         self.changed.outcome = true;
-        self.changed.unconfirm = true;
         true
     }
 
@@ -804,7 +807,8 @@ impl Model {
             row.included = !self.excluded.contains(&entry.candidate);
         }
         self.changed.plan_marks = true;
-        self.changed.unconfirm = true;
+        // A changed plan needs a new first press, so the window asks about what it now removes.
+        self.screen.plan.confirming = false;
         self.show_choice();
     }
 
@@ -830,16 +834,42 @@ impl Model {
         Some(row)
     }
 
+    /// The first press of the button that approves a run. The window then asks once more,
+    /// because a removal is permanent. A plan that removes nothing has nothing to ask about.
+    pub fn plan_ask(&mut self) {
+        let Some(proposal) = &self.proposal else {
+            return;
+        };
+        if proposal.removing(&self.excluded).0 == 0 {
+            return;
+        }
+        self.screen.plan.confirming = true;
+        self.show_choice();
+    }
+
+    /// Takes the first press back, so the next press asks again.
+    pub fn plan_cancel(&mut self) {
+        self.screen.plan.confirming = false;
+        self.changed.plan = true;
+        self.show_choice();
+    }
+
     /// Begins a run of the marked part of the plan, and returns that part for a window to
-    /// apply. A run in progress, or a view without a plan, begins none.
+    /// apply. Only the second press approves: a window that has not asked once more begins
+    /// no run. A run in progress, or a view without a plan, begins none either.
     pub fn approve(&mut self) -> Option<ReclaimPlan> {
+        if !self.screen.plan.confirming {
+            return None;
+        }
         let chosen = self.proposal.as_ref()?.chosen(&self.excluded);
         if !self.work() {
             return None;
         }
         (self.applying, self.ran) = (true, true);
+        self.screen.plan.confirming = false;
         self.screen.plan.applying = true;
         self.changed.plan = true;
+        self.show_choice();
         Some(chosen)
     }
 
@@ -1060,7 +1090,13 @@ mod tests {
         assert!(model.leave());
         assert!(!model.ran);
 
+        // The first press only asks, and an approval without it starts no run.
+        assert!(model.approve().is_none());
+        model.plan_ask();
+        assert!(model.screen().plan.confirming);
+        assert_eq!(model.screen().plan.action, "Remove permanently");
         assert!(model.approve().is_some());
+        assert!(!model.screen().plan.confirming);
         // A second approval starts no run, and the window waits for the first.
         assert!(model.approve().is_none());
         assert!(model.ran);
@@ -1246,6 +1282,7 @@ mod tests {
         assert!(model.plan());
         model.show_plan(Ok(proposed(&[7])));
         assert_eq!(model.screen().plan.rows.len(), 1);
+        model.plan_ask();
         assert!(model.approve().is_some());
     }
 
@@ -1256,11 +1293,14 @@ mod tests {
         model.show_plan(Ok(proposed(&[7, 3])));
         let before = model.screen().plan.rows.clone();
         assert!(before.iter().all(|row| row.included));
+        // A changed mark takes the first press back, so the window asks about the new plan.
+        model.plan_ask();
+        assert!(model.screen().plan.confirming);
         model.take_changes();
 
         model.plan_toggle(3);
         let changed = model.take_changes();
-        assert!(changed.plan_marks && !changed.plan_rows && changed.unconfirm);
+        assert!(changed.plan_marks && !changed.plan_rows);
         let after = &model.screen().plan.rows;
         assert_eq!(after[0], before[0]);
         assert!(!after[1].included);
@@ -1269,5 +1309,16 @@ mod tests {
             (&before[1].name, &before[1].size)
         );
         assert_eq!(model.screen().plan.count, 1);
+        assert!(!model.screen().plan.confirming);
+        assert_eq!(model.screen().plan.action, "Remove 1 directory…");
+
+        // A plan that removes nothing has nothing to ask about.
+        model.plan_toggle(7);
+        model.plan_ask();
+        assert!(!model.screen().plan.confirming);
+        model.plan_toggle(7);
+        model.plan_ask();
+        model.plan_cancel();
+        assert!(!model.screen().plan.confirming && model.approve().is_none());
     }
 }

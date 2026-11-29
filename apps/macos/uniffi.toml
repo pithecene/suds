@@ -1,0 +1,4 @@
+# The names of the Swift module and of the C module beneath it.
+[bindings.swift]
+module_name = "SudsBridge"
+ffi_module_name = "SudsBridgeFFI"

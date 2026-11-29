@@ -113,6 +113,25 @@ pub fn action(removing: (usize, u64)) -> String {
     }
 }
 
+/// The words on that button at each press. The second press removes, so it says so.
+pub fn approval(removing: (usize, u64), confirming: bool) -> String {
+    if confirming {
+        "Remove permanently".to_owned()
+    } else {
+        action(removing)
+    }
+}
+
+/// The line beside that button: what an approval does, and after the first press, what a
+/// removal costs.
+pub fn prompt(confirming: bool) -> &'static str {
+    if confirming {
+        "A removal is permanent. A build makes build state again, and a remote holds a removed worktree's commits."
+    } else {
+        "Suds removes nothing before an approval, and verifies each directory again before it removes it."
+    }
+}
+
 /// What a partial inspection left out of the plan, or nothing for a whole one.
 fn partial(proposal: &Proposal) -> String {
     let mut missed = Vec::new();
@@ -203,7 +222,7 @@ mod tests {
     use suds_core::reclaim::plan::{Kept, RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, KeptGroup, Proposal};
 
-    use super::{action, kept, notice, row, summary};
+    use super::{action, approval, kept, notice, prompt, row, summary};
 
     fn proposal(hidden: &[&str], tolerate: bool) -> Proposal {
         let plan = ReclaimPlan {
@@ -291,6 +310,11 @@ mod tests {
         assert_eq!(summary((1, 1 << 30)), "1 directory · frees about 1.0 GiB");
         assert_eq!(action((0, 0)), "Nothing to remove");
         assert_eq!(action((13, 9 << 30)), "Remove 13 directories…");
+        // The second press states the removal, and the line beside it states its cost.
+        assert_eq!(approval((13, 9 << 30), false), "Remove 13 directories…");
+        assert_eq!(approval((13, 9 << 30), true), "Remove permanently");
+        assert!(prompt(false).starts_with("Suds removes nothing before an approval"));
+        assert!(prompt(true).starts_with("A removal is permanent."));
         let group = KeptGroup {
             reason: Kept::InUse,
             count: 131,

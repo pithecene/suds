@@ -11,7 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **The caches of Conan, uv, pip, and npm hold to budgets**: `suds stores` measures `conan.cache`, `uv.cache`, `pip.cache`, and `npm.cache`, and a store beyond its budget takes its program's own trim: `conan cache clean "*" --build --temp`, `uv cache prune`, `pip cache purge`, or `npm cache clean --force`. Conan's trim removes build folders and temporaries and keeps the packages. Each store proves its owner by its program's layout, such as Conan 2's `p/cache.sqlite3`. The development profile also reports Bazel's output bases as `bazel.output-bases` on Linux, and Suds trims none, because Bazel offers no trim of them all. On one workstation Conan's cache held 209 GB, almost all of it build folders.
+- **The caches of Conan, uv, pip, and npm hold to budgets**: `suds stores` measures `conan.cache`, `uv.cache`, `pip.cache`, and `npm.cache`. A store beyond its budget takes its program's own trim, such as `conan cache clean "*" --build --temp`, which keeps the packages. Each store proves its owner by its program's layout. On Linux the profile also reports `bazel.output-bases` and trims none of them, because Bazel offers no trim of them all. On one workstation Conan's cache held 209 GB, almost all of it build folders.
 
 ### Changed
 

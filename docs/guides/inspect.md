@@ -118,17 +118,19 @@ its default beneath the home directory otherwise.
 
 On macOS, the cache directory is `~/Library/Caches`, pnpm's store lies in
 `~/Library/pnpm/store`, and sccache's cache lies in
-`~/Library/Caches/Mozilla.sccache`. uv's cache stays beneath `~/.cache`
-on macOS, and pip's lies in `~/Library/Caches/pip`. Bazel keeps its output
-bases beneath `/private/var/tmp` on macOS, which the system owns, so the
-profile looks for them on Linux alone.
+`~/Library/Caches/Mozilla.sccache`.
+
+Two stores of Python keep other defaults on macOS: uv's cache stays at
+`~/.cache/uv`, and pip's cache is `~/Library/Caches/pip`. Bazel keeps its
+output bases beneath `/private/var/tmp` on macOS, and the system owns that
+directory, so the profile looks for Bazel's directory on Linux alone.
 
 Each of these stores proves its owner by an entry that its program writes:
 Conan 2's database `p/cache.sqlite3`, uv's `CACHEDIR.TAG` beside the lock
 `.lock`, pip's `http-v2`, npm's `_cacache`, and Bazel's `_bazel_$USER`. A
-store is `present` when its directory
-exists, `absent` when none exists, and `unrecognized` when a directory
-exists without the entry that its program writes there. A store is
+store is `present` when its directory exists, `absent` when none exists,
+and `unrecognized` when a directory exists without the entry that its
+program writes there. A store is
 `unreadable` when Suds cannot examine its location, or when a symbolic link
 stands on its path beneath the home directory. Suds follows no such link,
 and the report's errors name the path.

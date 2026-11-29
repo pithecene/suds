@@ -9,6 +9,22 @@
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("Suds supports macOS and Linux only.");
 
+/// Writes `label` for an enum whose JSON names each variant in snake case.
+/// Each enum lists its names once, and the one definition of the match
+/// serves every such enum.
+macro_rules! labels {
+    ($kind:ident { $($variant:ident => $label:literal,)+ }) => {
+        impl $kind {
+            /// The variant as the JSON names it.
+            pub fn label(self) -> &'static str {
+                match self {
+                    $($kind::$variant => $label,)+
+                }
+            }
+        }
+    };
+}
+
 mod ahead;
 pub mod arena;
 pub mod bench;

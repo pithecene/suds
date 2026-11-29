@@ -59,9 +59,9 @@ store is its whole directory, and its trim removes `_cacache` alone, so the
 packages of `npx` and the logs stay.
 
 Suds runs each program from the root directory, outside any project. A
-program that a version manager pins in one project alone does not run
-there. mise's shim of Conan, for one, refuses to run outside a project that
-pins it, and the trim then fails with mise's message in the journal.
+program that a version manager pins only in a project does not run there.
+The shim that mise writes for Conan refuses to run outside a project that
+pins Conan. The trim then fails, and the journal records mise's message.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

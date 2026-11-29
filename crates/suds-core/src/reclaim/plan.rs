@@ -206,27 +206,22 @@ pub struct Observed<'a> {
     pub registry: &'a Reading,
 }
 
-impl Kept {
-    /// The reason as the plan's JSON names it.
-    pub fn label(self) -> &'static str {
-        match self {
-            Kept::InUse => "in_use",
-            Kept::RecentlyModified => "recently_modified",
-            Kept::UncommittedChanges => "uncommitted_changes",
-            Kept::UnpushedCommits => "unpushed_commits",
-            Kept::LandedHeadChanged => "landed_head_changed",
-            Kept::NoLandedRelease => "no_landed_release",
-            Kept::UnaccountedContent => "unaccounted_content",
-            Kept::TrackedFiles => "tracked_files",
-            Kept::HoldsCheckout => "holds_checkout",
-            Kept::HoldsMountPoint => "holds_mount_point",
-            Kept::Registered => "registered",
-            Kept::Claimed => "claimed",
-            Kept::OwnedByAnotherUser => "owned_by_another_user",
-            Kept::Unverified => "unverified",
-        }
-    }
-}
+labels!(Kept {
+    InUse => "in_use",
+    RecentlyModified => "recently_modified",
+    UncommittedChanges => "uncommitted_changes",
+    UnpushedCommits => "unpushed_commits",
+    LandedHeadChanged => "landed_head_changed",
+    NoLandedRelease => "no_landed_release",
+    UnaccountedContent => "unaccounted_content",
+    TrackedFiles => "tracked_files",
+    HoldsCheckout => "holds_checkout",
+    HoldsMountPoint => "holds_mount_point",
+    Registered => "registered",
+    Claimed => "claimed",
+    OwnedByAnotherUser => "owned_by_another_user",
+    Unverified => "unverified",
+});
 
 /// Plans reclamation from `scan` within the policy's scope. A failure to
 /// read the processes' working directories keeps every candidate. Released

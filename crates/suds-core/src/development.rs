@@ -53,27 +53,23 @@ pub enum Ecosystem {
     Vcpkg,
 }
 
-impl Ecosystem {
-    pub fn label(self) -> &'static str {
-        match self {
-            Ecosystem::Bazel => "bazel",
-            Ecosystem::Cargo => "cargo",
-            Ecosystem::Ccache => "ccache",
-            Ecosystem::Cmake => "cmake",
-            Ecosystem::Conan => "conan",
-            Ecosystem::Go => "go",
-            Ecosystem::Lima => "lima",
-            Ecosystem::Mise => "mise",
-            Ecosystem::Node => "node",
-            Ecosystem::Npm => "npm",
-            Ecosystem::Pip => "pip",
-            Ecosystem::Pnpm => "pnpm",
-            Ecosystem::Sccache => "sccache",
-            Ecosystem::Uv => "uv",
-            Ecosystem::Vcpkg => "vcpkg",
-        }
-    }
-}
+labels!(Ecosystem {
+    Bazel => "bazel",
+    Cargo => "cargo",
+    Ccache => "ccache",
+    Cmake => "cmake",
+    Conan => "conan",
+    Go => "go",
+    Lima => "lima",
+    Mise => "mise",
+    Node => "node",
+    Npm => "npm",
+    Pip => "pip",
+    Pnpm => "pnpm",
+    Sccache => "sccache",
+    Uv => "uv",
+    Vcpkg => "vcpkg",
+});
 
 /// Whether a checkout holds its repository or borrows another checkout's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,28 +295,23 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
     } else {
         environment.cache_home().map(|cache| cache.join("sccache"))
     };
-    // On every platform but Windows, vcpkg keeps its archives beneath
-    // `~/.cache` unless a variable names another directory.
-    let vcpkg_cache = environment
+    // On every platform but Windows, macOS included, vcpkg and uv keep their
+    // caches beneath `~/.cache` unless a variable names another directory.
+    let xdg_cache = environment
         .path("XDG_CACHE_HOME")
-        .or_else(|| environment.home(".cache"))
-        .map(|cache| cache.join("vcpkg/archives"));
-    // uv follows the XDG layout on macOS too, so its default lies beneath
-    // `~/.cache` on both systems.
-    let uv_cache = environment
-        .path("XDG_CACHE_HOME")
-        .or_else(|| environment.home(".cache"))
-        .map(|cache| cache.join("uv"));
-    // pip keeps the system's own cache directory on macOS, where it reads
-    // no XDG variable.
+        .or_else(|| environment.home(".cache"));
+    let vcpkg_cache = xdg_cache.as_ref().map(|cache| cache.join("vcpkg/archives"));
+    let uv_cache = xdg_cache.map(|cache| cache.join("uv"));
+    // On macOS, pip keeps the system's own cache directory and reads no XDG
+    // variable.
     let pip_cache = if cfg!(target_os = "macos") {
         environment.home("Library/Caches/pip")
     } else {
         environment.cache_home().map(|cache| cache.join("pip"))
     };
     // Bazel names its directory beneath the root after the user who runs
-    // it. On macOS the root lies beneath `/private/var/tmp`, which the
-    // system owns, so the profile looks for it on Linux alone.
+    // Bazel. On macOS the root lies beneath `/private/var/tmp`, which the
+    // system owns, so the profile looks for the root on Linux alone.
     let bazel_user = environment
         .variables
         .get("USER")

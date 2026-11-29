@@ -260,8 +260,9 @@ The command `task macos:generate` builds the bridge's release library and
 writes its Swift interface into the package, where Git ignores it. The
 command `task macos:build` then builds the application, and `task
 macos:test` runs the package's tests against a real session of the model.
-Those tests ask for no slow act and open no window. The command `task
-macos` runs the application.
+Those tests measure nothing and open no window. One shows the reading of
+`docs/assets`, and one reads the journal of an empty home. The command
+`task macos` runs the application.
 
 A contributor without a free display can still see the window. An X server
 that draws to memory holds it, and ImageMagick saves the picture.
@@ -305,7 +306,8 @@ screen reader as nothing, so each new element takes `accessible-role` and
 
 ## New Views
 
-A new view takes five steps, in this order.
+A new view takes eight steps, in this order. The last three give the
+macOS window the same view, as item 3 of decision 0005 requires.
 
 1. Add the view's values and their test to `suds-view`. Read the core
    through its public functions. Only an approved run writes, as
@@ -318,6 +320,11 @@ A new view takes five steps, in this order.
    its label.
 5. Set the elements' properties in `main.rs` from the part of the screen
    that changed, on the interface's thread.
+6. Add the view's part of the screen to `apps/macos/src/lib.rs`: its
+   record, its reader, its mark among the changes, and its events.
+7. Draw the view in `apps/macos/Sources/SudsWindow`, each element with its
+   accessibility label, and copy its part in `WindowState.draw`.
+8. Run `task macos:check` and `task macos:test`. Neither opens a window.
 
 A view that changes the disk follows item 5 of decision 0003. It builds a
 plan through the core, shows the plan, and applies it only on a person's

@@ -101,18 +101,30 @@ private struct NoticeList: View {
     let notices: [String]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(notices.indices, id: \.self) { position in
-                if position > 0 {
-                    Divider()
-                }
-                Text(notices[position])
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
+        // A reading may hold a notice for each store that a trim failed on, so a long list
+        // scrolls and never grows past the screen.
+        ViewThatFits(in: .vertical) {
+            list
+            ScrollView {
+                list
             }
+            .frame(height: 360)
         }
-        .padding(14)
-        .frame(width: 460, alignment: .leading)
+    }
+
+    private var list: some View {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(notices.indices, id: \.self) { position in
+                    if position > 0 {
+                        Divider()
+                    }
+                    Text(notices[position])
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14)
+            .frame(width: 460, alignment: .leading)
     }
 }
 

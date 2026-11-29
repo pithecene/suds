@@ -101,9 +101,10 @@ tasks:
     desc: Build the bridge's release library and write its Swift interface into the macOS window's package
     cmds:
       # The package links the library from `target`, so the build writes it there whatever
-      # target directory the environment names.
-      - cargo build --locked --release -p suds-macos --features bindgen --target-dir target
-      - cargo run --locked --release -p suds-macos --features bindgen --target-dir target --bin uniffi-bindgen -- generate --library target/release/libsuds_macos.a --language swift --out-dir target/suds-macos/package
+      # target directory the environment names. The generator stands behind a feature, and
+      # the window's library is built without it.
+      - cargo build --locked --release -p suds-macos --target-dir target
+      - cargo run --locked -p suds-macos --features bindgen --target-dir target --bin uniffi-bindgen -- generate --library target/release/libsuds_macos.a --language swift --out-dir target/suds-macos/package
       - mkdir -p apps/macos/Sources/SudsBridge apps/macos/Sources/SudsBridgeFFI/include
       - cp target/suds-macos/package/SudsBridge.swift apps/macos/Sources/SudsBridge/SudsBridge.swift
       - cp target/suds-macos/package/SudsBridgeFFI.h apps/macos/Sources/SudsBridgeFFI/include/SudsBridgeFFI.h
@@ -113,13 +114,22 @@ tasks:
     desc: Build the macOS window's release binary
     cmds:
       - task: macos:generate
-      - swift build --package-path apps/macos -c release -Xlinker "-L{{.ROOT_DIR}}/target/release"
+      # The shell expands the checkout's path, so no character of the path reaches it as source.
+      - swift build --package-path apps/macos -c release -Xlinker "-L$PWD/target/release"
 
   macos:test:
     desc: Run the tests of the macOS window, which open no window
     cmds:
       - task: macos:generate
-      - swift test --package-path apps/macos -Xlinker "-L{{.ROOT_DIR}}/target/release" {{.CLI_ARGS}}
+      # The Command Line Tools hold the testing framework outside the compiler's search
+      # paths, and Xcode needs no such help. The command names those paths for the first alone.
+      - |
+        tools=/Library/Developer/CommandLineTools
+        set --
+        if [ "$(xcode-select -p)" = "$tools" ]; then
+          set -- -Xswiftc "-F$tools/Library/Developer/Frameworks" -Xlinker "-F$tools/Library/Developer/Frameworks" -Xlinker -rpath -Xlinker "$tools/Library/Developer/Frameworks" -Xlinker -rpath -Xlinker "$tools/Library/Developer/usr/lib" -Xswiftc -plugin-path -Xswiftc "$tools/usr/lib/swift/host/plugins/testing"
+        fi
+        swift test --package-path apps/macos -Xlinker "-L$PWD/target/release" "$@" {{.CLI_ARGS}}
 
   macos:
     desc: Run the macOS window on this workstation's development storage

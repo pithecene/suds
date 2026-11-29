@@ -11,6 +11,8 @@ struct PlanPage: View {
 
     private var plan: PlanView { state.plan }
     private var working: Bool { plan.planning || plan.applying }
+    /// The header keeps the plan's summary through a run, as the Slint window does.
+    private var summary: String { plan.planning || plan.hasOutcome ? "" : plan.summary }
 
     private var progress: String {
         plan.applying ? "Removing what the plan names…" : "Planning what Suds can remove…"
@@ -32,7 +34,7 @@ struct PlanPage: View {
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         Heading(plan.hasOutcome ? "RECLAIM RUN" : "RECLAIM PLAN")
-                        Caption(working || plan.hasOutcome ? "" : plan.summary)
+                        Caption(summary)
                         Spacer(minLength: 8)
                         Button(plan.hasOutcome ? "Done" : "Back") {
                             state.planClose()

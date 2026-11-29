@@ -10,6 +10,12 @@ struct ProjectsCard: View {
     /// What the pointer rests on in the map.
     @State private var hover = ""
 
+    /// The least heights of the map and of the outline, and the legend's height, which are
+    /// those of the Slint window.
+    private static let leastMap: CGFloat = 120
+    private static let leastOutline: CGFloat = 114
+    private static let legendHeight: CGFloat = 26
+
     var body: some View {
         @Bindable var state = state
         Card {
@@ -37,24 +43,31 @@ struct ProjectsCard: View {
                 .padding(.trailing, 12)
                 .padding(.vertical, 10)
                 Divider()
-                // The storage map: a rectangle's area is its size on disk.
-                StorageMap(hover: $hover)
-                    .padding([.top, .horizontal], 10)
-                    .frame(minHeight: 120)
-                    .layoutPriority(2)
-                HStack(spacing: 14) {
-                    Caption(hover.isEmpty ? "Area is size on disk. Select a rectangle or a row." : hover)
-                    Spacer(minLength: 8)
-                    LegendKey(tint: Tones.main, text: "Repository")
-                    LegendKey(tint: Tones.linked, text: "Worktree")
-                    LegendKey(tint: Tones.build, text: "Build state")
+                // The map and the outline share the height that the legend leaves, two parts to
+                // three as in the Slint window, and neither goes beneath its least height.
+                GeometryReader { geometry in
+                    let free = max(0, geometry.size.height - Self.legendHeight - 1)
+                    let mapHeight = min(max(Self.leastMap, free * 2 / 5), max(Self.leastMap, free - Self.leastOutline))
+                    VStack(spacing: 0) {
+                        // The storage map: a rectangle's area is its size on disk.
+                        StorageMap(hover: $hover)
+                            .padding([.top, .horizontal], 10)
+                            .frame(height: mapHeight)
+                        HStack(spacing: 14) {
+                            Caption(hover.isEmpty ? "Area is size on disk. Select a rectangle or a row." : hover)
+                            Spacer(minLength: 8)
+                            LegendKey(tint: Tones.main, text: "Repository")
+                            LegendKey(tint: Tones.linked, text: "Worktree")
+                            LegendKey(tint: Tones.build, text: "Build state")
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: Self.legendHeight)
+                        Divider()
+                        OutlineList()
+                            .frame(height: max(Self.leastOutline, free - mapHeight))
+                    }
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 26)
-                Divider()
-                OutlineList()
-                    .frame(minHeight: 114)
-                    .layoutPriority(3)
+                .frame(minHeight: Self.leastMap + Self.legendHeight + 1 + Self.leastOutline)
             }
         }
         .onChange(of: state.query) { state.arrange() }

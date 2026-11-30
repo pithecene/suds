@@ -824,8 +824,8 @@ pub(crate) fn inspect_with_tracker(
     let mut remaining_pending = Vec::new();
     let mut shared_checkouts = HashSet::new();
     let mut shared_builds = HashSet::new();
-    // A walk finds a toolchain or a machine inside a workspace or a checkout and measures it
-    // at once, so the scan reports each store as soon as the walk adds it.
+    // A walk measures each toolchain or machine that it meets inside a workspace or a
+    // checkout, so the scan reports that store when the walk adds it.
     let mut stores_reported = 0;
     for path in seed_pending {
         if skip_checkouts.contains(path) {

@@ -139,11 +139,10 @@ pub struct BuildRelease {
     pub revision: EntryRevision,
 }
 
-/// Whether the build state beneath the checkout of `standing` may leave while
-/// a claim keeps the checkout, whose `.git` entry now has the revision
-/// `current`. Each claim that has not ended for this revision must have a
-/// release of the build state that binds this revision and that no later
-/// record of the claimant precedes.
+/// Whether the build state of `standing`'s checkout, at the `.git` revision
+/// `current`, may leave while a claim keeps the checkout: each claim that has
+/// not ended for `current` released the build state of `current` after its
+/// latest record.
 pub fn build_state_released(standing: &Standing, current: Option<&EntryRevision>) -> bool {
     let Some(current) = current else {
         return false;
@@ -164,11 +163,10 @@ pub fn build_state_released(standing: &Standing, current: Option<&EntryRevision>
         })
 }
 
-/// The registration that holds `checkout`, its own or one above it, whose
-/// claimants have not each released the build state beneath its checkout, as
-/// `revision` reads the current `.git` entry of each checkout. Every covering
-/// registration counts, so one released claim never frees a build that
-/// another covering claim holds.
+/// The first registration covering `checkout` whose claims have not each
+/// released its build state, as `revision` reads each covering checkout's
+/// `.git` entry, with the reason when that read fails. Every covering
+/// registration counts.
 pub fn unreleased_holder<'a>(
     standings: &'a Standings,
     checkout: &Path,
@@ -846,7 +844,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("registry.jsonl");
         let (checkout, _) = linked(&dir);
-        // macOS reaches /private/tmp through its /tmp link.
+        // On macOS, /tmp is a link to /private/tmp.
         if cfg!(target_os = "macos") {
             let fresh = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
             let real = fresh.path().join("a");

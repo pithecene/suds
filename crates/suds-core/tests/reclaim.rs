@@ -1740,8 +1740,20 @@ fn apply_with_concurrent_register(
         }
     };
 
+    let report = apply_before_lock(fixture, plan, &mut hook);
+    assert!(hooked);
+    report
+}
+
+/// Applies `plan` as a person's run, with `hook` before each removal's lock.
+fn apply_before_lock(
+    fixture: &Fixture,
+    plan: &ReclaimPlan,
+    hook: &mut dyn FnMut(&suds_core::reclaim::plan::Candidate),
+) -> ReclaimReport {
+    let registry_path = fixture.registry();
     let mut journal = open_journal(&fixture.journal);
-    let report = suds_core::reclaim::execute::apply_with_hooks(
+    suds_core::reclaim::execute::apply_with_hooks(
         &mut journal,
         plan,
         Conditions {
@@ -1753,13 +1765,11 @@ fn apply_with_concurrent_register(
             now: now() + 2 * IDLE_SECONDS,
         },
         suds_core::reclaim::execute::ApplyHooks {
-            before_lock: Some(&mut hook),
+            before_lock: Some(hook),
             under_lock_before_remove: None,
         },
     )
-    .unwrap();
-    assert!(hooked);
-    report
+    .unwrap()
 }
 
 /// A linked checkout whose claimant registered it and then released its build state.
@@ -1807,31 +1817,13 @@ fn a_covering_checkout_unreadable_under_the_lock_keeps_its_build_state() {
     let target = fixture.linked.join("target");
     let plan = fixture.plan(&nobody(), true);
     assert_eq!(find(&plan, &target).decision, Decision::Remove);
-    let registry_path = fixture.registry();
     let git = fixture.linked.join(".git");
     let mut hook = |candidate: &suds_core::reclaim::plan::Candidate| {
         if candidate.path.as_path() == target && git.exists() {
             fs::rename(&git, fixture.linked.join("earlier.git")).unwrap();
         }
     };
-    let mut journal = open_journal(&fixture.journal);
-    let report = suds_core::reclaim::execute::apply_with_hooks(
-        &mut journal,
-        &plan,
-        Conditions {
-            authority: Authority::Person,
-            observe: &mut nobody,
-            registry: &mut || fixture.standings(),
-            registry_path: Some(&registry_path),
-            git: &Git::default(),
-            now: now() + 2 * IDLE_SECONDS,
-        },
-        suds_core::reclaim::execute::ApplyHooks {
-            before_lock: Some(&mut hook),
-            under_lock_before_remove: None,
-        },
-    )
-    .unwrap();
+    let report = apply_before_lock(&fixture, &plan, &mut hook);
     assert!(target.exists());
     let refusal = report
         .removals

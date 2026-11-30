@@ -627,6 +627,39 @@ fn keeps_what_a_client_registered_and_reclaims_what_it_released_first() {
 }
 
 #[test]
+fn removes_build_state_that_each_claimant_released_and_keeps_the_claimed_checkout() {
+    let fixture = Fixture::new();
+    fixture.record(&fixture.linked, registry::Event::Registered);
+    registry::append_build_state_released(
+        &fixture.registry(),
+        &fixture.linked,
+        "bosun",
+        Some("wf-1"),
+        0,
+    )
+    .unwrap();
+    let plan = fixture.plan(&nobody(), true);
+    assert_eq!(
+        find(&plan, &fixture.linked.join("target")).decision,
+        Decision::Remove
+    );
+    // The claim keeps the checkout itself.
+    assert_eq!(find(&plan, &fixture.linked).kept, Some(Kept::Registered));
+    fixture.apply(&plan);
+    assert!(!fixture.linked.join("target").exists());
+    assert!(fixture.linked.join("src/lib.rs").exists());
+
+    // A later registration of the same claimant protects the build state again.
+    build_output(&fixture.linked);
+    fixture.record(&fixture.linked, registry::Event::Registered);
+    let plan = fixture.plan(&nobody(), true);
+    assert_eq!(
+        find(&plan, &fixture.linked.join("target")).kept,
+        Some(Kept::Registered)
+    );
+}
+
+#[test]
 fn a_registration_during_the_run_keeps_the_checkout() {
     let fixture = Fixture::new();
     fixture.record(&fixture.linked, registry::Event::Released);

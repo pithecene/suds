@@ -129,8 +129,8 @@ pub struct Standing {
     pub claim_ended: Option<EntryRevision>,
     /// The claim of each client and attempt.
     pub claims: Vec<Claim>,
-    /// Whether each client and attempt that claims the checkout released its
-    /// build state after its latest record on the checkout.
+    /// Whether each client and attempt whose claim on the checkout has not
+    /// ended released its build state after its latest record on the checkout.
     pub build_state_released: bool,
 }
 
@@ -638,8 +638,14 @@ pub fn standings(records: &[Record]) -> Standings {
         }
     }
     for (path, standing) in &mut standings {
-        standing.build_state_released = !standing.claims.is_empty()
-            && standing.claims.iter().all(|claim| {
+        // A claim that ended protects nothing, so only the others must release.
+        let mut open = standing
+            .claims
+            .iter()
+            .filter(|claim| !(claim.event == Event::Released && claim.ended.is_some()))
+            .peekable();
+        standing.build_state_released = open.peek().is_some()
+            && open.all(|claim| {
                 let key = (
                     path.as_path(),
                     claim.client.as_str(),

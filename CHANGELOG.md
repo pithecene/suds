@@ -13,7 +13,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking Changes
 
-- **The registry holds a new event**: `suds release --build-state` appends a `suds.registry/v1` record whose event is `build_state_released`. A reader of the registry that accepts only `registered` and `released`, such as Bosun's removal check through 0.33.0, rejects the whole registry once any client records the new event, even where that reader never calls the option.
+- **The registry holds a new event**: `suds release --build-state` appends a `suds.registry/v1` record whose event is `build_state_released`. A reader of the registry that accepts only `registered` and `released` rejects the whole registry once any client records the new event. Bosun's removal check through 0.33.0 is such a reader.
 
 ### Added
 

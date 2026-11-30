@@ -163,6 +163,10 @@ fn classifies_checkouts_and_their_build_state_by_layout() {
 #[test]
 fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
     let fixture = Fixture::new();
+    // A machine inside a checkout, which the walk of that checkout adds as a store.
+    let machine = fixture.workspace.join("repo/.colima/_lima/colima");
+    write(&machine.join("lima.yaml"), 30);
+    write(&machine.join("diffdisk"), 5000);
     let mut parts = DevelopmentScan {
         workspaces: Vec::new(),
         checkouts: Vec::new(),
@@ -172,10 +176,13 @@ fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
     let reported = inspect_reporting(
         std::slice::from_ref(&fixture.workspace),
         &fixture.environment(),
-        &mut |part| match part {
-            Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
-            Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
-            Part::Store(store) => parts.stores.push(store.clone()),
+        &mut |part, errors| {
+            parts.error_count = errors;
+            match part {
+                Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
+                Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
+                Part::Store(store) => parts.stores.push(store.clone()),
+            }
         },
     );
     let whole = fixture.scan();
@@ -185,6 +192,8 @@ fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
     assert_eq!(parts.checkouts, whole.checkouts);
     assert_eq!(parts.stores, whole.stores);
     assert!(!parts.checkouts.is_empty() && !parts.stores.is_empty());
+    assert!(parts.stores.iter().any(|store| store.path == machine));
+    assert_eq!(parts.error_count, whole.error_count);
 }
 
 #[test]

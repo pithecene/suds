@@ -604,6 +604,9 @@ pub enum Part<'a> {
     Store(&'a Store),
 }
 
+/// The listener of a scan in progress, or none.
+type Listener<'r> = Option<&'r mut dyn FnMut(Part<'_>, u64)>;
+
 /// Inspects each workspace for checkouts and then each store. The checkouts
 /// come first, so a file that a checkout shares with a store through a hard
 /// link counts toward the checkout, as `du` counts it there.
@@ -612,12 +615,12 @@ pub fn inspect(workspaces: &[PathBuf], environment: &Environment) -> Development
 }
 
 /// Like [`inspect`], and hands `report` each workspace, checkout, and store as its figures
-/// become final, so a window can draw the measurement while it runs. The scan that it
-/// returns is the one that [`inspect`] returns.
+/// become final, with the count of entries that the scan could not read so far. A window
+/// can then draw the measurement while it runs. It returns the scan of [`inspect`].
 pub fn inspect_reporting(
     workspaces: &[PathBuf],
     environment: &Environment,
-    report: &mut dyn FnMut(Part<'_>),
+    report: &mut dyn FnMut(Part<'_>, u64),
 ) -> DevelopmentScan {
     inspect_from(workspaces, environment, Budget::default(), Some(report))
 }
@@ -663,7 +666,7 @@ fn inspect_from(
     workspaces: &[PathBuf],
     environment: &Environment,
     budget: Budget,
-    report: Option<&mut dyn FnMut(Part<'_>)>,
+    report: Listener<'_>,
 ) -> DevelopmentScan {
     let tracker = crate::budget::BudgetTracker::new(budget);
     let empty_checkouts = HashSet::new();
@@ -694,7 +697,7 @@ pub(crate) fn inspect_with_tracker(
     environment: &Environment,
     tracker: Arc<crate::budget::BudgetTracker>,
     resume: SliceResume<'_>,
-    mut report: Option<&mut dyn FnMut(Part<'_>)>,
+    mut report: Listener<'_>,
 ) -> InspectSlice {
     let SliceResume {
         skip_checkouts,
@@ -714,6 +717,9 @@ pub(crate) fn inspect_with_tracker(
     let mut remaining_pending = Vec::new();
     let mut shared_checkouts = HashSet::new();
     let mut shared_builds = HashSet::new();
+    // A walk finds a toolchain or a machine inside a workspace or a checkout, so each report
+    // hands over every store that the scan added since the last one.
+    let mut stores_reported = 0;
     for path in seed_pending {
         if skip_checkouts.contains(path) {
             continue;
@@ -733,6 +739,9 @@ pub(crate) fn inspect_with_tracker(
                     measured: false,
                     unclassified: Measure::default(),
                 });
+                if let (Some(report), Some(last)) = (report.as_mut(), results.last()) {
+                    report(Part::Workspace(last), scan.error_count());
+                }
                 continue;
             }
             let mut workspace = Workspace {
@@ -761,8 +770,10 @@ pub(crate) fn inspect_with_tracker(
             }
             results.push(workspace);
             if let (Some(report), Some(last)) = (report.as_mut(), results.last()) {
-                report(Part::Workspace(last));
+                report(Part::Workspace(last), scan.error_count());
             }
+            let errors = scan.error_count();
+            report_stores(&mut report, &found.stores, &mut stores_reported, errors);
         }
         let complete = !scan.is_stopped()
             && deferred_before_ws == scan.directories_deferred()
@@ -848,8 +859,10 @@ pub(crate) fn inspect_with_tracker(
         }
         found.checkouts.push(checkout);
         if let (Some(report), Some(last)) = (report.as_mut(), found.checkouts.last()) {
-            report(Part::Checkout(last));
+            report(Part::Checkout(last), scan.error_count());
         }
+        let errors = scan.error_count();
+        report_stores(&mut report, &found.stores, &mut stores_reported, errors);
         if scan.is_stopped() {
             break;
         }
@@ -929,11 +942,13 @@ pub(crate) fn inspect_with_tracker(
                 measure,
                 owner: None,
             });
-            if let (Some(report), Some(last)) = (report.as_mut(), found.stores.last()) {
-                report(Part::Store(last));
-            }
+            let errors = scan.error_count();
+            report_stores(&mut report, &found.stores, &mut stores_reported, errors);
         }
     }
+    // A scan that stopped early may hold a store that no report has handed over yet.
+    let errors = scan.error_count();
+    report_stores(&mut report, &found.stores, &mut stores_reported, errors);
     let slice_capped = tracker.is_phase_capped();
     let outcome = if slice_capped && scan.outcome().is_complete() {
         ExecutionOutcome::Exhausted
@@ -971,6 +986,22 @@ pub(crate) fn inspect_with_tracker(
         shared_checkouts,
         shared_builds,
     }
+}
+
+/// Hands `report` each store that the scan added since the last call, with the count of
+/// entries that the scan could not read so far.
+fn report_stores(
+    report: &mut Listener<'_>,
+    stores: &[Store],
+    reported: &mut usize,
+    error_count: u64,
+) {
+    if let Some(report) = report.as_mut() {
+        for store in &stores[*reported..] {
+            report(Part::Store(store), error_count);
+        }
+    }
+    *reported = stores.len();
 }
 
 /// The workspaces that lie beneath no other workspace, in their given

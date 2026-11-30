@@ -52,6 +52,9 @@ pub struct Storage {
     pub notices: Vec<String>,
     pub measured: bool,
     pub observed: String,
+    /// The line beside the storage's heading: when the window measured, and whether it
+    /// measures now.
+    pub caption: String,
     pub usage: String,
     pub ceiling: String,
     pub level: String,
@@ -276,6 +279,8 @@ pub struct Model {
     home: Option<String>,
     /// Whether a measurement runs. A second request waits for none and starts none.
     measuring: bool,
+    /// Whether the window has drawn a whole reading: a measured one or a saved one.
+    whole: bool,
     /// The reclaim plan that the window shows.
     proposal: Option<Proposal>,
     /// The removals that a person left out of the run, by their candidates.
@@ -453,7 +458,9 @@ impl Model {
     /// A selection that the reading or the filter no longer holds lets go.
     fn show_pick(&mut self) {
         let found = self.pick.as_ref().and_then(|pick| self.selection_of(pick));
-        if found.is_none() {
+        // A measurement in progress may not have reached the selected entry yet, so only a
+        // whole reading lets the selection go.
+        if found.is_none() && !self.measuring {
             self.pick = None;
         }
         let mut selection = found.unwrap_or_default();
@@ -521,13 +528,16 @@ impl Model {
         self.changed.stores = true;
     }
 
-    /// Draws the figures of one reading: a measurement's, or the saved one's at the window's
-    /// opening.
-    fn draw(&mut self, view: Workstation) {
+    /// Draws the figures of one reading: a measurement's, the saved one's at the window's
+    /// opening, or one `in_progress` that holds the parts of a measurement so far.
+    fn draw(&mut self, view: Workstation, in_progress: bool) {
         let storage = &mut self.screen.storage;
         // The model reads the clock once it holds the reading, so a reading of the day before states
-        // its day even when its load ran past midnight.
-        storage.observed = present::measured(&view.observed_at, now());
+        // its day even when its load ran past midnight. A reading in progress keeps the time of
+        // the whole reading that it has yet to replace.
+        if !in_progress {
+            storage.observed = present::measured(&view.observed_at, now());
+        }
         if let Some(card) = &view.pressure {
             let (level, rank) = present::level(card.level);
             storage.usage = suds_view::bytes(card.usage_bytes);
@@ -535,7 +545,7 @@ impl Model {
             storage.level = level.to_owned();
             storage.level_rank = rank;
             storage.pressure_share = card.share;
-            storage.pressure_facts = present::pressure_facts(card);
+            storage.pressure_facts = present::pressure_facts(card, in_progress);
         }
         let classes = view.classes.iter().enumerate();
         storage.classes = classes
@@ -543,6 +553,8 @@ impl Model {
             .collect();
         storage.measured = true;
         self.changed.storage = true;
+        self.whole = self.whole || !in_progress;
+        self.show_caption();
         // The selection names its entry by path, so it follows the entry into the new reading.
         self.view = Some(view);
         self.show_stores();
@@ -553,7 +565,14 @@ impl Model {
     /// reading left entries unread when Suds saved it, so its notices open with it.
     fn open_saved(&mut self, view: Workstation) {
         self.screen.storage.notices = present::saved_notices(&view);
-        self.draw(view);
+        self.draw(view, false);
+    }
+
+    /// States when the window measured and whether it measures now.
+    fn show_caption(&mut self) {
+        let storage = &mut self.screen.storage;
+        storage.caption = present::caption(&storage.observed, storage.loading, self.whole);
+        self.changed.storage = true;
     }
 
     /// Opens the window with the reading of the file at `path` in place of each measurement,
@@ -588,25 +607,33 @@ impl Model {
             return false;
         }
         self.screen.storage.loading = true;
-        self.changed.storage = true;
+        self.show_caption();
         true
     }
 
-    /// Draws one reading, with the standing of the scheduled maintenance beside it.
     /// Draws the parts that a measurement in progress has finished. The storage still states
     /// that it measures, and its notices wait for the whole reading. A view that arrives after
     /// its measurement ended changes nothing.
-    pub fn show_partial(&mut self, view: Workstation) {
+    pub fn show_partial(&mut self, mut view: Workstation) {
         if !self.measuring {
             return;
         }
-        self.draw(view);
+        // The usage so far is a lower bound, so the level stays at least the one that the window
+        // shows. The parts state a level once the whole reading arrives.
+        let shown = self.view.as_ref().and_then(|view| view.pressure.as_ref());
+        if let (Some(card), Some(shown)) = (view.pressure.as_mut(), shown.map(|card| card.level)) {
+            card.level = card.level.max(shown);
+        }
+        // The parts replace the reason that the last reading showed nothing.
+        self.screen.storage.notice = String::new();
+        self.draw(view, true);
     }
 
+    /// Draws one reading, with the standing of the scheduled maintenance beside it.
     pub fn show(&mut self, reading: Reading) {
         self.measuring = false;
         self.screen.storage.loading = false;
-        self.changed.storage = true;
+        self.show_caption();
         let view = match reading.reading {
             Err(reason) => {
                 self.screen.storage.notice =
@@ -634,7 +661,7 @@ impl Model {
         // only of a reading that failed.
         self.screen.storage.notices = present::notices(&unread, &upkeep);
         self.screen.storage.notice = String::new();
-        self.draw(view);
+        self.draw(view, false);
     }
 
     /// States the filter's text and the order of the projects, and draws the outline, the
@@ -1043,8 +1070,9 @@ impl Model {
 mod tests {
     use suds_core::development::{Checkout, CheckoutKind, DevelopmentScan};
     use suds_core::model::Measure;
+    use suds_core::pressure::Level;
     use suds_core::stores::Budgets;
-    use suds_view::{Sort, Workstation, workstation};
+    use suds_view::{PressureCard, Sort, Workstation, workstation};
 
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
@@ -1316,6 +1344,77 @@ mod tests {
         assert_eq!(model.screen().outline.rows.len(), 2);
         // A second request still starts no second measurement.
         assert!(!model.measure());
+    }
+
+    /// A reading of the named checkouts with a pressure card at `level`.
+    fn pressing(checkouts: &[(&str, u64, Option<&str>)], level: Level) -> Workstation {
+        let mut view = view_of(checkouts);
+        view.pressure = Some(PressureCard {
+            level,
+            usage_bytes: 10,
+            ceiling_bytes: 100,
+            share: 0.1,
+            filesystem_available_bytes: None,
+            enforced: false,
+            complete: true,
+        });
+        view
+    }
+
+    #[test]
+    fn a_refresh_holds_the_level_that_the_window_shows() {
+        let mut model = Model::default();
+        model.open_saved(pressing(&READING, Level::Hard));
+        let hard = model.screen().storage.level.clone();
+        assert!(model.measure());
+        model.show_partial(pressing(&READING[..1], Level::Normal));
+        assert_eq!(model.screen().storage.level, hard);
+        model.show_partial(pressing(&READING, Level::Normal));
+        assert_eq!(model.screen().storage.level, hard);
+    }
+
+    #[test]
+    fn a_refresh_keeps_a_selection_that_it_has_not_reached_yet() {
+        let mut model = showing(&READING);
+        model.toggle(checkout("/work/b"));
+        assert!(model.measure());
+        // The first part holds only the other project, so the detail waits.
+        model.show_partial(view_of(&READING[..1]));
+        assert_eq!(model.pick, Some(checkout("/work/b")));
+        assert!(model.screen().selection.name.is_empty());
+        // The selected checkout arrives, and the selection shows it again.
+        model.show_partial(view_of(&READING));
+        assert_eq!(model.pick, Some(checkout("/work/b")));
+        assert_eq!(model.screen().selection.name, "b");
+    }
+
+    #[test]
+    fn a_first_measurement_claims_no_earlier_one() {
+        let mut model = Model::default();
+        assert!(model.measure());
+        assert_eq!(model.screen().storage.caption, "Measuring…");
+        model.show_partial(view_of(&READING));
+        assert_eq!(model.screen().storage.caption, "Measuring…");
+        assert!(model.screen().storage.observed.is_empty());
+
+        let mut model = Model::default();
+        model.open_saved(view_of(&READING));
+        let observed = model.screen().storage.observed.clone();
+        assert!(model.measure());
+        model.show_partial(view_of(&READING[..1]));
+        // The parts keep the time of the whole reading that they have yet to replace.
+        assert_eq!(model.screen().storage.observed, observed);
+        let again = format!("Measured {observed} · measuring again…");
+        assert_eq!(model.screen().storage.caption, again);
+    }
+
+    #[test]
+    fn the_first_part_clears_the_reason_that_the_last_reading_failed() {
+        let mut model = Model::default();
+        model.screen.storage.notice = "The settings name no root".into();
+        assert!(model.measure());
+        model.show_partial(view_of(&READING));
+        assert!(model.screen().storage.notice.is_empty());
     }
 
     #[test]

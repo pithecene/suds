@@ -117,7 +117,8 @@ pub fn observe_reporting(
     // arena's ceiling.
     let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
     let previous = maintain::read_pressure(&directories.pressure());
-    // The view states an unreadable registry, so no hold never reads as an empty registry.
+    // The view states an unreadable registry, so no hold never reads as an empty registry. A
+    // reading in progress shows the holds of the measurement's start.
     let registry = registry::reading(&directories.registry());
     let budgets = budgets_of(&settings);
     let mut origins = HashMap::new();
@@ -133,7 +134,8 @@ pub fn observe_reporting(
         error_count: 0,
         errors: Vec::new(),
     };
-    let scan = development::inspect_reporting(&settings.roots, environment, &mut |part| {
+    let scan = development::inspect_reporting(&settings.roots, environment, &mut |part, errors| {
+        parts.error_count = errors;
         match part {
             Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
             Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
@@ -151,6 +153,9 @@ pub fn observe_reporting(
     });
     let complete = scan.error_count == 0 && scan.workspaces.iter().all(|w| w.measured);
     let reading = pressure_of(&scan, complete, &audited, previous.as_ref(), now);
+    // A client may register or release a checkout while the scan runs, so the whole reading
+    // reads the holds again.
+    let registry = registry::reading(&directories.registry());
     let mut view = workstation(&scan, now, Some(&reading), &registry, &budgets);
     remote::fill_from(&mut view.checkouts, &mut origins);
     Ok(Observation::Measured(Box::new(view)))

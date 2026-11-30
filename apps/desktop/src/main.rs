@@ -115,7 +115,7 @@ fn paint_storage(window: &Window, screen: &Screen) {
     let notices = storage.notices.iter().map(SharedString::from);
     window.set_notices(list(notices.collect()));
     window.set_measured(storage.measured);
-    window.set_observed(storage.observed.as_str().into());
+    window.set_measured_caption(storage.caption.as_str().into());
     window.set_usage(storage.usage.as_str().into());
     window.set_ceiling(storage.ceiling.as_str().into());
     window.set_level(storage.level.as_str().into());

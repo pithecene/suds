@@ -189,6 +189,7 @@ pub struct Storage {
     pub notices: Vec<String>,
     pub measured: bool,
     pub observed: String,
+    pub caption: String,
     pub usage: String,
     pub ceiling: String,
     pub level: String,
@@ -529,9 +530,6 @@ pub struct Session {
     /// How many acts this session started, which a test reads to count them.
     #[cfg(test)]
     started: std::sync::atomic::AtomicUsize,
-    /// How many readings in progress this session drew, which a test reads to count them.
-    #[cfg(test)]
-    partials: std::sync::atomic::AtomicUsize,
 }
 
 impl Session {
@@ -546,8 +544,6 @@ impl Session {
             drawn: AtomicBool::new(true),
             #[cfg(test)]
             started: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            partials: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -627,12 +623,12 @@ impl Session {
     /// window shows. The session installs a result once, and a call without one changes nothing.
     pub fn deliver(&self) -> Changes {
         let found = std::mem::take(&mut *self.found());
+        let mut drew_partial = false;
         let changes = self.event(|model| {
             for found in found {
                 match found {
                     Found::Partial(view) => {
-                        #[cfg(test)]
-                        self.partials.fetch_add(1, Ordering::SeqCst);
+                        drew_partial = true;
                         model.show_partial(view);
                     }
                     Found::Reading(reading) => model.show(reading),
@@ -642,9 +638,12 @@ impl Session {
                 }
             }
         });
-        // The window has now drawn each reading in progress that waited, so the measurement
-        // may build the next.
-        self.drawn.store(true, Ordering::Release);
+        // The window draws these changes on its main thread before it delivers again, so the
+        // measurement may build the next reading in progress once the window holds this one.
+        // A delivery of another result leaves the measurement waiting.
+        if drew_partial {
+            self.drawn.store(true, Ordering::Release);
+        }
         changes
     }
 
@@ -665,6 +664,7 @@ impl Session {
             notices: storage.notices.clone(),
             measured: storage.measured,
             observed: storage.observed.clone(),
+            caption: storage.caption.clone(),
             usage: storage.usage.clone(),
             ceiling: storage.ceiling.clone(),
             level: storage.level.clone(),
@@ -945,6 +945,26 @@ mod tests {
         }
     }
 
+    /// A window that holds the act's thread at each wake until the test has drawn the result.
+    struct Stepped {
+        woke: Mutex<Sender<()>>,
+        drawn: Mutex<Receiver<()>>,
+    }
+
+    impl Wake for Stepped {
+        fn wake(&self) {
+            let woke = self
+                .woke
+                .lock()
+                .expect("no wake panics while it holds the sender");
+            woke.send(()).expect("the test still listens");
+            let drawn = self.drawn.lock().expect("no wake panics while it waits");
+            drawn
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the test draws each result");
+        }
+    }
+
     /// A session in a home of its own, so no act reads this workstation, with its wakes.
     fn session() -> (TempDir, Arc<Session>, Receiver<()>) {
         let home = TempDir::new().unwrap();
@@ -1017,9 +1037,20 @@ mod tests {
 
     #[test]
     fn a_measurement_draws_its_parts_before_its_whole_reading() {
-        let (_home, session, wakes) = session();
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let environment = Environment {
+            home: Some(home.clone()),
+            variables: HashMap::new(),
+        };
+        let (woke, wakes) = channel();
+        let (drew, drawn) = channel();
+        let stepped = Stepped {
+            woke: Mutex::new(woke),
+            drawn: Mutex::new(drawn),
+        };
+        let session = Session::with(environment, Box::new(stepped));
         // Settings that name one root, which holds one checkout.
-        let home = session.environment.home.clone().unwrap();
         let root = home.join("workspace");
         fs::create_dir_all(root.join("app/.git")).unwrap();
         let settings = Directories::of(&session.environment).unwrap().settings();
@@ -1029,13 +1060,23 @@ mod tests {
 
         assert!(session.clone().measure().storage);
         assert!(session.storage().loading);
-        // Each wake brings a reading in progress or the whole reading, and a delivery may take
-        // several, so the loop ends once the storage no longer loads.
+        // The act's thread waits at each wake until the test has drawn what arrived, so each
+        // delivery takes one result, and the test sees each reading in progress.
+        let mut rows_in_progress = Vec::new();
         while session.storage().loading {
             woken(&wakes);
-            session.deliver();
+            let changes = session.deliver();
+            if session.storage().loading {
+                assert!(changes.storage && session.storage().measured);
+                assert_eq!(session.storage().caption, "Measuring…");
+                rows_in_progress.push(session.outline().rows.len());
+            }
+            drew.send(()).unwrap();
         }
-        assert!(session.partials.load(Ordering::SeqCst) >= 1);
+        // The root, the checkout, and the stores each brought a reading in progress, and the
+        // checkout showed before the whole reading.
+        assert!(rows_in_progress.len() >= 3, "{rows_in_progress:?}");
+        assert!(rows_in_progress.contains(&1), "{rows_in_progress:?}");
         assert!(session.storage().measured);
         assert_eq!(session.outline().rows.len(), 1);
         assert_eq!(started(&session), 1);

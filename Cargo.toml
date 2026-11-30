@@ -1,9 +1,24 @@
 [workspace]
 resolver = "3"
-members = ["crates/suds-build", "crates/suds-core", "crates/suds-view", "apps/cli", "apps/desktop"]
-# The desktop application needs a display's libraries. A plain cargo command
-# therefore builds the core, the view model, and the CLI.
-default-members = ["crates/suds-build", "crates/suds-core", "crates/suds-view", "apps/cli"]
+members = [
+    "crates/suds-build",
+    "crates/suds-core",
+    "crates/suds-view",
+    "crates/suds-window",
+    "apps/cli",
+    "apps/desktop",
+    "apps/macos",
+]
+# The desktop application needs a display's libraries, and the macOS window's
+# bridge serves that window alone. A plain cargo command therefore builds the
+# core, the view model, the window's model, and the CLI.
+default-members = [
+    "crates/suds-build",
+    "crates/suds-core",
+    "crates/suds-view",
+    "crates/suds-window",
+    "apps/cli",
+]
 
 [workspace.package]
 version = "0.1.10"
@@ -17,6 +32,7 @@ repository = "https://github.com/pithecene/suds"
 suds-build = { path = "crates/suds-build" }
 suds-core = { path = "crates/suds-core" }
 suds-view = { path = "crates/suds-view" }
+suds-window = { path = "crates/suds-window" }
 clap = { version = "=4.6.9", features = ["derive"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
@@ -29,6 +45,8 @@ nix = { version = "=0.31.4", features = ["resource"] }
 ctrlc = { version = "=3.5.3", features = ["termination"] }
 tempfile = "=3.27.0"
 jiff = "=1.0.2"
+# The Swift bindings of the macOS window (decision 0005).
+uniffi = "=0.33.0"
 slint = "=1.19.0"
 slint-build = "=1.19.0"
 i-slint-backend-testing = "=1.19.0"

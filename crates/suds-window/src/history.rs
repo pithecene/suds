@@ -4,8 +4,8 @@ use suds_core::organize::journal::{RunKind, RunStatus};
 use suds_core::reclaim::execute::Authority;
 use suds_view::{History, Run, Step, bytes};
 
+use crate::items::{RunItem, StepItem};
 use crate::present::{count, day, observed, short};
-use crate::{RunItem, StepItem};
 
 /// The most characters of a path that a step's row shows.
 const STEP_WIDTH: usize = 46;
@@ -64,15 +64,10 @@ pub fn row(position: usize, run: &Run) -> RunItem {
             kind(run.kind).0,
             day(&run.started_at),
             observed(&run.started_at)
-        )
-        .into(),
-        caption: caption(run).into(),
+        ),
+        caption: caption(run),
         // A move frees nothing, so its row states no size.
-        size: if freed > 0 {
-            bytes(freed).into()
-        } else {
-            "".into()
-        },
+        size: if freed > 0 { bytes(freed) } else { "".into() },
         state: state.into(),
         rank,
     }
@@ -123,9 +118,9 @@ fn step(kind: RunKind, step: &Step, home: Option<&str>) -> StepItem {
     };
     let path = short(&step.subject, home);
     StepItem {
-        name: tail(&path, STEP_WIDTH).into(),
-        path: path.into(),
-        detail: detail.into(),
+        name: tail(&path, STEP_WIDTH),
+        path,
+        detail,
         done: step.succeeded,
     }
 }

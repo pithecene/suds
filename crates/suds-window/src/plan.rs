@@ -7,8 +7,8 @@ use suds_core::reclaim::execute::ReclaimReport;
 use suds_core::reclaim::plan::{Kept, Subject};
 use suds_view::{Entry, KeptGroup, Proposal, bytes};
 
+use crate::items::{KeptItem, OutcomeItem, PlanItem};
 use crate::present::{count, short};
-use crate::{KeptItem, OutcomeItem, PlanItem};
 
 /// The last part of a path, which names a directory in a row.
 fn last(path: &str) -> &str {
@@ -43,11 +43,11 @@ pub fn row(entry: &Entry, excluded: &BTreeSet<usize>) -> PlanItem {
     }
     PlanItem {
         id: i32::try_from(entry.candidate).unwrap_or(-1),
-        name: name(entry).into(),
-        caption: caption.into(),
+        name: name(entry),
+        caption,
         // The plan's last fact is the one that decided it, as the command prints it.
         reason: entry.evidence.last().map_or("", String::as_str).into(),
-        size: bytes(entry.bytes).into(),
+        size: bytes(entry.bytes),
         included: !excluded.contains(&entry.candidate),
         checkout: entry.subject == Subject::LinkedCheckout,
     }
@@ -89,8 +89,7 @@ pub fn kept(group: &KeptGroup) -> KeptItem {
             "{} · {}",
             count(group.count, "directory", "directories"),
             bytes(group.bytes)
-        )
-        .into(),
+        ),
     }
 }
 
@@ -111,6 +110,35 @@ pub fn action(removing: (usize, u64)) -> String {
     match removing.0 {
         0 => "Nothing to remove".to_owned(),
         number => format!("Remove {}…", count(number, "directory", "directories")),
+    }
+}
+
+/// The words on that button at each press. The second press removes, so it says so.
+pub fn approval(removing: (usize, u64), confirming: bool) -> String {
+    if confirming {
+        "Remove permanently".to_owned()
+    } else {
+        action(removing)
+    }
+}
+
+/// What a screen reader says of that button. Before the first press it states that the window
+/// asks once more, and after it, what the second press removes.
+pub fn approval_label(action: &str, summary: &str, confirming: bool) -> String {
+    if confirming {
+        format!("{action}, {summary}")
+    } else {
+        format!("{action}. The window asks once more.")
+    }
+}
+
+/// The line beside that button: what an approval does, and after the first press, what a
+/// removal costs.
+pub fn prompt(confirming: bool) -> &'static str {
+    if confirming {
+        "A removal is permanent. A build makes build state again, and a remote holds a removed worktree's commits."
+    } else {
+        "Suds removes nothing before an approval, and verifies each directory again before it removes it."
     }
 }
 
@@ -172,12 +200,11 @@ pub fn evidence(proposal: &Proposal, candidate: usize, home: Option<&str>) -> Ve
 /// One row for each removal of a run, and the line that sums the run up.
 pub fn outcome(report: &ReclaimReport, home: Option<&str>) -> (Vec<OutcomeItem>, String) {
     let rows = report.removals.iter().map(|removal| OutcomeItem {
-        path: short(&removal.path.display(), home).into(),
+        path: short(&removal.path.display(), home),
         detail: match &removal.refusal {
             None => format!("removed · {}", bytes(removal.freed_bytes)),
             Some(reason) => format!("kept · {reason}"),
-        }
-        .into(),
+        },
         removed: removal.removed,
     });
     let rows: Vec<OutcomeItem> = rows.collect();
@@ -205,7 +232,7 @@ mod tests {
     use suds_core::reclaim::plan::{Kept, RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, KeptGroup, Proposal};
 
-    use super::{action, kept, notice, row, summary};
+    use super::{action, approval, approval_label, kept, notice, prompt, row, summary};
 
     fn proposal(hidden: &[&str], tolerate: bool) -> Proposal {
         let plan = ReclaimPlan {
@@ -293,6 +320,15 @@ mod tests {
         assert_eq!(summary((1, 1 << 30)), "1 directory · frees about 1.0 GiB");
         assert_eq!(action((0, 0)), "Nothing to remove");
         assert_eq!(action((13, 9 << 30)), "Remove 13 directories…");
+        // The second press states the removal, and the line beside it states its cost.
+        assert_eq!(approval((13, 9 << 30), false), "Remove 13 directories…");
+        assert_eq!(approval((13, 9 << 30), true), "Remove permanently");
+        assert!(prompt(false).starts_with("Suds removes nothing before an approval"));
+        assert!(prompt(true).starts_with("A removal is permanent."));
+        let asked = approval_label("Remove 13 directories…", "13 directories", false);
+        assert_eq!(asked, "Remove 13 directories…. The window asks once more.");
+        let confirmed = approval_label("Remove permanently", "13 directories", true);
+        assert_eq!(confirmed, "Remove permanently, 13 directories");
         let group = KeptGroup {
             reason: Kept::InUse,
             count: 131,

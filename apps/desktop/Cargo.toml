@@ -16,6 +16,7 @@ path = "src/main.rs"
 suds-build.workspace = true
 suds-core.workspace = true
 suds-view.workspace = true
+suds-window.workspace = true
 # The interface toolkit of decision 0003, under its royalty-free licence for
 # desktop applications. The window shows the toolkit's attribution in About.
 slint.workspace = true

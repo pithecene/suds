@@ -175,6 +175,8 @@ export component Window inherits Window {
     in property <int> plan-count;
     // The words on the button that approves the run.
     in property <string> plan-action;
+    // What a screen reader says of that button.
+    in property <string> plan-action-label;
     // What the plan says of a partial inspection and of hidden processes, and whether those processes keep each directory.
     in property <string> plan-hidden;
     in property <bool> plan-held;
@@ -188,8 +190,9 @@ export component Window inherits Window {
     in property <bool> has-outcome;
     in property <[OutcomeItem]> outcome-rows;
     in property <string> outcome-summary;
-    // Whether the window asks once more before a run.
-    in-out property <bool> confirming;
+    // Whether the window asks once more before a run, and the line beside the button that approves it.
+    in property <bool> confirming;
+    in property <string> plan-prompt;
 
     // The history: the journal's runs, and the steps of the selected run.
     in property <bool> history-loading;
@@ -228,6 +231,9 @@ export component Window inherits Window {
     callback plan-pick(id: int);
     // A key's move through the removals, which selects a row and changes no mark.
     callback plan-step(step: int);
+    // The first press of the approval asks once more, the second approves, and Cancel takes the first back.
+    callback plan-ask();
+    callback plan-cancel();
     callback plan-apply();
     callback plan-close();
     // The history: read the journal, select a run, move through the runs by key, and leave.
@@ -753,13 +759,13 @@ export component Window inherits Window {
                                     horizontal-stretch: 1;
                                     vertical-alignment: center;
                                     wrap: word-wrap;
-                                    text: root.confirming ? "A removal is permanent. A build makes build state again, and a remote holds a removed worktree's commits." : "Suds removes nothing before an approval, and verifies each directory again before it removes it.";
+                                    text: root.plan-prompt;
                                 }
                                 if root.confirming: VerticalLayout {
                                     alignment: center;
                                     Push {
                                         text: "Cancel";
-                                        clicked => { root.confirming = false; }
+                                        clicked => { root.plan-cancel(); }
                                     }
                                 }
                                 VerticalLayout {
@@ -767,14 +773,13 @@ export component Window inherits Window {
                                     Push {
                                         primary: true;
                                         enabled: root.plan-count > 0;
-                                        text: root.confirming ? "Remove permanently" : root.plan-action;
-                                        accessible-label: root.confirming ? "Remove permanently, " + root.plan-summary : root.plan-action + ". The window asks once more.";
+                                        text: root.plan-action;
+                                        accessible-label: root.plan-action-label;
                                         clicked => {
                                             if (root.confirming) {
-                                                root.confirming = false;
                                                 root.plan-apply();
                                             } else {
-                                                root.confirming = true;
+                                                root.plan-ask();
                                             }
                                         }
                                     }

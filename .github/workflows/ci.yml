@@ -54,6 +54,11 @@ jobs:
         if: runner.os == 'Linux'
         run: task desktop:check
 
+      # The bridge serves the macOS window alone, so the macOS job checks it.
+      - name: 🍎 Check the macOS Window's Bridge
+        if: runner.os == 'macOS'
+        run: task macos:check
+
       # The release binary inspects a fixture that the job generates, never the runner's home directory.
       - name: 🔍 Inspect a Fixture
         shell: bash

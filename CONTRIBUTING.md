@@ -108,8 +108,10 @@ steps:
 4. A maintainer approves the run in the `release` environment, and the
    workflow publishes the archives under the checked notes. It refuses to
    publish when the tag names another object at the moment of comparison
-   than the object that the check read. No rule of the repository yet stops
-   a person from moving the tag.
+   than the object that the check read. The organization's ruleset
+   `Immutable tags` refuses every update of a tag, so no tag moves. A person
+   may delete a malformed tag and create it again, and the new tag is a new
+   object.
 
 A run from a tag uses the workflow that the tag's commit holds. When that
 commit holds these checks and GitHub lost the tag's run, run

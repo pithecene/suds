@@ -109,9 +109,9 @@ steps:
    workflow publishes the archives under the checked notes. It refuses to
    publish when the tag names another object at the moment of comparison
    than the object that the check read. The organization's ruleset
-   `Immutable tags` refuses every update of a tag, so no tag moves. A person
-   may delete a malformed tag and create it again, and the new tag is a new
-   object.
+   `Immutable tags` refuses an update of an existing tag in place. It allows
+   deletion, so a person may delete a malformed tag and create the name
+   again, and the workflow then compares whichever object the name holds.
 
 A run from a tag uses the workflow that the tag's commit holds. When that
 commit holds these checks and GitHub lost the tag's run, run

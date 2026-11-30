@@ -39,7 +39,7 @@ jobs:
     container:
       image: ghcr.io/pithecene/bosun:0.33.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
-    # Every later job builds and verifies the commit that this job read, and
+    # The verify and archive jobs check out the commit that this job read, and
     # the release job refuses a tag that names another object when it compares.
     outputs:
       tag_object: ${{ steps.tag.outputs.tag_object }}

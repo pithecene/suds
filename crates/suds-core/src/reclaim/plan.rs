@@ -703,6 +703,12 @@ impl Judge<'_> {
             registry::holder(standings, checkout)
         };
         if let Some((held, standing)) = holder {
+            if build_state && git_revision(held).is_none() {
+                evidence.push(format!(
+                    "Suds could not read the .git entry of {}, so no release of its build state counts",
+                    held.display()
+                ));
+            }
             evidence.push(format!(
                 "the client {} registered {} at {} and has not released it",
                 standing.client,
@@ -711,10 +717,10 @@ impl Judge<'_> {
             ));
             return Some(Kept::Registered);
         }
-        if let Some((held, _)) = registry::holder(standings, checkout) {
+        if build_state && registry::holder(standings, checkout).is_some() {
             evidence.push(format!(
-                "each claimant of {} released the build state of this checkout, and the claim keeps the checkout",
-                held.display()
+                "each registration that covers {} released the build state of the checkout that stands there, and the claim keeps the checkout",
+                checkout.display()
             ));
         }
         if let Some(standing) = standings
@@ -771,6 +777,12 @@ impl Judge<'_> {
             && standings.get(checkout).is_some_and(|standing| {
                 registry::build_state_released(standing, revision.as_ref())
             });
+        if released {
+            evidence.push(format!(
+                "each claim on {} that has not ended released the build state of the checkout that stands there",
+                checkout.display()
+            ));
+        }
         if !git.is_dir() && !ended && !released {
             evidence.push(format!(
                 "no release states that each claim on {} ended",

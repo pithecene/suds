@@ -284,6 +284,11 @@ pub fn append(
     event: Event,
     now: i64,
 ) -> Result<Record, String> {
+    if event == Event::BuildStateReleased {
+        return Err(
+            "a release of the build state goes through append_build_state_released".to_owned(),
+        );
+    }
     let record = Record {
         schema: REGISTRY_SCHEMA.to_owned(),
         at: timestamp::format_utc(now),
@@ -340,6 +345,17 @@ pub fn append_build_state_released(
     attempt: Option<&str>,
     now: i64,
 ) -> Result<Record, String> {
+    // A link in the path would bind another checkout than the one that the
+    // registry names, so the path must already be the checkout's own.
+    let real = fs::canonicalize(checkout)
+        .map_err(|err| format!("could not resolve {}: {err}", checkout.display()))?;
+    if real != checkout {
+        return Err(format!(
+            "{} reaches the checkout {} through a link",
+            checkout.display(),
+            real.display()
+        ));
+    }
     let git = checkout.join(".git");
     let meta = fs::symlink_metadata(&git)
         .map_err(|err| format!("could not read {}: {err}", git.display()))?;
@@ -741,7 +757,7 @@ mod tests {
 
     /// A checkout whose `.git` entry is a file, as in a linked worktree, and its revision.
     fn linked(dir: &TempDir) -> (std::path::PathBuf, Option<super::EntryRevision>) {
-        let checkout = dir.path().join("work/a");
+        let checkout = fs::canonicalize(dir.path()).unwrap().join("work/a");
         fs::create_dir_all(&checkout).unwrap();
         fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
         let meta = fs::symlink_metadata(checkout.join(".git")).unwrap();
@@ -811,6 +827,31 @@ mod tests {
             &standings[&checkout],
             replaced.as_ref()
         ));
+    }
+
+    #[test]
+    fn a_release_through_a_link_or_the_generic_writer_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, _) = linked(&dir);
+        // macOS reaches the temporary directory through its /var link.
+        if cfg!(target_os = "macos") {
+            let alias = dir.path().join("work/a");
+            assert_ne!(alias, checkout);
+            assert!(append_build_state_released(&path, &alias, "bosun", None, 20).is_err());
+        }
+        assert!(
+            append(
+                &path,
+                &checkout,
+                "bosun",
+                None,
+                Event::BuildStateReleased,
+                20
+            )
+            .is_err()
+        );
+        assert!(read(&path).unwrap().is_empty());
     }
 
     #[test]

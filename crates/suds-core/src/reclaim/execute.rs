@@ -288,12 +288,17 @@ pub fn apply_with_bounds(
                                 registry::holder(map, candidate.checkout.as_path())
                                     .map(|(held, standing)| (held, standing, Ok(())))
                             };
-                            if let Some((held, standing, _)) = holder {
-                                return Err(format!(
-                                    "{} holds {}",
-                                    standing.client,
-                                    held.display()
-                                ));
+                            if let Some((held, standing, read)) = holder {
+                                return Err(match read {
+                                    Err(reason) => format!(
+                                        "{} holds {}, and {reason}",
+                                        standing.client,
+                                        held.display()
+                                    ),
+                                    Ok(()) => {
+                                        format!("{} holds {}", standing.client, held.display())
+                                    }
+                                });
                             }
                             if let Some((held, standing)) =
                                 registry::held_beneath(map, candidate.path.as_path())

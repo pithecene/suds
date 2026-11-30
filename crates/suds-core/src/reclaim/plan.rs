@@ -702,17 +702,16 @@ impl Judge<'_> {
         } else {
             registry::holder(standings, checkout).map(|(held, standing)| (held, standing, Ok(())))
         };
-        let holder = holder.map(|found| match found {
-            (held, standing, Err(reason)) => {
-                evidence.push(format!(
-                    "{reason}, so no release of the build state of {} counts",
-                    held.display()
-                ));
-                (held, standing)
-            }
-            (held, standing, Ok(())) => (held, standing),
-        });
-        if let Some((held, standing)) = holder {
+        if let Some((held, standing, Err(reason))) = &holder {
+            evidence.push(format!(
+                "the client {} registered {} at {}, and {reason}, so Suds cannot verify a release of its build state",
+                standing.client,
+                held.display(),
+                standing.at
+            ));
+            return Some(Kept::Unverified);
+        }
+        if let Some((held, standing, _)) = holder {
             evidence.push(format!(
                 "the client {} registered {} at {} and has not released it",
                 standing.client,
@@ -724,7 +723,7 @@ impl Judge<'_> {
         if build_state {
             for (held, _) in registry::covering(standings, checkout) {
                 evidence.push(format!(
-                    "each claim of the registration of {} released the build state of the checkout that stands at {}, and the claim keeps that checkout",
+                    "each claim of the registration of {} that has not ended released the build state of the checkout that stands at {}, and the claim keeps that checkout",
                     held.display(),
                     held.display()
                 ));

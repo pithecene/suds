@@ -854,6 +854,10 @@ mod tests {
             fs::write(real.join(".git"), "gitdir: /elsewhere\n").unwrap();
             let alias = Path::new("/tmp").join(real.strip_prefix("/private/tmp").unwrap());
             assert!(append_build_state_released(&path, &alias, "bosun", None, 20).is_err());
+            assert!(
+                read(&path).unwrap().is_empty(),
+                "a refused release appends nothing"
+            );
             assert!(append_build_state_released(&path, &real, "bosun", None, 20).is_ok());
         }
         assert!(

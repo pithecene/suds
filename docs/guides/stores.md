@@ -58,6 +58,12 @@ their caches, and the next installation downloads each package again. npm's
 store is its whole directory, and its trim removes `_cacache` alone, so the
 packages of `npx` and the logs stay.
 
+The purge of pip follows a symbolic link in `http`, `http-v2`, or `wheels`,
+and `PIP_CACHE_DIR` confines nothing beyond them. A plan therefore keeps a
+pip cache when one of the three is a link, and the run checks the cache and
+the three again before pip starts, refusing a link above any of them. A marker that is a symbolic link proves no
+store's owner, so such a store stays unrecognized.
+
 Suds runs each program from the root directory, outside any project. A
 program that a version manager pins only in a project does not run there.
 The shim that mise writes for Conan refuses to run outside a project that

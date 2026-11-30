@@ -10,8 +10,8 @@ use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, re
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoresPlan, apply,
-    builder_budget_option, measure_after, plan_stores,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoresPlan, StoresReport,
+    apply, builder_budget_option, measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -618,4 +618,103 @@ fn a_program_beyond_the_search_path_runs_with_the_known_places_on_its_path() {
         let path = trim.environment.iter().find(|(name, _)| name == "PATH");
         assert_eq!(path.is_some(), carries, "{}", trim.display());
     }
+}
+
+/// A pip cache in a temporary directory whose `http-v2` is a real directory
+/// or a link to a directory outside the store.
+fn pip_store(root: &Path, linked: bool) -> PathBuf {
+    let store_path = root.join("pip");
+    fs::create_dir_all(store_path.join("wheels")).unwrap();
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), b"kept").unwrap();
+    if linked {
+        std::os::unix::fs::symlink(&outside, store_path.join("http-v2")).unwrap();
+    } else {
+        fs::create_dir_all(store_path.join("http-v2")).unwrap();
+    }
+    store_path
+}
+
+/// The temporary directory's real path. On macOS the system keeps temporary
+/// directories beneath a link, and a trim refuses a store beneath one.
+fn resolved(temporary: &TempDir) -> PathBuf {
+    fs::canonicalize(temporary.path()).unwrap()
+}
+
+/// The failure of the pip trim in `report`, after checking that pip never ran.
+fn pip_failure(stubs: &Stubs, report: &StoresReport) -> String {
+    assert!(!stubs.log().iter().any(|line| line.starts_with("pip ")));
+    let pip_trim = report.trims.iter().find(|trim| trim.store == "pip.cache");
+    pip_trim.unwrap().failure.clone().unwrap()
+}
+
+fn pip_scan(store_path: &Path) -> DevelopmentScan {
+    let mut pip = store("pip.cache", Ecosystem::Pip, 11, StoreStatus::Present);
+    pip.path = store_path.to_path_buf();
+    scan(vec![pip])
+}
+
+#[test]
+fn keeps_a_pip_cache_whose_purged_directory_is_a_link() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let root = resolved(&temporary);
+    let store_path = pip_store(&root, true);
+    let plan = plan(&pip_scan(&store_path), &stubs.programs(), NOW);
+
+    let Decision::Keep { reason } = decision(&plan, "pip.cache") else {
+        panic!("a link in a purged directory keeps the store");
+    };
+    assert!(reason.contains("http-v2 is a symbolic link"), "{reason}");
+}
+
+#[test]
+fn a_pip_trim_refuses_a_link_that_appears_after_the_plan() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let root = resolved(&temporary);
+    let store_path = pip_store(&root, false);
+    let plan = plan(&pip_scan(&store_path), &stubs.programs(), NOW);
+    let Decision::Trim { trim } = decision(&plan, "pip.cache") else {
+        panic!("the store exceeds its budget");
+    };
+    assert_eq!(trim.unlinked.len(), 4);
+
+    fs::remove_dir(store_path.join("http-v2")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), store_path.join("http-v2")).unwrap();
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+
+    // The run checks again before the program starts, so pip never runs,
+    // while the engine's own trims proceed.
+    let failure = pip_failure(&stubs, &report);
+    assert!(failure.contains("http-v2 is a symbolic link"), "{failure}");
+    assert!(root.join("outside/precious").exists());
+}
+
+#[test]
+fn a_pip_trim_refuses_a_store_that_became_a_link_after_the_plan() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let root = resolved(&temporary);
+    let store_path = pip_store(&root, false);
+    let plan = plan(&pip_scan(&store_path), &stubs.programs(), NOW);
+    assert!(matches!(
+        decision(&plan, "pip.cache"),
+        Decision::Trim { .. }
+    ));
+
+    // A whole cache elsewhere, with ordinary directories, takes the store's place.
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(elsewhere.join("http-v2")).unwrap();
+    fs::write(elsewhere.join("http-v2/precious"), b"kept").unwrap();
+    fs::remove_dir_all(&store_path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &store_path).unwrap();
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+
+    let failure = pip_failure(&stubs, &report);
+    assert!(failure.contains("symbolic link"), "{failure}");
+    assert!(elsewhere.join("http-v2/precious").exists());
 }

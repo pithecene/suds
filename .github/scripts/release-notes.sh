@@ -1,16 +1,11 @@
 #!/bin/sh
 #
-# Writes the release notes that the message of an annotated tag holds.
-#
-# `bosun release X.Y.Z --notes notes.md` writes the notes into the tag's
-# message. The release workflow checks the notes with this script's output
-# before it builds anything, and publishes the same output as the release's
-# body, so the checked text and the published text are one text.
+# Writes the release notes that `bosun release` wrote into an annotated tag.
+# The release workflow checks this output and publishes the same output, so
+# the published notes are the checked notes.
 #
 # Usage: release-notes.sh <tag> <output-file>
-#
-# Exit status: 0 when the notes are written, 1 when the tag is missing or
-# holds no message, and 2 for a usage error.
+# Exit status: 0 when written, 1 for a tag with no message, 2 for misuse.
 
 set -eu
 

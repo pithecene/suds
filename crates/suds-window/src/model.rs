@@ -455,13 +455,10 @@ impl Model {
     }
 
     /// Marks the selection in the outline and on the map, and fills the detail pane with it.
-    /// A selection that the reading or the filter no longer holds lets go.
-    fn show_pick(&mut self, arriving: bool) {
+    /// A selection that the reading or the filter no longer holds lets go, unless `keep_missing`.
+    fn show_pick(&mut self, keep_missing: bool) {
         let found = self.pick.as_ref().and_then(|pick| self.selection_of(pick));
-        // The parts of a measurement may not have reached the selected entry yet, so a redraw for
-        // an `arriving` part keeps a selection that it lacks. Any other redraw, a change of
-        // filter among them, lets it go.
-        if found.is_none() && !arriving {
+        if found.is_none() && !keep_missing {
             self.pick = None;
         }
         let mut selection = found.unwrap_or_default();
@@ -507,9 +504,9 @@ impl Model {
     }
 
     /// Groups the checkouts that the query keeps, in the order of the sort, and draws the
-    /// outline, the map, and the selection. The flag `arriving` marks a redraw for a part of
-    /// a measurement in progress.
-    fn show_projects(&mut self, arriving: bool) {
+    /// outline, the map, and the selection. With `keep_missing`, a selection that the reading
+    /// lacks stays, because the parts of a measurement may not have reached it yet.
+    fn show_projects(&mut self, keep_missing: bool) {
         let (query, sort) = (self.query.clone(), self.sort);
         self.group(&query, sort);
         let kept: usize = self.projects.iter().map(|p| p.members.len()).sum();
@@ -517,7 +514,7 @@ impl Model {
             present::counts(self.projects.len(), kept, self.checkouts().len());
         self.show_rows();
         self.show_map();
-        self.show_pick(arriving);
+        self.show_pick(keep_missing);
     }
 
     /// Draws the stores in their groups, with the stores of each open group.
@@ -674,9 +671,12 @@ impl Model {
     /// States the filter's text and the order of the projects, and draws the outline, the
     /// map, and the selection.
     pub fn arrange(&mut self, query: &str, sort: Sort) {
+        // A new order hides nothing, so during a measurement it keeps a selection that the parts
+        // have not reached yet. A new filter lets a hidden selection go.
+        let keep_missing = self.measuring && query == self.query;
         self.query = query.to_owned();
         self.sort = sort;
-        self.show_projects(false);
+        self.show_projects(keep_missing);
     }
 
     /// A click on the outline's row at `row`: it selects the row, opens or closes a project,
@@ -1079,12 +1079,12 @@ mod tests {
     use suds_core::model::Measure;
     use suds_core::pressure::Level;
     use suds_core::stores::Budgets;
-    use suds_view::{PressureCard, Sort, Workstation, workstation};
+    use suds_view::{Observation, PressureCard, Sort, Upkeep, Workstation, workstation};
 
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
 
-    use super::{Changed, Model, Page, Pick, Reveal, Row, Screen, chosen, now};
+    use super::{Changed, Model, Page, Pick, Reading, Reveal, Row, Screen, chosen, now};
     use crate::present;
 
     /// A model that shows a plan of removals with these candidates.
@@ -1426,9 +1426,54 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_keeps_a_pending_selection_through_a_new_order() {
+        let mut model = showing(&READING);
+        model.toggle(checkout("/work/b"));
+        assert!(model.measure());
+        model.show_partial(view_of(&READING[..1]));
+        // A new order hides nothing, so the selection waits for its checkout.
+        model.arrange("", Sort::Name);
+        assert_eq!(model.pick, Some(checkout("/work/b")));
+        model.show_partial(view_of(&READING));
+        assert_eq!(model.screen().selection.name, "b");
+    }
+
+    #[test]
+    fn a_whole_reading_without_the_selected_entry_lets_it_go() {
+        let mut model = showing(&READING);
+        model.toggle(checkout("/work/b"));
+        assert!(model.measure());
+        model.show_partial(view_of(&READING[..1]));
+        assert_eq!(model.pick, Some(checkout("/work/b")));
+        model.show(Reading {
+            reading: Ok(Observation::Measured(Box::new(view_of(&READING[..1])))),
+            upkeep: Upkeep {
+                schedule: suds_core::schedule::Standing::Current,
+                last_run: None,
+                overdue: false,
+                failed_trims: Vec::new(),
+                journal_error: None,
+            },
+            unsaved: None,
+        });
+        assert_eq!(model.pick, None);
+        // A later reading that holds the checkout again shows no selection of it.
+        assert!(model.measure());
+        model.show_partial(view_of(&READING));
+        assert_eq!(model.pick, None);
+        assert!(model.screen().selection.name.is_empty());
+    }
+
+    #[test]
     fn a_refresh_states_the_day_of_a_reading_from_before_midnight() {
         let mut model = Model::default();
-        // A whole reading of yesterday, as a window holds after midnight.
+        // A whole reading of today shows its time alone.
+        let mut today = view_of(&READING);
+        today.observed_at = suds_core::timestamp::format_utc(now());
+        model.open_saved(today);
+        assert!(!model.screen().storage.observed.is_empty());
+        assert!(!model.screen().storage.observed.contains(' '));
+        // After midnight the same reading is of yesterday, and the refresh states its day.
         let yesterday = suds_core::timestamp::format_utc(now() - 86_400);
         model.observed_at = Some(yesterday.clone());
         assert!(model.measure());

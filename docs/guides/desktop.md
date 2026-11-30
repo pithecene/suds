@@ -117,8 +117,8 @@ window redraws the cards, the map, the outline, and the stores with the
 parts so far. Until the whole reading arrives, the storage's card states
 that the window measures, and its pressure level never falls below the
 level that the window shows. As parts arrive, a selection stays until a
-whole reading lacks its entry, and a change of filter still lets a hidden
-selection go. The measuring thread builds the next
+whole reading lacks its entry, also through a new order. A change of
+filter still lets a hidden selection go. The measuring thread builds the next
 reading in progress only once the window has drawn the last one. The
 Slint window and the macOS window both draw these readings through
 `Model::show_partial`.

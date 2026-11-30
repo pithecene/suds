@@ -133,8 +133,12 @@ jobs:
           ref: ${{ needs.release_check.outputs.commit }}
           persist-credentials: false
 
+      # A release run reads and writes no shared cache, so no other run can
+      # change what it builds, and it changes nothing that the next run on main restores.
       - name: 🧰 Mise
         uses: jdx/mise-action@v4
+        with:
+          cache: false
 
       - name: ✅ Check
         run: task check
@@ -160,8 +164,12 @@ jobs:
           ref: ${{ needs.release_check.outputs.commit }}
           persist-credentials: false
 
+      # A release run reads and writes no shared cache, so no other run can
+      # change what it builds, and it changes nothing that the next run on main restores.
       - name: 🧰 Mise
         uses: jdx/mise-action@v4
+        with:
+          cache: false
 
       # The desktop application links the system's fontconfig, whose development files a runner may lack.
       - name: 🧱 Install the Desktop Application's Libraries

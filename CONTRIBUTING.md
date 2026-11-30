@@ -86,6 +86,39 @@ docs(readme): 📝 describe the exit statuses
 - Title each pull request in the format of a commit subject.
 - Keep each pull request to one concern.
 
+## Releases
+
+A pull request that changes what a user sees adds its entry under
+`[Unreleased]` in [CHANGELOG.md](CHANGELOG.md). A release then passes these
+steps:
+
+1. A release pull request moves the entries under a dated section for the
+   version and sets the version in `Cargo.toml` and `Cargo.lock`.
+2. Once it merges, the release's author writes the release notes and runs
+   `bosun release X.Y.Z --notes notes.md`. The command checks the notes
+   against the version's changelog section and writes them into an
+   annotated tag `vX.Y.Z` on the head of `main`, which it pushes. Bosun asks
+   Git to sign the tag when `user.signingkey` names a key, and Git's own
+   `tag.gpgSign` setting can sign it otherwise. The workflow checks no
+   signature.
+3. The tag starts the release workflow. Its release check runs the release
+   gate on the changelog and on the tag's notes, and confirms that
+   `Cargo.toml` states the tag's version. `task check` runs at the tag on
+   macOS and Linux, and each platform's archive builds.
+4. A maintainer approves the run in the `release` environment, and the
+   workflow publishes the archives under the checked notes. It refuses to
+   publish when the tag names another object at the moment of comparison
+   than the object that the check read. The organization's ruleset
+   `Immutable tags` refuses an update of an existing tag in place. It allows
+   deletion, so a person may delete a malformed tag and create the name
+   again, and the workflow then compares whichever object the name holds.
+
+A run from a tag uses the workflow that the tag's commit holds. When that
+commit holds these checks and GitHub lost the tag's run, run
+`gh workflow run release.yaml --ref vX.Y.Z` to release it again. Use no
+command of this section for an older tag, such as `v0.1.10`: its own
+workflow takes a separate input and publishes without approval.
+
 ## Security
 
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes,

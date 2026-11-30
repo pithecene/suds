@@ -135,7 +135,8 @@ export component Window inherits Window {
     // What a whole reading still leaves for a person to know, one item for each line.
     in property <[string]> notices;
     in property <bool> measured;
-    in property <string> observed;
+    // The line beside the storage's heading, which the model states.
+    in property <string> measured-caption;
     // What About states of this build: its version and commit, then its owner and licence.
     in property <string> build;
     in property <[string]> build-notice;
@@ -466,7 +467,7 @@ export component Window inherits Window {
                                 horizontal-stretch: 1;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
-                                text: root.loading ? "Measured " + root.observed + " · measuring again…" : "Measured " + root.observed;
+                                text: root.measured-caption;
                             }
                             if root.loading: VerticalLayout {
                                 alignment: center;

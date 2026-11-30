@@ -8,6 +8,7 @@
 //! generated interface carries no Rust type of the model.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use suds_core::development::Environment;
@@ -188,6 +189,7 @@ pub struct Storage {
     pub notices: Vec<String>,
     pub measured: bool,
     pub observed: String,
+    pub caption: String,
     pub usage: String,
     pub ceiling: String,
     pub level: String,
@@ -481,16 +483,22 @@ enum Task {
 
 /// What a slow act found.
 enum Found {
+    /// The parts that a measurement in progress has finished.
+    Partial(model::Workstation),
     Reading(model::Reading),
     Plan(Result<Proposal, String>),
     Outcome(Result<ReclaimReport, String>),
     History(Result<History, String>),
 }
 
-/// Runs one act through the core. It touches no model.
-fn perform(task: Task, environment: &Environment) -> Found {
+/// Runs one act through the core. It touches no model, and a measurement hands each reading
+/// in progress to `session`.
+fn perform(task: Task, session: &Session) -> Found {
+    let environment = &session.environment;
     match task {
-        Task::Measure => Found::Reading(model::reading(environment)),
+        Task::Measure => Found::Reading(model::reading_reporting(environment, &mut |progress| {
+            session.offer(progress);
+        })),
         Task::Plan { tolerate } => {
             Found::Plan(suds_view::propose(environment, tolerate, model::now()))
         }
@@ -516,6 +524,9 @@ pub struct Session {
     found: Mutex<Vec<Found>>,
     wake: Box<dyn Wake>,
     environment: Environment,
+    /// Whether the window has drawn the last reading in progress. A measurement builds the next
+    /// one only then, so a scan that finishes parts faster than the window draws queues none.
+    drawn: AtomicBool,
     /// How many acts this session started, which a test reads to count them.
     #[cfg(test)]
     started: std::sync::atomic::AtomicUsize,
@@ -530,6 +541,7 @@ impl Session {
             found: Mutex::new(Vec::new()),
             wake,
             environment,
+            drawn: AtomicBool::new(true),
             #[cfg(test)]
             started: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -554,6 +566,17 @@ impl Session {
         changes(model.take_changes())
     }
 
+    /// Hands the window a view of the measurement in progress, unless the window has still to
+    /// draw the last one.
+    fn offer(&self, progress: &mut model::Progress<'_>) {
+        if !self.drawn.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let view = progress.view();
+        self.found().push(Found::Partial(view));
+        self.wake.wake();
+    }
+
     /// Hands a request for a slow act to the model, which accepts it or refuses it. For an
     /// accepted request, a thread of its own runs the act once, keeps the result, and wakes
     /// the window. The thread holds the session, so the result reaches no other one.
@@ -568,7 +591,7 @@ impl Session {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let session = Arc::clone(self);
             std::thread::spawn(move || {
-                let found = perform(task, &session.environment);
+                let found = perform(task, &session);
                 session.found().push(found);
                 session.wake.wake();
             });
@@ -600,16 +623,28 @@ impl Session {
     /// window shows. The session installs a result once, and a call without one changes nothing.
     pub fn deliver(&self) -> Changes {
         let found = std::mem::take(&mut *self.found());
-        self.event(|model| {
+        let mut drew_partial = false;
+        let changes = self.event(|model| {
             for found in found {
                 match found {
+                    Found::Partial(view) => {
+                        drew_partial = true;
+                        model.show_partial(view);
+                    }
                     Found::Reading(reading) => model.show(reading),
                     Found::Plan(proposal) => model.show_plan(proposal),
                     Found::Outcome(report) => model.show_outcome(report),
                     Found::History(read) => model.show_history(read),
                 }
             }
-        })
+        });
+        // The window draws these changes on its main thread before it delivers again, so the
+        // measurement may build the next reading in progress once the window holds this one.
+        // A delivery of another result leaves the measurement waiting.
+        if drew_partial {
+            self.drawn.store(true, Ordering::Release);
+        }
+        changes
     }
 
     pub fn page(&self) -> Page {
@@ -629,6 +664,7 @@ impl Session {
             notices: storage.notices.clone(),
             measured: storage.measured,
             observed: storage.observed.clone(),
+            caption: storage.caption.clone(),
             usage: storage.usage.clone(),
             ceiling: storage.ceiling.clone(),
             level: storage.level.clone(),
@@ -883,12 +919,14 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use suds_core::development::Environment;
+    use suds_core::state::Directories;
     use suds_window as model;
     use tempfile::TempDir;
 
@@ -904,6 +942,26 @@ mod tests {
                 .lock()
                 .expect("no wake panics while it holds the sender");
             sender.send(()).expect("the test still listens");
+        }
+    }
+
+    /// A window that holds the act's thread at each wake until the test has drawn the result.
+    struct Stepped {
+        woke: Mutex<Sender<()>>,
+        drawn: Mutex<Receiver<()>>,
+    }
+
+    impl Wake for Stepped {
+        fn wake(&self) {
+            let woke = self
+                .woke
+                .lock()
+                .expect("no wake panics while it holds the sender");
+            woke.send(()).expect("the test still listens");
+            let drawn = self.drawn.lock().expect("no wake panics while it waits");
+            drawn
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the test draws each result");
         }
     }
 
@@ -975,6 +1033,84 @@ mod tests {
         assert_eq!(started(&session), 2);
         woken(&wakes);
         assert_eq!(session.found().len(), 1);
+    }
+
+    #[test]
+    fn a_measurement_draws_its_parts_before_its_whole_reading() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let environment = Environment {
+            home: Some(home.clone()),
+            variables: HashMap::new(),
+        };
+        let (woke, wakes) = channel();
+        let (drew, drawn) = channel();
+        let stepped = Stepped {
+            woke: Mutex::new(woke),
+            drawn: Mutex::new(drawn),
+        };
+        let session = Session::with(environment, Box::new(stepped));
+        // Settings that name one root, which holds one checkout.
+        let root = home.join("workspace");
+        fs::create_dir_all(root.join("app/.git")).unwrap();
+        let settings = Directories::of(&session.environment).unwrap().settings();
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let roots = serde_json::json!({ "roots": [root] }).to_string();
+        fs::write(settings, roots).unwrap();
+
+        assert!(session.clone().measure().storage);
+        assert!(session.storage().loading);
+        // The act's thread waits at each wake until the test has drawn what arrived, so each
+        // delivery takes one result, and the test sees each reading in progress.
+        let mut rows_in_progress = Vec::new();
+        while session.storage().loading {
+            woken(&wakes);
+            let changes = session.deliver();
+            if session.storage().loading {
+                assert!(changes.storage && session.storage().measured);
+                assert_eq!(session.storage().caption, "Measuring…");
+                rows_in_progress.push(session.outline().rows.len());
+            }
+            drew.send(()).unwrap();
+        }
+        // The root, the checkout, and the stores each brought a reading in progress, and the
+        // checkout showed before the whole reading.
+        assert!(rows_in_progress.len() >= 3, "{rows_in_progress:?}");
+        assert!(rows_in_progress.contains(&1), "{rows_in_progress:?}");
+        assert!(session.storage().measured);
+        assert_eq!(session.outline().rows.len(), 1);
+        assert_eq!(started(&session), 1);
+    }
+
+    #[test]
+    fn only_a_delivered_reading_in_progress_lets_the_measurement_build_the_next() {
+        let (_home, session, _wakes) = session();
+        // The model measures, and the measurement has taken the gate and builds a reading in
+        // progress. No thread runs, so the test hands every result over itself.
+        assert!(session.model().measure());
+        assert!(session.drawn.swap(false, Ordering::AcqRel));
+        // A delivery that holds no reading in progress, empty or of another act, keeps it shut.
+        session.deliver();
+        assert!(!session.drawn.load(Ordering::Acquire));
+        session
+            .found()
+            .push(super::Found::History(Ok(Default::default())));
+        session.deliver();
+        assert!(!session.drawn.load(Ordering::Acquire));
+        // The delivery of the reading in progress opens it.
+        let view = model::Workstation {
+            observed_at: String::new(),
+            pressure: None,
+            classes: Vec::new(),
+            checkouts: Vec::new(),
+            stores: Vec::new(),
+            error_count: 0,
+            registry_error: None,
+        };
+        session.found().push(super::Found::Partial(view));
+        assert!(session.deliver().storage);
+        assert!(session.storage().measured && session.storage().loading);
+        assert!(session.drawn.load(Ordering::Acquire));
     }
 
     #[test]

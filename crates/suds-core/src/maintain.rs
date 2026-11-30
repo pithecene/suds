@@ -395,6 +395,7 @@ fn maintain_inner(
             prior_dedup,
             scan_entry_cap,
         },
+        None,
     );
     let scan = slice.scan;
     let initial_now = clock();
@@ -748,6 +749,7 @@ fn maintain_inner(
                 prior_dedup: None,
                 scan_entry_cap: None,
             },
+            None,
         );
         let post_scan = post_slice.scan;
         let post_now = clock();

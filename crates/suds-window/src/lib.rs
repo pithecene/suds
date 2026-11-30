@@ -16,5 +16,6 @@ pub use items::{
 };
 pub use model::{
     Changed, Drawn, Journal, Model, Outline, Page, PlanView, Reading, Reveal, Screen, Selection,
-    Storage, now, reading,
+    Storage, now, reading, reading_reporting,
 };
+pub use suds_view::{Progress, Workstation};

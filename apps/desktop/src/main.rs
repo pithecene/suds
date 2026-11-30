@@ -11,6 +11,8 @@ mod items;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel, Weak};
 use suds_core::development::Environment;
@@ -113,7 +115,7 @@ fn paint_storage(window: &Window, screen: &Screen) {
     let notices = storage.notices.iter().map(SharedString::from);
     window.set_notices(list(notices.collect()));
     window.set_measured(storage.measured);
-    window.set_observed(storage.observed.as_str().into());
+    window.set_measured_caption(storage.caption.as_str().into());
     window.set_usage(storage.usage.as_str().into());
     window.set_ceiling(storage.ceiling.as_str().into());
     window.set_level(storage.level.as_str().into());
@@ -263,14 +265,38 @@ fn background<T: Send + 'static>(
 }
 
 /// Measures the workstation on a thread of its own and draws the reading on the interface's thread.
+/// The interface draws each part of the measurement as the scan finishes it.
 fn measure(window: &Window, model: &mut Model) {
     if !model.measure() {
         return;
     }
     paint(window, model);
+    let weak: Weak<Window> = window.as_weak();
+    // The thread builds the next reading in progress only once the interface has drawn the
+    // last, so a scan that finishes parts faster than the interface draws queues none.
+    let drawn = Arc::new(AtomicBool::new(true));
     background(
         window,
-        || suds_window::reading(&Environment::of_process()),
+        move || {
+            suds_window::reading_reporting(&Environment::of_process(), &mut |progress| {
+                if !drawn.swap(false, Ordering::AcqRel) {
+                    return;
+                }
+                let view = progress.view();
+                let drawn = Arc::clone(&drawn);
+                // Without an interface to draw it, the measurement still runs to its end.
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    MODEL.with(|slot| {
+                        if let Some(model) = slot.borrow().as_ref() {
+                            let model = &mut model.borrow_mut();
+                            model.show_partial(view);
+                            paint(&window, model);
+                        }
+                    });
+                    drawn.store(true, Ordering::Release);
+                });
+            })
+        },
         |model, reading| model.show(reading),
     );
 }

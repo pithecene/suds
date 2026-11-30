@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use suds_core::development::{
     CheckoutKind, DEVELOPMENT_SCHEMA, DevelopmentReport, DevelopmentScan, Ecosystem, Environment,
-    StoreClass, StoreStatus, build_report, inspect,
+    Part, StoreClass, StoreStatus, build_report, inspect, inspect_reporting,
 };
 use suds_core::model::ReportStatus;
 use tempfile::TempDir;
@@ -158,6 +158,63 @@ fn classifies_checkouts_and_their_build_state_by_layout() {
         .collect();
     assert_eq!(ecosystems, [Ecosystem::Cmake, Ecosystem::Cargo]);
     assert_eq!(scan.error_count, 0);
+}
+
+#[test]
+fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
+    let fixture = Fixture::new();
+    // A machine inside a checkout, which the walk of that checkout adds as a store.
+    let machine = fixture.workspace.join("repo/.colima/_lima/colima");
+    write(&machine.join("lima.yaml"), 30);
+    write(&machine.join("diffdisk"), 5000);
+    // A machine in the workspace itself, which the walk of the workspace adds as a store.
+    let loose = fixture.workspace.join(".colima/_lima/colima");
+    write(&loose.join("lima.yaml"), 30);
+    write(&loose.join("diffdisk"), 700);
+    let mut sequence: Vec<PathBuf> = Vec::new();
+    let mut parts = DevelopmentScan {
+        workspaces: Vec::new(),
+        checkouts: Vec::new(),
+        stores: Vec::new(),
+        ..fixture.scan()
+    };
+    let reported = inspect_reporting(
+        std::slice::from_ref(&fixture.workspace),
+        &fixture.environment(),
+        &mut |part, errors| {
+            parts.error_count = errors;
+            match part {
+                Part::Workspace(workspace) => {
+                    sequence.push(workspace.path.clone());
+                    parts.workspaces.push(workspace.clone());
+                }
+                Part::Checkout(checkout) => {
+                    sequence.push(checkout.path.clone());
+                    parts.checkouts.push(checkout.clone());
+                }
+                Part::Store(store) => {
+                    sequence.push(store.path.clone());
+                    parts.stores.push(store.clone());
+                }
+            }
+        },
+    );
+    let whole = fixture.scan();
+    assert_eq!(reported, whole);
+    // Each part arrives with the figures that the whole scan states for it, in its order.
+    assert_eq!(parts.workspaces, whole.workspaces);
+    assert_eq!(parts.checkouts, whole.checkouts);
+    assert_eq!(parts.stores, whole.stores);
+    assert!(!parts.checkouts.is_empty() && !parts.stores.is_empty());
+    assert_eq!(parts.error_count, whole.error_count);
+    // A walk measures a machine before it finishes the tree that holds it, so the machine
+    // arrives first.
+    let at = |path: &Path| sequence.iter().position(|seen| seen == path).unwrap();
+    assert!(
+        at(&machine) < at(&fixture.workspace.join("repo")),
+        "{sequence:?}"
+    );
+    assert!(at(&loose) < at(&fixture.workspace), "{sequence:?}");
 }
 
 #[test]
@@ -387,20 +444,27 @@ fn follows_no_symbolic_link_on_a_store_path_beneath_the_home_directory() {
     assert_eq!(build_report(&scan, 0).status, ReportStatus::Partial);
 }
 
-#[test]
-fn reports_a_store_that_it_cannot_examine_as_unreadable() {
+/// Runs `scan` while no one may enter the directory `name` of the fixture's home. The
+/// superuser searches every directory, so it returns none for the superuser.
+fn without<T>(fixture: &Fixture, name: &str, scan: impl FnOnce() -> T) -> Option<T> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let fixture = Fixture::new();
-    let data = fixture.home.join(".local");
-    // The superuser searches every directory, so the test holds only for
-    // an ordinary user.
+    let data = fixture.home.join(name);
     if fs::symlink_metadata(&data).unwrap().uid() == 0 {
-        return;
+        return None;
     }
     fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
-    let scan = inspect(&[], &fixture.environment());
+    let result = scan();
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    Some(result)
+}
+
+#[test]
+fn reports_a_store_that_it_cannot_examine_as_unreadable() {
+    let fixture = Fixture::new();
+    let Some(scan) = without(&fixture, ".local", || inspect(&[], &fixture.environment())) else {
+        return;
+    };
 
     let mise = scan
         .stores
@@ -409,6 +473,33 @@ fn reports_a_store_that_it_cannot_examine_as_unreadable() {
         .unwrap();
     assert_eq!(mise.status, StoreStatus::Unreadable);
     assert!(scan.error_count >= 1);
+}
+
+#[test]
+fn a_reporting_scan_hands_over_its_unread_entries_with_the_part_that_met_them() {
+    let fixture = Fixture::new();
+    let mut counts: Vec<(String, u64)> = Vec::new();
+    // The module cache of Go is the second store that the scan measures.
+    let reported = without(&fixture, "go", || {
+        inspect_reporting(&[], &fixture.environment(), &mut |part, errors| {
+            if let Part::Store(store) = part {
+                counts.push((store.id.clone(), errors));
+            }
+        })
+    });
+    let Some(scan) = reported else {
+        return;
+    };
+
+    assert!(scan.error_count >= 1);
+    let at = |id: &str| counts.iter().position(|(store, _)| store == id).unwrap();
+    let (before, failed) = (at("go.build-cache"), at("go.module-cache"));
+    assert_eq!(counts[before].1, 0, "{counts:?}");
+    // The count rises on the store that failed and never falls from one store to the next.
+    assert!(counts[failed].1 >= 1, "{counts:?}");
+    let rising = counts.windows(2).all(|pair| pair[0].1 <= pair[1].1);
+    assert!(rising, "{counts:?}");
+    assert_eq!(counts.last().unwrap().1, scan.error_count);
 }
 
 #[test]

@@ -89,7 +89,7 @@ pub fn saved_notices(view: &Workstation) -> Vec<String> {
 }
 
 /// The line beneath the pressure's meter.
-pub fn pressure_facts(card: &PressureCard) -> String {
+pub fn pressure_facts(card: &PressureCard, in_progress: bool) -> String {
     // The meter's share stops at the whole track, and the text states the usage beyond the ceiling.
     let percent = card.usage_bytes as f64 / card.ceiling_bytes.max(1) as f64 * 100.0;
     let mut facts = vec![format!("{percent:.0}% of the ceiling")];
@@ -101,10 +101,23 @@ pub fn pressure_facts(card: &PressureCard) -> String {
     } else {
         "no filesystem enforces the ceiling".to_owned()
     });
-    if !card.complete {
+    if in_progress {
+        facts.push("a lower bound until the measurement ends".to_owned());
+    } else if !card.complete {
         facts.push("a lower bound, because a root left entries unread".to_owned());
     }
     facts.join(" · ")
+}
+
+/// The line beside the storage's heading. Before the first whole reading, a measurement
+/// states only that it runs.
+pub fn caption(observed: &str, loading: bool, whole: bool) -> String {
+    match (whole, loading) {
+        (false, true) => "Measuring…".to_owned(),
+        (false, false) => String::new(),
+        (true, true) => format!("Measured {observed} · measuring again…"),
+        (true, false) => format!("Measured {observed}"),
+    }
 }
 
 /// What a reading left unread, or nothing for a whole reading.
@@ -503,7 +516,8 @@ mod tests {
     };
 
     use super::{
-        builds, checkout_row, facts, notice, pressure_facts, project_row, short, store, store_rows,
+        builds, caption, checkout_row, facts, notice, pressure_facts, project_row, short, store,
+        store_rows,
     };
 
     #[test]
@@ -658,7 +672,42 @@ mod tests {
             enforced: false,
             complete: true,
         };
-        assert!(pressure_facts(&card).starts_with("150% of the ceiling"));
+        assert!(pressure_facts(&card, false).starts_with("150% of the ceiling"));
+    }
+
+    #[test]
+    fn a_measurement_in_progress_states_no_unread_root() {
+        let card = PressureCard {
+            level: Level::Normal,
+            usage_bytes: 10 << 30,
+            ceiling_bytes: 100 << 30,
+            share: 0.1,
+            filesystem_available_bytes: None,
+            enforced: false,
+            complete: false,
+        };
+        let running = pressure_facts(&card, true);
+        assert!(
+            running.ends_with("a lower bound until the measurement ends"),
+            "{running}"
+        );
+        assert!(!running.contains("unread"));
+        let whole = pressure_facts(&card, false);
+        assert!(
+            whole.ends_with("because a root left entries unread"),
+            "{whole}"
+        );
+    }
+
+    #[test]
+    fn the_caption_claims_no_measurement_before_the_first() {
+        assert_eq!(caption("18:20", true, false), "Measuring…");
+        assert_eq!(
+            caption("18:20", true, true),
+            "Measured 18:20 · measuring again…"
+        );
+        assert_eq!(caption("18:20", false, true), "Measured 18:20");
+        assert_eq!(caption("", false, false), "");
     }
 
     #[test]

@@ -11,7 +11,9 @@ use suds_core::model::Measure;
 use suds_core::registry::{Event, Standing, Standings};
 use suds_core::state::Directories;
 use suds_core::stores::Budgets;
-use suds_view::{Observation, Sort, StoreStanding, arrange, observe, workstation};
+use suds_view::{
+    Observation, Sort, StoreStanding, arrange, observe, observe_reporting, workstation,
+};
 use tempfile::TempDir;
 
 const GIB: u64 = 1 << 30;
@@ -78,6 +80,85 @@ fn a_reading_shows_each_checkout_with_its_build_state() {
     assert!(pressure.ceiling_bytes > 0);
     // The reading wrote nothing beside the settings.
     assert!(!Directories::of(&environment).unwrap().pressure().exists());
+}
+
+#[test]
+fn a_measurement_in_progress_shows_each_checkout_as_it_finishes() {
+    let (_temp, environment, root) = home();
+    configure(&environment, &root);
+    for name in ["first", "second"] {
+        let app = root.join(name);
+        fs::create_dir_all(app.join(".git")).unwrap();
+        fs::write(app.join("Cargo.toml"), "[package]\n").unwrap();
+    }
+
+    let mut shown = Vec::new();
+    let mut asked = 0;
+    let Observation::Measured(whole) =
+        observe_reporting(&environment, 1_800_000_000, &mut |progress| {
+            asked += 1;
+            let view = progress.view();
+            let names: Vec<String> = view.checkouts.iter().map(|c| c.name.clone()).collect();
+            let usage = view.pressure.as_ref().map(|card| card.usage_bytes);
+            shown.push((names, usage));
+        })
+        .unwrap()
+    else {
+        panic!("the settings name a root");
+    };
+    // The root, each checkout, and each store each make one report.
+    assert!(asked >= 3, "{asked}");
+    // The checkouts arrive one at a time, and the usage never falls as parts arrive.
+    let counts: Vec<usize> = shown.iter().map(|(names, _)| names.len()).collect();
+    assert!(counts.contains(&1) && counts.contains(&2), "{counts:?}");
+    assert!(
+        counts.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{counts:?}"
+    );
+    let usages: Vec<u64> = shown.iter().filter_map(|(_, usage)| *usage).collect();
+    assert!(
+        usages.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{usages:?}"
+    );
+    // The last reading in progress holds what the whole reading holds.
+    let (last, _) = shown.last().unwrap();
+    let names: Vec<String> = whole.checkouts.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(last, &names);
+    // The whole reading matches a reading that no window watched. The disk's free space
+    // moves between the two reads, so the comparison leaves it out.
+    let Observation::Measured(unwatched) = observe(&environment, 1_800_000_000).unwrap() else {
+        panic!("the settings name a root");
+    };
+    let without_free = |mut view: suds_view::Workstation| {
+        if let Some(card) = view.pressure.as_mut() {
+            card.filesystem_available_bytes = None;
+        }
+        view
+    };
+    assert_eq!(without_free(*whole), without_free(*unwatched));
+}
+
+#[test]
+fn a_whole_reading_reads_the_holds_again_after_its_scan() {
+    let (_temp, environment, root) = home();
+    configure(&environment, &root);
+    fs::create_dir_all(root.join("app/.git")).unwrap();
+    let registry = Directories::of(&environment).unwrap().registry();
+
+    let mut errors_in_progress = Vec::new();
+    let Observation::Measured(whole) = observe_reporting(&environment, 0, &mut |progress| {
+        // The registry turns unreadable once the scan has begun, as a client may change it.
+        fs::create_dir_all(&registry).unwrap();
+        errors_in_progress.push(progress.view().registry_error);
+    })
+    .unwrap() else {
+        panic!("the settings name a root");
+    };
+    // Each reading in progress shows the holds of the measurement's start.
+    assert!(!errors_in_progress.is_empty());
+    assert!(errors_in_progress.iter().all(Option::is_none));
+    // The whole reading reads the registry as it stands at the end.
+    assert!(whole.registry_error.is_some());
 }
 
 #[test]

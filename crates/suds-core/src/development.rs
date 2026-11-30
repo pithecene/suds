@@ -702,11 +702,34 @@ pub(crate) fn linked_repository(dir: &Path, git: &Path) -> Option<PathBuf> {
     repository.parent().map(Path::to_path_buf)
 }
 
+/// One part of a scan in progress, handed over once the scan will change its figures no
+/// more.
+#[derive(Debug, Clone, Copy)]
+pub enum Part<'a> {
+    Workspace(&'a Workspace),
+    Checkout(&'a Checkout),
+    Store(&'a Store),
+}
+
+/// The listener of a scan in progress, or none.
+type Listener<'r> = Option<&'r mut dyn FnMut(Part<'_>, u64)>;
+
 /// Inspects each workspace for checkouts and then each store. The checkouts
 /// come first, so a file that a checkout shares with a store through a hard
 /// link counts toward the checkout, as `du` counts it there.
 pub fn inspect(workspaces: &[PathBuf], environment: &Environment) -> DevelopmentScan {
     inspect_with_budget(workspaces, environment, Budget::default())
+}
+
+/// Like [`inspect`], and hands `report` each workspace, checkout, and store as its figures
+/// become final, with the count of entries that the scan could not read so far. A window
+/// can then draw the measurement while it runs. It returns the scan of [`inspect`].
+pub fn inspect_reporting(
+    workspaces: &[PathBuf],
+    environment: &Environment,
+    report: &mut dyn FnMut(Part<'_>, u64),
+) -> DevelopmentScan {
+    inspect_from(workspaces, environment, Budget::default(), Some(report))
 }
 
 /// Result of a bounded inspection slice, including completed and remaining
@@ -742,6 +765,16 @@ pub fn inspect_with_budget(
     environment: &Environment,
     budget: Budget,
 ) -> DevelopmentScan {
+    inspect_from(workspaces, environment, budget, None)
+}
+
+/// The scan of [`inspect_with_budget`], with the listener of [`inspect_reporting`] or none.
+fn inspect_from(
+    workspaces: &[PathBuf],
+    environment: &Environment,
+    budget: Budget,
+    report: Listener<'_>,
+) -> DevelopmentScan {
     let tracker = crate::budget::BudgetTracker::new(budget);
     let empty_checkouts = HashSet::new();
     let empty_stores = HashSet::new();
@@ -758,17 +791,20 @@ pub fn inspect_with_budget(
             prior_dedup: None,
             scan_entry_cap: None,
         },
+        report,
     )
     .scan
 }
 
 /// Inspects workspaces and stores sharing an existing `tracker`, resuming
-/// cursor state in `resume` with transactional cross-slice deduplication.
+/// cursor state in `resume` with transactional cross-slice deduplication. A `report` hears
+/// of each part as its figures become final.
 pub(crate) fn inspect_with_tracker(
     workspaces: &[PathBuf],
     environment: &Environment,
     tracker: Arc<crate::budget::BudgetTracker>,
     resume: SliceResume<'_>,
+    mut report: Listener<'_>,
 ) -> InspectSlice {
     let SliceResume {
         skip_checkouts,
@@ -788,6 +824,9 @@ pub(crate) fn inspect_with_tracker(
     let mut remaining_pending = Vec::new();
     let mut shared_checkouts = HashSet::new();
     let mut shared_builds = HashSet::new();
+    // A walk measures each toolchain or machine that it meets inside a workspace or a
+    // checkout, so the scan reports that store when the walk adds it.
+    let mut stores_reported = 0;
     for path in seed_pending {
         if skip_checkouts.contains(path) {
             continue;
@@ -807,6 +846,9 @@ pub(crate) fn inspect_with_tracker(
                     measured: false,
                     unclassified: Measure::default(),
                 });
+                if let (Some(report), Some(last)) = (report.as_mut(), results.last()) {
+                    report(Part::Workspace(last), scan.error_count());
+                }
                 continue;
             }
             let mut workspace = Workspace {
@@ -816,6 +858,12 @@ pub(crate) fn inspect_with_tracker(
             };
             if let Some(claimed) = claim_at(path, false) {
                 found.take(&mut scan, path.clone(), claimed, None);
+                report_stores(
+                    &mut report,
+                    &found.stores,
+                    &mut stores_reported,
+                    scan.error_count(),
+                );
             } else if let Some(bounded) =
                 scan.measure(path, Arc::new(|entry| claim_of(entry, false).is_some()))
             {
@@ -828,12 +876,21 @@ pub(crate) fn inspect_with_tracker(
                     }
                     if let Some(claimed) = claim_at(&dir, false) {
                         found.take(&mut scan, dir, claimed, None);
+                        report_stores(
+                            &mut report,
+                            &found.stores,
+                            &mut stores_reported,
+                            scan.error_count(),
+                        );
                     }
                 }
             } else {
                 workspace.measured = false;
             }
             results.push(workspace);
+            if let (Some(report), Some(last)) = (report.as_mut(), results.last()) {
+                report(Part::Workspace(last), scan.error_count());
+            }
         }
         let complete = !scan.is_stopped()
             && deferred_before_ws == scan.directories_deferred()
@@ -886,6 +943,12 @@ pub(crate) fn inspect_with_tracker(
                             }
                             if let Some(claimed) = claim_at(&path, false) {
                                 found.take(&mut scan, path, claimed, Some(&checkout.path));
+                                report_stores(
+                                    &mut report,
+                                    &found.stores,
+                                    &mut stores_reported,
+                                    scan.error_count(),
+                                );
                             }
                         }
                         checkout.build_state.push(BuildState {
@@ -898,6 +961,12 @@ pub(crate) fn inspect_with_tracker(
                     }
                     Some(claimed) => {
                         found.take(&mut scan, dir, claimed, Some(&checkout.path));
+                        report_stores(
+                            &mut report,
+                            &found.stores,
+                            &mut stores_reported,
+                            scan.error_count(),
+                        );
                     }
                     None => {}
                 }
@@ -918,6 +987,9 @@ pub(crate) fn inspect_with_tracker(
             remaining_pending.push(checkout.path.clone());
         }
         found.checkouts.push(checkout);
+        if let (Some(report), Some(last)) = (report.as_mut(), found.checkouts.last()) {
+            report(Part::Checkout(last), scan.error_count());
+        }
         if scan.is_stopped() {
             break;
         }
@@ -1003,8 +1075,13 @@ pub(crate) fn inspect_with_tracker(
                 measure,
                 owner: None,
             });
+            let errors = scan.error_count();
+            report_stores(&mut report, &found.stores, &mut stores_reported, errors);
         }
     }
+    // A scan that stopped early may hold a store that no report has handed over yet.
+    let errors = scan.error_count();
+    report_stores(&mut report, &found.stores, &mut stores_reported, errors);
     let slice_capped = tracker.is_phase_capped();
     let outcome = if slice_capped && scan.outcome().is_complete() {
         ExecutionOutcome::Exhausted
@@ -1042,6 +1119,22 @@ pub(crate) fn inspect_with_tracker(
         shared_checkouts,
         shared_builds,
     }
+}
+
+/// Hands `report` each store that the scan added since the last call, with the count of
+/// entries that the scan could not read so far.
+fn report_stores(
+    report: &mut Listener<'_>,
+    stores: &[Store],
+    reported: &mut usize,
+    error_count: u64,
+) {
+    if let Some(report) = report.as_mut() {
+        for store in &stores[*reported..] {
+            report(Part::Store(store), error_count);
+        }
+    }
+    *reported = stores.len();
 }
 
 /// The workspaces that lie beneath no other workspace, in their given
@@ -1448,5 +1541,44 @@ pub fn build_report(scan: &DevelopmentScan, observed_at: i64) -> DevelopmentRepo
                 message: error.message.clone(),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use tempfile::TempDir;
+
+    use super::{Budget, Environment, Part, Workspace, inspect_from};
+
+    #[test]
+    fn a_cancelled_scan_reports_each_workspace_that_it_skips() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspaces = [root.join("one"), root.join("two")];
+        for workspace in &workspaces {
+            fs::create_dir_all(workspace).unwrap();
+        }
+        let environment = Environment {
+            home: Some(root.join("home")),
+            ..Environment::default()
+        };
+        let budget = Budget {
+            cancel: Arc::new(AtomicBool::new(true)),
+            ..Budget::default()
+        };
+        let mut reported: Vec<Workspace> = Vec::new();
+        let mut listener = |part: Part<'_>, _errors: u64| {
+            if let Part::Workspace(workspace) = part {
+                reported.push(workspace.clone());
+            }
+        };
+        let scan = inspect_from(&workspaces, &environment, budget, Some(&mut listener));
+        assert_eq!(scan.workspaces.len(), 2);
+        assert!(scan.workspaces.iter().all(|workspace| !workspace.measured));
+        assert_eq!(reported, scan.workspaces);
     }
 }

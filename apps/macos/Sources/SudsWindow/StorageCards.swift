@@ -17,12 +17,6 @@ struct PressureCard: View {
         storage.notices.count == 1 ? "1 notice" : "\(storage.notices.count) notices"
     }
 
-    private var measured: String {
-        storage.loading
-            ? "Measured \(storage.observed) · measuring again…"
-            : "Measured \(storage.observed)"
-    }
-
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 6) {
@@ -43,7 +37,7 @@ struct PressureCard: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    Caption(measured)
+                    Caption(storage.caption)
                     if storage.loading {
                         ProgressView().controlSize(.small)
                     }

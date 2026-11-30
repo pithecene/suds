@@ -88,4 +88,7 @@ The trial opened no window and built no application bundle.
 ## Open Questions
 
 - **SwiftUI or AppKit.** The Slint trial drew up to 100,000 rows on Linux.
-  How does each macOS toolkit handle a table of that size?
+  How does each macOS toolkit handle a table of that size? The first
+  window draws with SwiftUI, and its lists have no measurement at that
+  size. A measured shortfall moves a list to AppKit, and the model beneath
+  it stays unchanged.

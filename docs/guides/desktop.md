@@ -64,8 +64,9 @@ A figure that the window shows belongs in `suds-view`.
 The crate `suds-window` exists so that the window has one behavior on each
 system. Decision [0005](../decisions/0005-macos-window.md) gives macOS a
 window of its own in Swift. The Slint window draws this crate's model, and
-the crate `suds-macos` hands the same model to Swift. The Swift window
-itself is not in the repository yet. An item's
+the crate `suds-macos` hands the same model to Swift. The Swift package in
+`apps/macos` draws it with SwiftUI: the library `SudsWindow` holds the
+views, and the executable `Suds` holds the application and its menus. An item's
 text, a selection's rule, and the order of a view's states belong in
 `suds-window`. Only an element's layout and its color belong in a window.
 
@@ -255,6 +256,14 @@ the Rust library, and runs that caller in a new, empty home. The caller reads
 that home's journal, so it also checks the wake from Rust to Swift. CI runs
 the task on macOS.
 
+The command `task macos:generate` builds the bridge's release library and
+writes its Swift interface into the package, where Git ignores it. The
+command `task macos:build` then builds the application, and `task
+macos:test` runs the package's tests against a real session of the model.
+Those tests measure nothing and open no window. One shows the reading of
+`docs/assets`, and one reads the journal of an empty home. The command
+`task macos` runs the application.
+
 A contributor without a free display can still see the window. An X server
 that draws to memory holds it, and ImageMagick saves the picture.
 
@@ -297,7 +306,8 @@ screen reader as nothing, so each new element takes `accessible-role` and
 
 ## New Views
 
-A new view takes five steps, in this order.
+A new view takes eight steps, in this order. The last three give the
+macOS window the same view, as item 3 of decision 0005 requires.
 
 1. Add the view's values and their test to `suds-view`. Read the core
    through its public functions. Only an approved run writes, as
@@ -310,6 +320,11 @@ A new view takes five steps, in this order.
    its label.
 5. Set the elements' properties in `main.rs` from the part of the screen
    that changed, on the interface's thread.
+6. Add the view's part of the screen to `apps/macos/src/lib.rs`: its
+   record, its reader, its mark among the changes, and its events.
+7. Draw the view in `apps/macos/Sources/SudsWindow`, each element with its
+   accessibility label, and copy its part in `WindowState.draw`.
+8. Run `task macos:check` and `task macos:test`. Neither opens a window.
 
 A view that changes the disk follows item 5 of decision 0003. It builds a
 plan through the core, shows the plan, and applies it only on a person's
@@ -318,8 +333,11 @@ command line.
 
 ## Limits
 
-- The window runs on Linux alone. On macOS, the menu bar, the dialogs, and
-  a screen reader's access have no measurement.
+- The Slint window runs on Linux alone.
+- The macOS window has its build and its tests as its only evidence. No
+  display has shown its layout, its menu bar, or its dialogs, and no
+  screen reader has read it. Its lists have no measurement at 100,000
+  rows.
 - The registry's records have no view yet. The window shows a store trim
   in the history and starts none.
 - The history reverses no move. An undo still needs the command line.
@@ -330,4 +348,5 @@ command line.
 - The window shows no inspection of a root and plans no move of a
   Downloads entry. The web-view application of decision 0001 held both
   and left the repository, and the command line serves both.
-- macOS has no window. Decision 0005 proposes one in Swift.
+- The macOS window builds from source alone. No release holds it, and it
+  has no application bundle, no icon, and no installer.

@@ -10,3 +10,8 @@ mise.local.toml
 
 # Bosun's components installed into this repository as a consumer
 .bosun/
+
+# The macOS window's build output, and the Swift interface that `task macos:generate` writes
+/apps/macos/.build/
+/apps/macos/Sources/SudsBridge/
+/apps/macos/Sources/SudsBridgeFFI/include/

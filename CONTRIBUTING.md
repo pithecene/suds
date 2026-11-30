@@ -29,6 +29,9 @@ application. Neither interface invokes the other.
 | `task desktop:install` | Install the desktop application for this user |
 | `task desktop:check` | Build, test, and lint the desktop application, its view model, and the window's model |
 | `task macos:check` | Build, test, and lint the macOS window's bridge, and run its Swift caller |
+| `task macos:build` | Build the macOS window |
+| `task macos:test` | Run the macOS window's tests, which open no window |
+| `task macos` | Run the macOS window |
 
 The `task check` command needs no network service, container, or elevated
 privilege once `mise install` has run. The `task desktop:check` command

@@ -153,7 +153,8 @@ file format.
   and arm64.
 - The desktop application runs on Linux. Decision
   [0005](docs/decisions/0005-macos-window.md) proposes a native window for
-  macOS, and no release holds one.
+  macOS. That window builds from source with `task macos:build`, and no
+  release holds it.
 
 ---
 

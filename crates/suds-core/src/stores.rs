@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -41,6 +42,12 @@ pub const DOCKER_BUILD_CACHE: &str = "docker.build-cache";
 pub const DOCKER_ANONYMOUS_VOLUMES: &str = "docker.anonymous-volumes";
 /// The identifier of the named volumes that no container uses.
 pub const DOCKER_NAMED_VOLUMES: &str = "docker.named-volumes";
+/// The identifier of the volumes that a container uses.
+pub const DOCKER_VOLUMES_IN_USE: &str = "docker.volumes-in-use";
+
+/// How many volumes in use the reason of a plan names. A person looks for
+/// the volume that holds the space, and the largest ones come first.
+const VOLUMES_IN_USE_NAMED: usize = 5;
 
 /// The size in bytes that each store may reach before its program trims it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +65,13 @@ impl Default for Budgets {
             // budget of that size would trim on every run and free nothing.
             ("ccache.cache", 10),
             ("mise.installs", 20),
+            // The trim keeps every package, so the store keeps the binaries
+            // of each dependency after it and needs more room than a cache
+            // that its trim empties.
+            ("conan.cache", 20),
+            ("uv.cache", 10),
+            ("pip.cache", 10),
+            ("npm.cache", 10),
             (DOCKER_IMAGES, 20),
             (DOCKER_BUILD_CACHE, 10),
             (DOCKER_ANONYMOUS_VOLUMES, 1),
@@ -93,6 +107,13 @@ pub struct Programs {
     pub ccache: PathBuf,
     pub mise: PathBuf,
     pub docker: PathBuf,
+    pub conan: PathBuf,
+    pub uv: PathBuf,
+    /// The program `pip`, not `python3 -m pip`: an interpreter on the search
+    /// path may lack the module, and the program stands where its
+    /// installation put it.
+    pub pip: PathBuf,
+    pub npm: PathBuf,
     /// The search path of a program that Suds found beyond the process's
     /// search path. Such a program may start another, as a launcher of
     /// pnpm starts Node, and that one stands beside it.
@@ -118,6 +139,10 @@ impl Default for Programs {
             ccache: PathBuf::from("ccache"),
             mise: PathBuf::from("mise"),
             docker: PathBuf::from("docker"),
+            conan: PathBuf::from("conan"),
+            uv: PathBuf::from("uv"),
+            pip: PathBuf::from("pip"),
+            npm: PathBuf::from("npm"),
             search: None,
         }
     }
@@ -196,6 +221,8 @@ impl Programs {
         let named = Programs::default();
         let (go, pnpm, ccache) = (find(named.go), find(named.pnpm), find(named.ccache));
         let (mise, docker) = (find(named.mise), find(named.docker));
+        let (conan, uv) = (find(named.conan), find(named.uv));
+        let (pip, npm) = (find(named.pip), find(named.npm));
         // A program beyond the search path runs with the known places on its own path.
         let places = searched
             .iter()
@@ -209,6 +236,10 @@ impl Programs {
                 ccache,
                 mise,
                 docker,
+                conan,
+                uv,
+                pip,
+                npm,
                 search: search.filter(|_| beyond),
             },
             unread,
@@ -245,6 +276,11 @@ pub struct Trim {
     pub environment: Vec<(String, NativePath)>,
     /// What the program's command removes.
     pub removes: String,
+    /// Each directory where the program starts a removal and follows a
+    /// symbolic link, so a link there would carry the removal outside the
+    /// store. The trim refuses to plan or run while one of them is a link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<NativePath>,
 }
 
 impl Trim {
@@ -254,6 +290,7 @@ impl Trim {
             arguments,
             environment: Vec::new(),
             removes: removes.to_owned(),
+            unlinked: Vec::new(),
         }
     }
 
@@ -261,6 +298,65 @@ impl Trim {
         self.environment
             .push((variable.to_owned(), NativePath::new(path.to_path_buf())));
         self
+    }
+
+    /// Names the store and each directory beneath it that the program
+    /// traverses. The store comes first, because a link swapped in at the
+    /// store would carry every directory beneath it elsewhere.
+    fn unlinked_beneath(mut self, store: &Path, names: &[&str]) -> Self {
+        self.unlinked.push(NativePath::new(store.to_path_buf()));
+        for name in names {
+            self.unlinked.push(NativePath::new(store.join(name)));
+        }
+        self
+    }
+
+    /// The reason the trim must not run, when a directory that the program
+    /// traverses is a symbolic link or lies beneath one, or when Suds cannot
+    /// tell. An absent directory holds nothing to remove.
+    pub fn refusal(&self) -> Option<String> {
+        for path in &self.unlinked {
+            // Reading an entry's own metadata still follows a link among its
+            // ancestors, so the parent must resolve to itself.
+            if let Some(parent) = path.as_path().parent() {
+                match fs::canonicalize(parent) {
+                    Ok(resolved) if resolved == parent => {}
+                    Ok(resolved) => {
+                        return Some(format!(
+                            "{} lies beneath a symbolic link and resolves to {}",
+                            path.display(),
+                            resolved
+                                .join(path.as_path().file_name().unwrap_or_default())
+                                .display()
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Some(format!(
+                            "Suds could not resolve the directory above {}: {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            match fs::symlink_metadata(path.as_path()) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Some(format!(
+                        "{} is a symbolic link, and the program's removal would follow it outside the store",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Some(format!(
+                        "Suds could not read {} to prove that it is no symbolic link: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// The command as a person would type it, for display alone.
@@ -281,6 +377,11 @@ impl Trim {
     }
 
     fn run(&self) -> Result<(), String> {
+        // The plan checked the directories, and a link may have appeared
+        // since, so the run checks them again before the program starts.
+        if let Some(reason) = self.refusal() {
+            return Err(reason);
+        }
         let mut command = Command::new(&self.program);
         for argument in &self.arguments {
             match argument {
@@ -368,6 +469,43 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
             "each tool version that no tracked configuration names",
         )
         .with("MISE_DATA_DIR", path?.parent()?),
+        // The build folders and the temporaries of a finished build serve no
+        // later one, and the packages that the next build reuses stay.
+        "conan.cache" => Trim::new(
+            &programs.conan,
+            vec![
+                word("cache"),
+                word("clean"),
+                word("*"),
+                word("--build"),
+                word("--temp"),
+            ],
+            "the build folders and the temporaries of every package, while its packages stay",
+        )
+        .with("CONAN_HOME", path?),
+        // Without `--force`, uv waits for each process that holds the cache,
+        // so the trim removes no entry that a running process reads.
+        "uv.cache" => Trim::new(
+            &programs.uv,
+            vec![word("cache"), word("prune")],
+            "each entry that uv no longer reaches, such as one that an older version wrote",
+        )
+        .with("UV_CACHE_DIR", path?),
+        "pip.cache" => Trim::new(
+            &programs.pip,
+            vec![word("cache"), word("purge")],
+            "every cached download and built wheel, which the next installation fetches or builds again",
+        )
+        .with("PIP_CACHE_DIR", path?)
+        // The purge walks these directories and follows a link in them, and
+        // the variable confines nothing else.
+        .unlinked_beneath(path?, &["http", "http-v2", "wheels"]),
+        "npm.cache" => Trim::new(
+            &programs.npm,
+            vec![word("cache"), word("clean"), word("--force")],
+            "every cached package, which the next installation downloads again",
+        )
+        .with("npm_config_cache", path?),
         DOCKER_BUILD_CACHE => Trim::new(
             &programs.docker,
             vec![
@@ -451,6 +589,9 @@ pub struct EngineUsage {
     pub unused_anonymous_volumes: u64,
     /// The named volumes that no container uses, each with its size.
     pub unused_named_volumes: Vec<(String, u64)>,
+    /// The volumes that a container uses, named or anonymous, each with its
+    /// size, the largest first.
+    pub volumes_in_use: Vec<(String, u64)>,
 }
 
 /// Asks the container engine for its disk usage. The engine reports each
@@ -494,10 +635,13 @@ fn parse_engine_usage(json: &[u8]) -> Result<EngineUsage, String> {
         ..EngineUsage::default()
     };
     for volume in rows("Volumes") {
+        let bytes = size(volume, "Size");
         if volume["Links"].as_str() != Some("0") {
+            if let Some(name) = volume["Name"].as_str() {
+                usage.volumes_in_use.push((name.to_owned(), bytes));
+            }
             continue;
         }
-        let bytes = size(volume, "Size");
         let anonymous = volume["Labels"]
             .as_str()
             .is_some_and(|labels| labels.contains("com.docker.volume.anonymous"));
@@ -507,6 +651,15 @@ fn parse_engine_usage(json: &[u8]) -> Result<EngineUsage, String> {
             usage.unused_named_volumes.push((name.to_owned(), bytes));
         }
     }
+    // The largest volume leads, so the plan names the one that holds the
+    // space. The name breaks a tie, so two runs list the volumes alike.
+    usage
+        .volumes_in_use
+        .sort_by(|(left_name, left_bytes), (right_name, right_bytes)| {
+            right_bytes
+                .cmp(left_bytes)
+                .then_with(|| left_name.cmp(right_name))
+        });
     Ok(usage)
 }
 
@@ -639,7 +792,10 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
                             "an entry changed at {newest}, after {idle_since}, so a build may write the store"
                         ),
                     },
-                    (None, Some(trim)) => Decision::Trim { trim },
+                    (None, Some(trim)) => match trim.refusal() {
+                        Some(reason) => Decision::Keep { reason },
+                        None => Decision::Trim { trim },
+                    },
                     (None, None) => Decision::Audit {
                         reason: "the store's program offers no trim".to_owned(),
                     },
@@ -723,7 +879,56 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             },
         });
     }
+    if !usage.volumes_in_use.is_empty() {
+        entries.push(Entry {
+            id: DOCKER_VOLUMES_IN_USE.to_owned(),
+            path: None,
+            measured_bytes: Some(usage.volumes_in_use.iter().map(|(_, bytes)| bytes).sum()),
+            budget_bytes: None,
+            decision: Decision::Audit {
+                reason: volumes_in_use_reason(&usage.volumes_in_use),
+            },
+        });
+    }
     entries
+}
+
+/// The reason that a plan states for the volumes in use. Nothing in the
+/// engine's layout proves a volume derived, and a container holds each one,
+/// so Suds trims none and names the largest for a person to see.
+fn volumes_in_use_reason(volumes: &[(String, u64)]) -> String {
+    let named: Vec<String> = volumes
+        .iter()
+        .take(VOLUMES_IN_USE_NAMED)
+        .map(|(name, bytes)| format!("{name} ({})", binary_size(*bytes)))
+        .collect();
+    let mut reason = format!(
+        "a container uses each volume, so only its owner removes one: {}",
+        named.join(", ")
+    );
+    let others = volumes.len().saturating_sub(VOLUMES_IN_USE_NAMED);
+    if others > 0 {
+        reason.push_str(&format!(", and {others} more"));
+    }
+    reason
+}
+
+/// A size in binary units with one decimal place, as a person reads it in
+/// a reason.
+fn binary_size(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the figure is for display, and one decimal place hides the loss"
+    )]
+    let value = bytes as f64;
+    if bytes >= GIB {
+        format!("{:.1} GiB", value / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", value / MIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// The result of one stores run.
@@ -938,7 +1143,9 @@ mod tests {
             "Volumes": [
                 {"Name": "aaa", "Labels": "com.docker.volume.anonymous=", "Links": "0", "Size": "100MB"},
                 {"Name": "bbb", "Labels": "com.docker.volume.anonymous=", "Links": "1", "Size": "900MB"},
-                {"Name": "database", "Labels": "", "Links": "0", "Size": "300MB"}
+                {"Name": "database", "Labels": "", "Links": "0", "Size": "300MB"},
+                {"Name": "postgres", "Labels": "", "Links": "1", "Size": "6.4GB"},
+                {"Name": "engine-state", "Labels": "", "Links": "2", "Size": "127.5GB"}
             ],
             "Containers": []
         }"#;
@@ -949,6 +1156,16 @@ mod tests {
         assert_eq!(
             usage.unused_named_volumes,
             [("database".to_owned(), 300_000_000)]
+        );
+        // A volume that a container uses joins no trimmed store, and the
+        // largest leads.
+        assert_eq!(
+            usage.volumes_in_use,
+            [
+                ("engine-state".to_owned(), 127_500_000_000),
+                ("postgres".to_owned(), 6_400_000_000),
+                ("bbb".to_owned(), 900_000_000),
+            ]
         );
     }
 }

@@ -83,6 +83,7 @@ fn pressure_of(
             ceiling_bytes: audited.ceiling_bytes,
             enforced: audited.enforced,
             filesystem_available_bytes: Some(audited.available_bytes),
+            filesystem_capacity_bytes: Some(audited.capacity_bytes),
             complete,
             now,
         },

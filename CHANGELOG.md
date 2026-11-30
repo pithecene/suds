@@ -11,12 +11,20 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Pressure follows the filesystem**: the pressure level is the higher of two levels. One compares the arena with its ceiling, and the other compares the used share of the first root's filesystem with its size. Each reading records that size in `filesystem_capacity_bytes`, and an older reading still parses. When the filesystem drives the level, `suds pressure` and `suds maintain` name it. Before this change a full disk read as `normal`, because the state that filled it lay outside the roots.
+- **Container volumes in use**: `suds stores` reports the Docker volumes that a container uses in a `docker.volumes-in-use` entry, with their summed size and an `audit` reason that names the five largest volumes, the largest first. Suds trims none of them. Before this change the plan read only the volumes that no container uses, so a large volume that a running engine held appeared in no plan, journal, or report.
+- **The caches of Conan, uv, pip, and npm hold to budgets**: `suds stores` measures `conan.cache`, `uv.cache`, `pip.cache`, and `npm.cache`. A store beyond its budget takes its program's own trim, such as `conan cache clean "*" --build --temp`, which keeps the packages. Each store proves its owner by its program's layout. On Linux the profile also reports `bazel.output-bases` and trims none of them, because Bazel offers no trim of them all. On one workstation Conan's cache held 209 GB, almost all of it build folders.
 - **A native window for macOS, built from source**: the Swift package in `apps/macos` draws the window of decision 0005 with SwiftUI and the system's own controls. It shows the pressure, the classes, the projects with their map and outline, the shared stores, the reclaim plan with its approval, and the history. It draws the same model as the Slint window, so each text and each rule stands once. `task macos:build` builds it and `task macos` runs it. No release holds it, and it has no application bundle yet.
 - **Both windows draw a measurement while it runs**: the Slint window and the macOS window redraw the storage's cards, the map, the outline, and the stores as the scan finishes each workspace, checkout, and store. A first measurement no longer leaves the window empty until it ends. The usage of a reading in progress only grows, so its level never falls below the level of the last whole reading. `suds-core` adds `inspect_reporting` for this, and `suds maintain` reports nothing.
 
 ### Changed
 
 - **A paused scheduled run still measures**: while `pause.json` is active, `suds maintain` takes the same bounded observation slice as `suds maintain --observe` and records the pressure. It reclaims nothing, trims no store, and leaves the pause as written. Before this change a paused scheduled run returned the last recorded pressure and refreshed nothing. Only an explicit `suds maintain --observe` refreshed the reading, and a client that held work on a hard reading waited on one.
+
+### Fixed
+
+- **A pip trim stays inside its store**: `pip cache purge` follows a symbolic link in `http`, `http-v2`, or `wheels`. A plan now keeps a pip cache when one of them is a link, and the run checks the cache and the three again before pip starts, refusing a link above any of them. A marker that is a link no longer proves a store's owner.
+- **Suds recognizes an older uv's cache**: a uv release that writes no root `.lock` left its cache `unrecognized`, so Suds never trimmed it. The cache's `CACHEDIR.TAG` now proves uv's ownership beside either the lock or the archives in `archive-v0`.
 
 ## [0.1.10] - 2026-11-27
 

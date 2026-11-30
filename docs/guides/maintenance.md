@@ -47,12 +47,27 @@ nothing, so a client can read it before each start.
 
 | Level | Usage | A client's response |
 | :--- | :--- | :--- |
-| `normal` | Below 80 percent of the ceiling | Start work |
-| `soft` | From 80 percent | Reclaim before more work |
-| `hard` | From 95 percent | Start no work |
+| `normal` | Below 80 percent of the ceiling and of the filesystem | Start work |
+| `soft` | From 80 percent of either | Reclaim before more work |
+| `hard` | From 95 percent of either | Start no work |
 
-The level rises at once. It falls only after the usage has stayed lower for
-five minutes, so a reading near a threshold holds one level. The ceiling is
+The level is the higher of two levels. One compares the usage with the
+ceiling. The other compares the used share of the filesystem that holds the
+first root with its size, because state outside the roots can fill the disk
+while the usage stays below the ceiling. Each reading records the
+filesystem's size in `filesystem_capacity_bytes` and its free bytes in
+`filesystem_available_bytes`. A reading that an older release wrote lacks
+the size, and its filesystem adds no level. When the filesystem drives the
+level, `suds pressure` names it first:
+
+```text
+hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB); development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling
+```
+
+The level rises at once. It falls only after both the usage and the
+filesystem have stayed lower for five minutes, so a reading near a threshold
+holds one level. An inspection that did not read every entry never lowers
+the level. The ceiling is
 the greater of half of the disk and 100 GiB unless the settings name
 another. Each reading says in its `enforced` field whether a filesystem
 limit enforces the ceiling, as [Arena](arena.md) describes.

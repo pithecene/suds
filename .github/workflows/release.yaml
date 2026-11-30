@@ -39,8 +39,8 @@ jobs:
     container:
       image: ghcr.io/pithecene/bosun:0.33.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
-    # Every later job builds, verifies, and publishes the tag object that this
-    # job checked, so a tag that moves during the run cannot publish.
+    # Every later job builds and verifies the commit that this job read, and
+    # the release job refuses a tag that names another object when it compares.
     outputs:
       tag_object: ${{ steps.tag.outputs.tag_object }}
       commit: ${{ steps.tag.outputs.commit }}
@@ -72,7 +72,7 @@ jobs:
           fi
           commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
           # A pushed tag's run belongs to the commit that the push named, so a
-          # tag that moved before the run started fails here.
+          # tag that now names a different commit fails here.
           if [ "${GITHUB_EVENT_NAME}" = push ] && [ "$commit" != "${GITHUB_SHA}" ]; then
             echo "${TAG} names ${commit}, and the push that started the run named ${GITHUB_SHA}" >&2
             exit 1

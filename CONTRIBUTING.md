@@ -107,9 +107,9 @@ steps:
    macOS and Linux, and each platform's archive builds.
 4. A maintainer approves the run in the `release` environment, and the
    workflow publishes the archives under the checked notes. It refuses to
-   publish when the tag moved after the check, until the moment that it
-   compares the tag. No rule of the repository yet stops a person from
-   moving the tag after that moment.
+   publish when the tag names another object at the moment of comparison
+   than the object that the check read. No rule of the repository yet stops
+   a person from moving the tag.
 
 ## Security
 

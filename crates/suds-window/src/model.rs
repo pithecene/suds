@@ -564,15 +564,20 @@ impl Model {
         self.draw(view, false);
     }
 
-    /// States when the window measured and whether it measures now.
+    /// States when the window measured and whether it measures now. The model reads the clock
+    /// as it states the time, so a reading of the day before states its day, also while the
+    /// window measures again after midnight.
     fn show_caption(&mut self) {
+        self.show_caption_at(now());
+    }
+
+    /// Like [`Self::show_caption`], at the time `now` in seconds since the Unix epoch.
+    fn show_caption_at(&mut self, now: i64) {
         let storage = &mut self.screen.storage;
-        // The model reads the clock as it states the time, so a reading of the day before states
-        // its day, also while the window measures again after midnight.
         let observed = self
             .observed_at
             .as_deref()
-            .map(|at| present::measured(at, now()));
+            .map(|at| present::measured(at, now));
         storage.observed = observed.unwrap_or_default();
         let whole = self.observed_at.is_some();
         storage.caption = present::caption(&storage.observed, storage.loading, whole);
@@ -1087,8 +1092,7 @@ mod tests {
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
 
-    use super::{Changed, Model, Page, Pick, Reading, Reveal, Row, Screen, chosen, now};
-    use crate::present;
+    use super::{Changed, Model, Page, Pick, Reading, Reveal, Row, Screen, chosen};
 
     /// A model that shows a plan of removals with these candidates.
     fn planned(candidates: &[usize]) -> Model {
@@ -1468,23 +1472,26 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_formats_the_time_of_its_whole_reading_again() {
-        // Two days that are never today, so each states its day whenever the test runs.
-        let (first, second) = ("2026-01-01T12:00:00Z", "2026-01-02T12:00:00Z");
-        let mut model = Model::default();
+    fn a_caption_gains_the_day_of_its_reading_once_the_clock_passes_midnight() {
+        // One reading, which stays as it is while the clock moves on.
+        let taken = 1_800_000_000;
         let mut reading = view_of(&READING);
-        reading.observed_at = first.to_owned();
+        reading.observed_at = suds_core::timestamp::format_utc(taken);
+        let mut model = Model::default();
         model.open_saved(reading);
-        let shown = model.screen().storage.observed.clone();
-        assert_eq!(shown, present::measured(first, now()));
-        // The model keeps the raw time and formats it as the refresh begins, so a clock that
-        // passed midnight since the drawing gives the reading its day.
-        model.observed_at = Some(second.to_owned());
-        assert!(model.measure());
-        let observed = present::measured(second, now());
-        assert_ne!(observed, shown);
-        assert_eq!(model.screen().storage.observed, observed);
-        let again = format!("Measured {observed} · measuring again…");
+        model.screen.storage.loading = true;
+        // At the moment of the reading, the caption states its time alone.
+        model.show_caption_at(taken);
+        let same_day = model.screen().storage.observed.clone();
+        assert!(
+            !same_day.is_empty() && !same_day.contains(' '),
+            "{same_day}"
+        );
+        // Two days later, past any midnight, the same reading states its day.
+        model.show_caption_at(taken + 2 * 86_400);
+        let later = model.screen().storage.observed.clone();
+        assert!(later.contains(' ') && later.ends_with(&same_day), "{later}");
+        let again = format!("Measured {later} · measuring again…");
         assert_eq!(model.screen().storage.caption, again);
     }
 

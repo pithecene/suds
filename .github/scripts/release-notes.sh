@@ -35,3 +35,9 @@ git for-each-ref --format='%(contents)' "refs/tags/${tag}" |
             for (i = 0; i < count; i++) print lines[i]
         }
     ' > "${output}"
+
+# An annotated tag with an empty message still holds no notes.
+if [ ! -s "${output}" ]; then
+    echo "release-notes.sh: ${tag} holds an empty message" >&2
+    exit 1
+fi

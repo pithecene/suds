@@ -39,24 +39,52 @@ jobs:
     container:
       image: ghcr.io/pithecene/bosun:0.33.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
+    # Every later job builds, verifies, and publishes the tag object that this
+    # job checked, so a tag that moves during the run cannot publish.
+    outputs:
+      tag_object: ${{ steps.tag.outputs.tag_object }}
+      commit: ${{ steps.tag.outputs.commit }}
     steps:
-      - name: 📥 Checkout
+      # The workflow's own revision holds the notes script, so a run by hand
+      # on an older tag still reads that tag's notes.
+      - name: 📥 Checkout the Workflow's Revision
         uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
-      # The checkout replaces an annotated tag with a lightweight one, which
-      # has no message, so the job fetches the tag object again.
-      - name: 🏷️ Fetch the Annotated Tag
-        run: git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+      # A run by hand takes any name, so the name must be a release's.
+      - name: 🔎 Match the Tag's Name
+        run: |-
+          if ! printf '%s\n' "${TAG}" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "${TAG} is not a release tag of the form vX.Y.Z" >&2
+            exit 1
+          fi
+
+      # The checkout fetched no tag object, and the tag's message holds the notes.
+      - name: 🏷️ Record the Annotated Tag
+        id: tag
+        run: |-
+          git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          if [ "$(git cat-file -t "refs/tags/${TAG}")" != tag ]; then
+            echo "${TAG} is not an annotated tag, so it holds no release notes" >&2
+            exit 1
+          fi
+          echo "tag_object=$(git rev-parse "refs/tags/${TAG}")" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse "refs/tags/${TAG}^{commit}")" >> "$GITHUB_OUTPUT"
+
+      # The manifest and the changelog come from the tagged commit, not from
+      # the workflow's revision.
+      - name: 📄 Read the Tagged Manifest and Changelog
+        run: |-
+          git show "${{ steps.tag.outputs.commit }}:Cargo.toml" > tagged-Cargo.toml
+          git show "${{ steps.tag.outputs.commit }}:CHANGELOG.md" > CHANGELOG.md
 
       # The manifest's version names the release that the tag names, so a tag
       # on the wrong commit fails before any build.
       - name: 🔎 Match the Tag and the Manifest
         run: |-
           version="${TAG#v}"
-          if ! grep -qx "version = \"${version}\"" Cargo.toml; then
+          if ! grep -Fqx "version = \"${version}\"" tagged-Cargo.toml; then
             echo "Cargo.toml states no version ${version}, which the tag ${TAG} names" >&2
             exit 1
           fi
@@ -72,8 +100,17 @@ jobs:
       - name: 🧾 Check the Release Notes
         run: release-gate notes --changelog CHANGELOG.md --version "${TAG#v}" release-notes.md
 
+      # The release job publishes these notes, the ones that passed the gate.
+      - name: 📤 Upload the Checked Notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
   verify:
     name: ✅ Verify (${{ matrix.os }})
+    needs: [release_check]
     strategy:
       # Each platform's result separates a platform defect from a general one.
       fail-fast: false
@@ -85,7 +122,7 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.release_check.outputs.commit }}
           persist-credentials: false
 
       - name: 🧰 Mise
@@ -112,7 +149,7 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.release_check.outputs.commit }}
           persist-credentials: false
 
       - name: 🧰 Mise
@@ -177,17 +214,12 @@ jobs:
 
   release:
     name: 🏷️ Release
-    needs: [hold]
+    needs: [release_check, hold]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: 📥 Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: refs/tags/${{ env.TAG }}
-
       - name: 📥 Download the Archives
         uses: actions/download-artifact@v8
         with:
@@ -195,16 +227,26 @@ jobs:
           path: ${{ runner.temp }}/archives
           merge-multiple: true
 
+      # The release check uploaded the notes that passed the gate.
+      - name: 📥 Download the Checked Notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+
       - name: 🏷️ Publish the Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHECKED_TAG_OBJECT: ${{ needs.release_check.outputs.tag_object }}
         run: |-
-          # The checkout replaces an annotated tag with a lightweight one, which
-          # has no message, so the job fetches the tag object again.
-          git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
-          # The release check read the notes through the same script, so the
-          # published notes are the checked notes.
-          sh .github/scripts/release-notes.sh "${TAG}" "$RUNNER_TEMP/release-notes.md"
+          # A tag that moved after the check names notes and a commit that
+          # nothing checked, so the release refuses it.
+          current="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq .object.sha)"
+          if [ "$current" != "$CHECKED_TAG_OBJECT" ]; then
+            echo "${TAG} names ${current}, and the run checked ${CHECKED_TAG_OBJECT}" >&2
+            exit 1
+          fi
           gh release create "$TAG" --verify-tag --title "$TAG" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" "$RUNNER_TEMP"/archives/*
+            --notes-file "$RUNNER_TEMP/notes/release-notes.md" "$RUNNER_TEMP"/archives/*

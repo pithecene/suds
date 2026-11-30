@@ -96,14 +96,17 @@ steps:
    version and sets the version in `Cargo.toml` and `Cargo.lock`.
 2. Once it merges, the release's author writes the release notes and runs
    `bosun release X.Y.Z --notes notes.md`. The command checks the notes
-   against the version's changelog section and writes them into a signed
-   annotated tag `vX.Y.Z` on the head of `main`, which it pushes.
+   against the version's changelog section and writes them into an
+   annotated tag `vX.Y.Z` on the head of `main`, which it pushes. Bosun signs
+   the tag only when Git names a signing key, and the workflow does not check
+   a signature.
 3. The tag starts the release workflow. Its release check runs the release
    gate on the changelog and on the tag's notes, and confirms that
    `Cargo.toml` states the tag's version. `task check` runs at the tag on
    macOS and Linux, and each platform's archive builds.
 4. A maintainer approves the run in the `release` environment, and the
-   workflow publishes the archives under the tag's notes.
+   workflow publishes the archives under the checked notes. It refuses to
+   publish when the tag no longer names the object that it checked.
 
 ## Security
 

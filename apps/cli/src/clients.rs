@@ -93,6 +93,11 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
             }
             None => registry::append(&path, &checkout, &args.client, attempt, event, now)?,
         },
+        Event::BuildStateReleased => {
+            return Err(
+                "a release of the build state goes through release --build-state".to_owned(),
+            );
+        }
     };
     planned(emit(Format::Json, &record, |_, _: &Record| Ok(())))
 }

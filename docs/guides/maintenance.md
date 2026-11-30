@@ -33,6 +33,11 @@ registration adds knowledge and no permission:
 - With `--claim-ended`, a release states that the session or the person who
   claimed the checkout ends the claim. Suds keeps a linked checkout and its
   build output until the latest release of each client and attempt states it.
+- With `--build-state`, a release frees the build state beneath the checkout
+  and keeps the claim on the checkout. The release binds the checkout that
+  stands at the path. Once each claim that has not ended releases the build
+  state, the build state can leave under the other rules, and a later record
+  of that client and attempt protects it again.
 - A client can report delivery with `suds release --checkout DIR --client
   bosun --attempt wf-12 --landed COMMIT`. Even with a matching `--landed`
   report, Suds still requires a local remote-tracking reference that contains

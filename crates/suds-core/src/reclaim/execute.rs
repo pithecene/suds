@@ -277,14 +277,17 @@ pub fn apply_with_bounds(
                         Ok(map) => {
                             // Build state whose claimants each released it leaves while the
                             // claim keeps the checkout, as the plan judged it.
-                            let released_build_state = |standing: &registry::Standing| {
-                                matches!(candidate.subject, Subject::BuildState { .. })
-                                    && standing.build_state_released
-                            };
-                            if let Some((held, standing)) =
-                                registry::holder(map, candidate.checkout.as_path())
-                                && !released_build_state(standing)
+                            let holder = if matches!(candidate.subject, Subject::BuildState { .. })
                             {
+                                registry::unreleased_holder(
+                                    map,
+                                    candidate.checkout.as_path(),
+                                    crate::reclaim::plan::git_revision,
+                                )
+                            } else {
+                                registry::holder(map, candidate.checkout.as_path())
+                            };
+                            if let Some((held, standing)) = holder {
                                 return Err(format!(
                                     "{} holds {}",
                                     standing.client,

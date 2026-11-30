@@ -697,25 +697,30 @@ impl Judge<'_> {
                 return Some(Kept::Unverified);
             }
         };
-        let released = |path: &Path| {
-            build_state && standings.get(path).is_some_and(|s| s.build_state_released)
+        let holder = if build_state {
+            registry::unreleased_holder(standings, checkout, git_revision)
+        } else {
+            registry::holder(standings, checkout)
         };
-        if let Some((held, standing)) = registry::holder(standings, checkout) {
-            if !released(held) {
-                evidence.push(format!(
-                    "the client {} registered {} at {} and has not released it",
-                    standing.client,
-                    held.display(),
-                    standing.at
-                ));
-                return Some(Kept::Registered);
-            }
+        if let Some((held, standing)) = holder {
             evidence.push(format!(
-                "each claimant of {} released its build state, and the claim on the checkout stays",
+                "the client {} registered {} at {} and has not released it",
+                standing.client,
+                held.display(),
+                standing.at
+            ));
+            return Some(Kept::Registered);
+        }
+        if let Some((held, _)) = registry::holder(standings, checkout) {
+            evidence.push(format!(
+                "each claimant of {} released the build state of this checkout, and the claim keeps the checkout",
                 held.display()
             ));
         }
-        if let Some(standing) = standings.get(checkout) {
+        if let Some(standing) = standings
+            .get(checkout)
+            .filter(|standing| standing.event == registry::Event::Released)
+        {
             evidence.push(format!(
                 "the client {} released the checkout at {}",
                 standing.client, standing.at
@@ -762,7 +767,11 @@ impl Judge<'_> {
         let ended = standings
             .get(checkout)
             .is_some_and(|standing| standing.claim_ended == revision);
-        if !git.is_dir() && !ended && !released(checkout) {
+        let released = build_state
+            && standings.get(checkout).is_some_and(|standing| {
+                registry::build_state_released(standing, revision.as_ref())
+            });
+        if !git.is_dir() && !ended && !released {
             evidence.push(format!(
                 "no release states that each claim on {} ended",
                 checkout.display()
@@ -860,6 +869,13 @@ impl Judge<'_> {
 
 /// Keeps a directory that holds more than derived state, or whose
 /// measurement could not read an entry.
+/// The revision of the `.git` entry of `checkout`, when Suds can read it.
+pub(crate) fn git_revision(checkout: &Path) -> Option<EntryRevision> {
+    fs::symlink_metadata(checkout.join(".git"))
+        .ok()
+        .map(|meta| EntryRevision::from_metadata(&meta))
+}
+
 fn surveyed(survey: &Survey, evidence: &mut Vec<String>) -> Option<Kept> {
     if survey.checkouts_beneath > 0 {
         evidence.push(format!(

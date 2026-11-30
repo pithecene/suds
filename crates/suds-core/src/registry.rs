@@ -172,19 +172,31 @@ pub fn build_state_released(standing: &Standing, current: Option<&EntryRevision>
 pub fn unreleased_holder<'a>(
     standings: &'a Standings,
     checkout: &Path,
-    revision: impl Fn(&Path) -> Option<EntryRevision>,
-) -> Option<(&'a Path, &'a Standing)> {
+    revision: impl Fn(&Path) -> Result<EntryRevision, String>,
+) -> Option<(&'a Path, &'a Standing, Result<(), String>)> {
+    covering(standings, checkout)
+        .into_iter()
+        .find_map(|(path, standing)| match revision(path) {
+            Err(reason) => Some((path, standing, Err(reason))),
+            Ok(current) => (!build_state_released(standing, Some(&current))).then_some((
+                path,
+                standing,
+                Ok(()),
+            )),
+        })
+}
+
+/// Every registration that covers `checkout`, its own or one above it, in a
+/// stable order so every reading visits them alike.
+pub fn covering<'a>(standings: &'a Standings, checkout: &Path) -> Vec<(&'a Path, &'a Standing)> {
     let mut covering: Vec<(&'a Path, &'a Standing)> = standings
         .iter()
         .filter(|(_, standing)| standing.event == Event::Registered)
         .map(|(path, standing)| (path.as_path(), standing))
         .filter(|(path, _)| checkout.starts_with(path))
         .collect();
-    // A stable order makes every reading choose the same holder.
     covering.sort_by(|a, b| a.0.cmp(b.0));
     covering
-        .into_iter()
-        .find(|(path, standing)| !build_state_released(standing, revision(path).as_ref()))
 }
 
 /// The latest standing of each checkout that the registry names.
@@ -834,11 +846,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("registry.jsonl");
         let (checkout, _) = linked(&dir);
-        // macOS reaches the temporary directory through its /var link.
+        // macOS reaches /private/tmp through its /tmp link.
         if cfg!(target_os = "macos") {
-            let alias = dir.path().join("work/a");
-            assert_ne!(alias, checkout);
+            let fresh = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+            let real = fresh.path().join("a");
+            fs::create_dir_all(&real).unwrap();
+            fs::write(real.join(".git"), "gitdir: /elsewhere\n").unwrap();
+            let alias = Path::new("/tmp").join(real.strip_prefix("/private/tmp").unwrap());
             assert!(append_build_state_released(&path, &alias, "bosun", None, 20).is_err());
+            assert!(append_build_state_released(&path, &real, "bosun", None, 20).is_ok());
         }
         assert!(
             append(
@@ -851,7 +867,12 @@ mod tests {
             )
             .is_err()
         );
-        assert!(read(&path).unwrap().is_empty());
+        assert!(
+            read(&path)
+                .unwrap()
+                .iter()
+                .all(|record| record.checkout.as_path() != checkout)
+        );
     }
 
     #[test]

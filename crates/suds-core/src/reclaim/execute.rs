@@ -286,8 +286,9 @@ pub fn apply_with_bounds(
                                 )
                             } else {
                                 registry::holder(map, candidate.checkout.as_path())
+                                    .map(|(held, standing)| (held, standing, Ok(())))
                             };
-                            if let Some((held, standing)) = holder {
+                            if let Some((held, standing, _)) = holder {
                                 return Err(format!(
                                     "{} holds {}",
                                     standing.client,

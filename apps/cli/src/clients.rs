@@ -65,6 +65,16 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
     if args.build_state && event != Event::Released {
         return Err("only a release names the build state alone".to_owned());
     }
+    // A `..` after a link resolves elsewhere than its lexical form, so a release
+    // of the build state takes no parent component.
+    if args.build_state
+        && args
+            .checkout
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("a release of the build state names its checkout without ..".to_owned());
+    }
     if args.claim.is_some() && event != Event::Registered {
         return Err("only a registration states a claim's text".to_owned());
     }

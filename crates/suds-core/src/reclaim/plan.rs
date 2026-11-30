@@ -700,15 +700,19 @@ impl Judge<'_> {
         let holder = if build_state {
             registry::unreleased_holder(standings, checkout, git_revision)
         } else {
-            registry::holder(standings, checkout)
+            registry::holder(standings, checkout).map(|(held, standing)| (held, standing, Ok(())))
         };
-        if let Some((held, standing)) = holder {
-            if build_state && git_revision(held).is_none() {
+        let holder = holder.map(|found| match found {
+            (held, standing, Err(reason)) => {
                 evidence.push(format!(
-                    "Suds could not read the .git entry of {}, so no release of its build state counts",
+                    "{reason}, so no release of the build state of {} counts",
                     held.display()
                 ));
+                (held, standing)
             }
+            (held, standing, Ok(())) => (held, standing),
+        });
+        if let Some((held, standing)) = holder {
             evidence.push(format!(
                 "the client {} registered {} at {} and has not released it",
                 standing.client,
@@ -717,11 +721,14 @@ impl Judge<'_> {
             ));
             return Some(Kept::Registered);
         }
-        if build_state && registry::holder(standings, checkout).is_some() {
-            evidence.push(format!(
-                "each registration that covers {} released the build state of the checkout that stands there, and the claim keeps the checkout",
-                checkout.display()
-            ));
+        if build_state {
+            for (held, _) in registry::covering(standings, checkout) {
+                evidence.push(format!(
+                    "each claim of the registration of {} released the build state of the checkout that stands at {}, and the claim keeps that checkout",
+                    held.display(),
+                    held.display()
+                ));
+            }
         }
         if let Some(standing) = standings
             .get(checkout)
@@ -881,11 +888,13 @@ impl Judge<'_> {
 
 /// Keeps a directory that holds more than derived state, or whose
 /// measurement could not read an entry.
-/// The revision of the `.git` entry of `checkout`, when Suds can read it.
-pub(crate) fn git_revision(checkout: &Path) -> Option<EntryRevision> {
-    fs::symlink_metadata(checkout.join(".git"))
-        .ok()
+/// The revision of the `.git` entry of `checkout`, or the reason that Suds
+/// could not read it.
+pub(crate) fn git_revision(checkout: &Path) -> Result<EntryRevision, String> {
+    let git = checkout.join(".git");
+    fs::symlink_metadata(&git)
         .map(|meta| EntryRevision::from_metadata(&meta))
+        .map_err(|err| format!("could not read {}: {err}", git.display()))
 }
 
 fn surveyed(survey: &Survey, evidence: &mut Vec<String>) -> Option<Kept> {

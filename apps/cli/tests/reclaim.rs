@@ -193,6 +193,17 @@ fn a_release_of_the_build_state_binds_the_checkout_and_states_nothing_else() {
         assert!(!hold(refused).status.success(), "{refused:?}");
     }
     fs::create_dir_all(fixture.root.join("workspace/.git")).unwrap();
+    // A parent component can resolve through a link to another checkout.
+    let parent = Command::new(env!("CARGO_BIN_EXE_suds"))
+        .args(["release", "--build-state", "--client", "session"])
+        .args(["--checkout", "workspace/../workspace"])
+        .current_dir(&fixture.root)
+        .env("HOME", fixture.root.join("home"))
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(!parent.status.success());
     let released = hold(&["release", "--build-state"]);
     assert!(released.status.success(), "{}", text(&released.stderr));
     let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();

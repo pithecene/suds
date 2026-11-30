@@ -138,20 +138,23 @@ fn builds_no_plan_at_an_apply() {
     assert!(target.join("app").exists());
 }
 
+/// Runs a hold command of the client `session` on `checkout` beneath `root`.
+fn client(root: &Path, arguments: &[&str], checkout: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_suds"))
+        .args(arguments)
+        .args(["--checkout", checkout, "--client", "session"])
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn a_release_states_an_ended_claim_and_a_registration_does_not() {
     let fixture = Fixture::new();
-    let hold = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_suds"))
-            .args(arguments)
-            .args(["--checkout", "workspace", "--client", "session"])
-            .current_dir(&fixture.root)
-            .env("HOME", fixture.root.join("home"))
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .output()
-            .unwrap()
-    };
+    let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
     assert!(!hold(&["register", "--claim-ended"]).status.success());
     // No checkout lies there yet.
     assert!(!hold(&["release", "--claim-ended"]).status.success());
@@ -166,6 +169,36 @@ fn a_release_states_an_ended_claim_and_a_registration_does_not() {
     let record: serde_json::Value = serde_json::from_slice(&ended.stdout).unwrap();
     assert!(record["claim_ended"]["inode"].is_u64());
     assert_eq!(record["landed"], head.as_str());
+}
+
+#[test]
+fn a_release_of_the_build_state_binds_the_checkout_and_states_nothing_else() {
+    let fixture = Fixture::new();
+    let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
+    let head = "a".repeat(40);
+    for refused in [
+        &["register", "--build-state"][..],
+        &["release", "--build-state", "--claim-ended"],
+        &["release", "--build-state", "--landed", &head],
+        // No checkout lies there yet.
+        &["release", "--build-state"],
+    ] {
+        assert!(!hold(refused).status.success(), "{refused:?}");
+    }
+    fs::create_dir_all(fixture.root.join("workspace/.git")).unwrap();
+    // A parent component can resolve through a link to another checkout.
+    let parent = client(
+        &fixture.root,
+        &["release", "--build-state"],
+        "workspace/../workspace",
+    );
+    assert!(!parent.status.success());
+    let released = hold(&["release", "--build-state"]);
+    assert!(released.status.success(), "{}", text(&released.stderr));
+    let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();
+    assert_eq!(record["event"], "build_state_released");
+    assert!(record["build_state"]["inode"].is_u64());
+    assert!(record.get("claim_ended").is_none() && record.get("landed").is_none());
 }
 
 #[test]

@@ -58,7 +58,8 @@ work.
    free beneath a root, and it never gives a list of paths to remove.
 8. A linked checkout leaves only through a plan that a person approves, and
    only after a release states that each claim on it ended. Until then its
-   build output stays as well.
+   build output stays as well, unless each claim that has not ended releases
+   the build state alone, which leaves the claim on the checkout.
 9. The first manager is a set of rules in code, and each recommendation
    names its rule and its evidence. A model may later explain a plan or
    propose one, and no proposal that a model generates applies itself.

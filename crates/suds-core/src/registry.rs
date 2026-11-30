@@ -47,6 +47,10 @@ pub struct Record {
     /// of an earlier version states nothing, so the claim holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_ended: Option<EntryRevision>,
+    /// On a release of the build state alone, the revision of the checkout's
+    /// `.git` entry, so the release binds the checkout that stands there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_state: Option<EntryRevision>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +58,10 @@ pub struct Record {
 pub enum Event {
     Registered,
     Released,
+    /// The client released the build state beneath the checkout and keeps its
+    /// claim on the checkout. A release of Suds that predates this event
+    /// cannot read the registry, so it keeps everything.
+    BuildStateReleased,
 }
 
 /// The claim that one client and attempt made on a checkout, as a plan states
@@ -87,6 +95,7 @@ impl Claim {
                 "ended for another .git revision"
             }
             (Event::Released, Some(_)) => "ended",
+            (Event::BuildStateReleased, _) => "build state released",
         };
         let mut line = format!("{standing} since {}, client {:?}", self.at, self.client);
         if let Some(attempt) = &self.attempt {
@@ -115,6 +124,77 @@ pub struct Standing {
     pub claim_ended: Option<EntryRevision>,
     /// The claim of each client and attempt.
     pub claims: Vec<Claim>,
+    /// The latest release of the build state alone by each client and attempt.
+    pub build_releases: Vec<BuildRelease>,
+}
+
+/// One client's latest release of a checkout's build state alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildRelease {
+    pub client: String,
+    pub attempt: Option<String>,
+    /// The position of the release in the registry.
+    pub position: usize,
+    /// The revision of the checkout's `.git` entry that the release bound.
+    pub revision: EntryRevision,
+}
+
+/// Whether the build state of `standing`'s checkout may leave while a claim
+/// keeps the checkout. Each claim that has not ended for the `.git` revision
+/// `current` must have released the build state of `current` after its latest
+/// record.
+pub fn build_state_released(standing: &Standing, current: Option<&EntryRevision>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    let mut open = standing
+        .claims
+        .iter()
+        .filter(|claim| !(claim.event == Event::Released && claim.ended.as_ref() == Some(current)))
+        .peekable();
+    open.peek().is_some()
+        && open.all(|claim| {
+            standing.build_releases.iter().any(|release| {
+                release.client == claim.client
+                    && release.attempt == claim.attempt
+                    && release.position > claim.position
+                    && release.revision == *current
+            })
+        })
+}
+
+/// The first registration covering `checkout` whose claims have not each
+/// released its build state, as `revision` reads each covering checkout's
+/// `.git` entry, with the reason when that read fails. Every covering
+/// registration counts.
+pub fn unreleased_holder<'a>(
+    standings: &'a Standings,
+    checkout: &Path,
+    revision: impl Fn(&Path) -> Result<EntryRevision, String>,
+) -> Option<(&'a Path, &'a Standing, Result<(), String>)> {
+    covering(standings, checkout)
+        .into_iter()
+        .find_map(|(path, standing)| match revision(path) {
+            Err(reason) => Some((path, standing, Err(reason))),
+            Ok(current) => (!build_state_released(standing, Some(&current))).then_some((
+                path,
+                standing,
+                Ok(()),
+            )),
+        })
+}
+
+/// Every registration that covers `checkout`, its own or one above it, in a
+/// stable order so every reading visits them alike.
+pub fn covering<'a>(standings: &'a Standings, checkout: &Path) -> Vec<(&'a Path, &'a Standing)> {
+    let mut covering: Vec<(&'a Path, &'a Standing)> = standings
+        .iter()
+        .filter(|(_, standing)| standing.event == Event::Registered)
+        .map(|(path, standing)| (path.as_path(), standing))
+        .filter(|(path, _)| checkout.starts_with(path))
+        .collect();
+    covering.sort_by(|a, b| a.0.cmp(b.0));
+    covering
 }
 
 /// The latest standing of each checkout that the registry names.
@@ -198,6 +278,7 @@ pub fn append_claim(
         claim: Some(claim.to_owned()),
         landed: None,
         claim_ended: None,
+        build_state: None,
     };
     write(path, record)
 }
@@ -213,6 +294,11 @@ pub fn append(
     event: Event,
     now: i64,
 ) -> Result<Record, String> {
+    if event == Event::BuildStateReleased {
+        return Err(
+            "a release of the build state goes through append_build_state_released".to_owned(),
+        );
+    }
     let record = Record {
         schema: REGISTRY_SCHEMA.to_owned(),
         at: timestamp::format_utc(now),
@@ -223,6 +309,7 @@ pub fn append(
         claim: None,
         landed: None,
         claim_ended: None,
+        build_state: None,
     };
     write(path, record)
 }
@@ -258,6 +345,46 @@ pub fn append_ended(
     release(path, checkout, client, attempt, landed, ended, now)
 }
 
+/// Appends a release of the build state beneath `checkout` alone. The claim
+/// on the checkout stays, and a later record of the same client and attempt
+/// on the checkout protects the build state again.
+pub fn append_build_state_released(
+    path: &Path,
+    checkout: &Path,
+    client: &str,
+    attempt: Option<&str>,
+    now: i64,
+) -> Result<Record, String> {
+    // A link in the path would bind another checkout than the one that the
+    // registry names, so the path must already be the checkout's own.
+    let real = fs::canonicalize(checkout)
+        .map_err(|err| format!("could not resolve {}: {err}", checkout.display()))?;
+    if real != checkout {
+        return Err(format!(
+            "{} reaches the checkout {} through a link",
+            checkout.display(),
+            real.display()
+        ));
+    }
+    let git = checkout.join(".git");
+    let meta = fs::symlink_metadata(&git)
+        .map_err(|err| format!("could not read {}: {err}", git.display()))?;
+    let revision = EntryRevision::from_metadata(&meta);
+    let record = Record {
+        schema: REGISTRY_SCHEMA.to_owned(),
+        at: timestamp::format_utc(now),
+        checkout: NativePath::new(checkout.to_path_buf()),
+        client: client.to_owned(),
+        attempt: attempt.map(str::to_owned),
+        event: Event::BuildStateReleased,
+        claim: None,
+        landed: None,
+        claim_ended: None,
+        build_state: Some(revision),
+    };
+    write(path, record)
+}
+
 fn release(
     path: &Path,
     checkout: &Path,
@@ -286,6 +413,7 @@ fn release(
         claim: None,
         landed: landed.map(str::to_owned),
         claim_ended,
+        build_state: None,
     };
     write(path, record)
 }
@@ -409,6 +537,7 @@ pub fn register(
         claim,
         landed: None,
         claim_ended: None,
+        build_state: None,
     };
     write_locked(path, record)
 }
@@ -482,6 +611,7 @@ pub fn read(path: &Path) -> Result<Vec<Record>, String> {
             serde_json::from_slice::<Record>(line)
                 .ok()
                 .filter(|record| record.schema == REGISTRY_SCHEMA)
+                .filter(well_formed)
                 .ok_or_else(|| {
                     format!(
                         "line {} of {} is not a record that this release reads",
@@ -491,6 +621,20 @@ pub fn read(path: &Path) -> Result<Vec<Record>, String> {
                 })
         })
         .collect()
+}
+
+/// Whether a record's fields fit its event. A release of the build state alone
+/// binds a revision and states nothing else, and no other event binds one.
+fn well_formed(record: &Record) -> bool {
+    match record.event {
+        Event::BuildStateReleased => {
+            record.build_state.is_some()
+                && record.claim.is_none()
+                && record.landed.is_none()
+                && record.claim_ended.is_none()
+        }
+        Event::Registered | Event::Released => record.build_state.is_none(),
+    }
 }
 
 /// The length of the complete lines at the start of `bytes`.
@@ -503,9 +647,38 @@ fn committed_length(bytes: &[u8]) -> usize {
 
 /// One client can release only its own registration for an attempt.
 pub fn standings(records: &[Record]) -> Standings {
+    // A release of the build state alone neither claims nor releases the
+    // checkout, so it stays apart from the checkout's own records.
+    let mut build_releases: HashMap<(&Path, &str, Option<&str>), BuildRelease> = HashMap::new();
+    for (position, record) in records.iter().enumerate() {
+        if record.event == Event::BuildStateReleased
+            && let Some(revision) = record.build_state
+        {
+            let key = (
+                record.checkout.as_path(),
+                record.client.as_str(),
+                record.attempt.as_deref(),
+            );
+            build_releases.insert(
+                key,
+                BuildRelease {
+                    client: record.client.clone(),
+                    attempt: record.attempt.clone(),
+                    position,
+                    revision,
+                },
+            );
+        }
+    }
+    let checkout_records = || {
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.event != Event::BuildStateReleased)
+    };
     // A release states no text, so it keeps that of its registration.
     let mut claims = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for (position, record) in checkout_records() {
         let attempt = record.attempt.as_deref();
         let key = (record.checkout.as_path(), record.client.as_str(), attempt);
         let claim = claims.entry(key).or_insert_with(|| Claim {
@@ -521,7 +694,7 @@ pub fn standings(records: &[Record]) -> Standings {
         });
         (claim.event, claim.at) = (record.event, record.at.clone());
         claim.ended = match record.event {
-            Event::Registered => None,
+            Event::Registered | Event::BuildStateReleased => None,
             Event::Released => record.claim_ended,
         };
         claim.position = position;
@@ -532,7 +705,7 @@ pub fn standings(records: &[Record]) -> Standings {
     }
     let mut seen = HashSet::new();
     let mut standings = Standings::new();
-    for record in records.iter().rev() {
+    for (_, record) in checkout_records().rev() {
         let path = record.checkout.as_path();
         if !seen.insert((path, record.client.as_str(), record.attempt.as_deref())) {
             continue;
@@ -563,12 +736,18 @@ pub fn standings(records: &[Record]) -> Standings {
                 landed: record.landed.clone(),
                 claim_ended,
                 claims: Vec::new(),
+                build_releases: Vec::new(),
             },
         );
     }
     for ((path, _, _), claim) in claims {
         if let Some(standing) = standings.get_mut(path) {
             standing.claims.push(claim);
+        }
+    }
+    for ((path, _, _), release) in build_releases {
+        if let Some(standing) = standings.get_mut(path) {
+            standing.build_releases.push(release);
         }
     }
     standings
@@ -581,7 +760,134 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Event, append, holder, read, reading, standings};
+    use super::{
+        Event, append, append_build_state_released, append_claim, build_state_released, holder,
+        read, reading, standings,
+    };
+
+    /// A checkout whose `.git` entry is a file, as in a linked worktree, and its revision.
+    fn linked(dir: &TempDir) -> (std::path::PathBuf, Option<super::EntryRevision>) {
+        let checkout = fs::canonicalize(dir.path()).unwrap().join("work/a");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let meta = fs::symlink_metadata(checkout.join(".git")).unwrap();
+        (checkout, Some(super::EntryRevision::from_metadata(&meta)))
+    }
+
+    #[test]
+    fn a_build_state_release_leaves_the_checkout_claimed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        let standings = standings(&read(&path).unwrap());
+        assert_eq!(standings[&checkout].event, Event::Registered);
+        assert!(build_state_released(
+            &standings[&checkout],
+            revision.as_ref()
+        ));
+        assert!(holder(&standings, &checkout).is_some());
+    }
+
+    #[test]
+    fn a_later_registration_protects_the_build_state_again() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 30).unwrap();
+        let standings = standings(&read(&path).unwrap());
+        assert!(!build_state_released(
+            &standings[&checkout],
+            revision.as_ref()
+        ));
+    }
+
+    #[test]
+    fn another_claimant_keeps_the_build_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_claim(&path, &checkout, "lab", None, "session t", 15).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        let standings = standings(&read(&path).unwrap());
+        assert!(!build_state_released(
+            &standings[&checkout],
+            revision.as_ref()
+        ));
+    }
+
+    #[test]
+    fn a_release_binds_the_checkout_that_stood_at_the_time() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, _) = linked(&dir);
+        append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        // Another checkout replaces the first at the same path.
+        fs::remove_file(checkout.join(".git")).unwrap();
+        fs::create_dir(checkout.join(".git")).unwrap();
+        let meta = fs::symlink_metadata(checkout.join(".git")).unwrap();
+        let replaced = Some(super::EntryRevision::from_metadata(&meta));
+        let standings = standings(&read(&path).unwrap());
+        assert!(!build_state_released(
+            &standings[&checkout],
+            replaced.as_ref()
+        ));
+    }
+
+    #[test]
+    fn a_release_through_a_link_or_the_generic_writer_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, _) = linked(&dir);
+        // On macOS, /tmp is a link to /private/tmp.
+        if cfg!(target_os = "macos") {
+            let fresh = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+            let real = fresh.path().join("a");
+            fs::create_dir_all(&real).unwrap();
+            fs::write(real.join(".git"), "gitdir: /elsewhere\n").unwrap();
+            let alias = Path::new("/tmp").join(real.strip_prefix("/private/tmp").unwrap());
+            assert!(append_build_state_released(&path, &alias, "bosun", None, 20).is_err());
+            assert!(
+                read(&path).unwrap().is_empty(),
+                "a refused release appends nothing"
+            );
+            assert!(append_build_state_released(&path, &real, "bosun", None, 20).is_ok());
+        }
+        assert!(
+            append(
+                &path,
+                &checkout,
+                "bosun",
+                None,
+                Event::BuildStateReleased,
+                20
+            )
+            .is_err()
+        );
+        assert!(
+            read(&path)
+                .unwrap()
+                .iter()
+                .all(|record| record.checkout.as_path() != checkout)
+        );
+    }
+
+    #[test]
+    fn a_build_state_record_that_states_more_makes_the_registry_unreadable() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, _) = linked(&dir);
+        let record = append_build_state_released(&path, &checkout, "bosun", None, 20).unwrap();
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["event"] = serde_json::json!("registered");
+        fs::write(&path, format!("{value}\n")).unwrap();
+        assert!(read(&path).is_err());
+    }
 
     #[test]
     fn the_latest_record_of_a_checkout_decides_its_standing() {

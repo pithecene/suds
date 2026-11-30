@@ -64,6 +64,13 @@ statement binds the checkout that stands there, and no later one at its path. Th
 build output of a main checkout needs no such statement, and an unreleased
 registration still keeps it.
 
+A release with `--build-state` frees the build output alone. When each claim on
+the checkout that has not ended releases the build state of the checkout that
+stands there, the build output can leave and the claim keeps the checkout. Every
+registration that covers the checkout counts. A later record of a claimant
+protects the build output again, and a release of Suds that predates this
+release cannot read the registry and keeps everything.
+
 The plan lists the claims that concern a candidate. A claim names the
 candidate's checkout, a checkout above it, or a path inside the candidate. Its
 line shows its standing, its client, its attempt, and the text of its latest

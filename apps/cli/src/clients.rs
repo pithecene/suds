@@ -62,6 +62,19 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
     if args.claim_ended && event != Event::Released {
         return Err("only a release states an ended claim".to_owned());
     }
+    if args.build_state && event != Event::Released {
+        return Err("only a release names the build state alone".to_owned());
+    }
+    // A `..` after a link resolves elsewhere than its lexical form, so a release
+    // of the build state takes no parent component.
+    if args.build_state
+        && args
+            .checkout
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("a release of the build state names its checkout without ..".to_owned());
+    }
     if args.claim.is_some() && event != Event::Registered {
         return Err("only a registration states a claim's text".to_owned());
     }
@@ -79,6 +92,9 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
             now,
         )?,
         Event::Released => match landed {
+            _ if args.build_state => {
+                registry::append_build_state_released(&path, &checkout, &args.client, attempt, now)?
+            }
             _ if args.claim_ended => {
                 registry::append_ended(&path, &checkout, &args.client, attempt, landed, now)?
             }
@@ -87,6 +103,11 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
             }
             None => registry::append(&path, &checkout, &args.client, attempt, event, now)?,
         },
+        Event::BuildStateReleased => {
+            return Err(
+                "a release of the build state goes through release --build-state".to_owned(),
+            );
+        }
     };
     planned(emit(Format::Json, &record, |_, _: &Record| Ok(())))
 }

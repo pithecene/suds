@@ -111,10 +111,16 @@ pub struct HoldArgs {
     pub landed: Option<String>,
 
     /// With `release`, state that the session or the person who claimed the
-    /// checkout ends that claim. Any other release keeps a linked checkout and
-    /// its build output.
+    /// checkout ends that claim. Any other release keeps a linked checkout, and
+    /// its build output too unless each claimant released the build state.
     #[arg(long)]
     pub claim_ended: bool,
+
+    /// With `release`, release only the build state beneath the checkout. The
+    /// claim on the checkout stays, and a later registration protects the
+    /// build state again.
+    #[arg(long, conflicts_with_all = ["claim_ended", "landed"])]
+    pub build_state: bool,
 }
 
 #[derive(Debug, Args)]

@@ -275,14 +275,30 @@ pub fn apply_with_bounds(
                     match &standings {
                         Err(reason) => return Err(reason.clone()),
                         Ok(map) => {
-                            if let Some((held, standing)) =
-                                registry::holder(map, candidate.checkout.as_path())
+                            // Build state whose claimants each released it leaves while the
+                            // claim keeps the checkout, as the plan judged it.
+                            let holder = if matches!(candidate.subject, Subject::BuildState { .. })
                             {
-                                return Err(format!(
-                                    "{} holds {}",
-                                    standing.client,
-                                    held.display()
-                                ));
+                                registry::unreleased_holder(
+                                    map,
+                                    candidate.checkout.as_path(),
+                                    crate::reclaim::plan::git_revision,
+                                )
+                            } else {
+                                registry::holder(map, candidate.checkout.as_path())
+                                    .map(|(held, standing)| (held, standing, Ok(())))
+                            };
+                            if let Some((held, standing, read)) = holder {
+                                return Err(match read {
+                                    Err(reason) => format!(
+                                        "{} holds {}, and {reason}",
+                                        standing.client,
+                                        held.display()
+                                    ),
+                                    Ok(()) => {
+                                        format!("{} holds {}", standing.client, held.display())
+                                    }
+                                });
                             }
                             if let Some((held, standing)) =
                                 registry::held_beneath(map, candidate.path.as_path())

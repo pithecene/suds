@@ -36,34 +36,40 @@ const POINTER_LIMIT: u64 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ecosystem {
+    Bazel,
     Cargo,
     Ccache,
     Cmake,
+    Conan,
     Go,
     Lima,
     Mise,
     Node,
+    Npm,
+    Pip,
     Pnpm,
     Sccache,
+    Uv,
     Vcpkg,
 }
 
-impl Ecosystem {
-    pub fn label(self) -> &'static str {
-        match self {
-            Ecosystem::Cargo => "cargo",
-            Ecosystem::Ccache => "ccache",
-            Ecosystem::Cmake => "cmake",
-            Ecosystem::Go => "go",
-            Ecosystem::Lima => "lima",
-            Ecosystem::Mise => "mise",
-            Ecosystem::Node => "node",
-            Ecosystem::Pnpm => "pnpm",
-            Ecosystem::Sccache => "sccache",
-            Ecosystem::Vcpkg => "vcpkg",
-        }
-    }
-}
+labels!(Ecosystem {
+    Bazel => "bazel",
+    Cargo => "cargo",
+    Ccache => "ccache",
+    Cmake => "cmake",
+    Conan => "conan",
+    Go => "go",
+    Lima => "lima",
+    Mise => "mise",
+    Node => "node",
+    Npm => "npm",
+    Pip => "pip",
+    Pnpm => "pnpm",
+    Sccache => "sccache",
+    Uv => "uv",
+    Vcpkg => "vcpkg",
+});
 
 /// Whether a checkout holds its repository or borrows another checkout's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,8 +262,14 @@ struct StoreSpec {
     class: StoreClass,
     ecosystem: Ecosystem,
     path: Option<PathBuf>,
-    /// An entry beneath the store that only its program writes.
-    marker: Option<&'static str>,
+    /// The entries beneath the store that only its program writes. The
+    /// store is its program's only when every one stands there, and a store
+    /// without any is its program's by its location alone.
+    markers: Vec<String>,
+    /// Entries beneath the store of which at least one must stand, where
+    /// releases of the program leave different ones. An empty list asks
+    /// for none.
+    any_marker: Vec<String>,
 }
 
 /// Each store at the location that its program documents: the program's own
@@ -287,12 +299,33 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
     } else {
         environment.cache_home().map(|cache| cache.join("sccache"))
     };
-    // On every platform but Windows, vcpkg keeps its archives beneath
-    // `~/.cache` unless a variable names another directory.
-    let vcpkg_cache = environment
+    // On every platform but Windows, macOS included, vcpkg and uv keep their
+    // caches beneath `~/.cache` unless a variable names another directory.
+    let xdg_cache = environment
         .path("XDG_CACHE_HOME")
-        .or_else(|| environment.home(".cache"))
-        .map(|cache| cache.join("vcpkg/archives"));
+        .or_else(|| environment.home(".cache"));
+    let vcpkg_cache = xdg_cache.as_ref().map(|cache| cache.join("vcpkg/archives"));
+    let uv_cache = xdg_cache.map(|cache| cache.join("uv"));
+    // On macOS, pip keeps the system's own cache directory and reads no XDG
+    // variable.
+    let pip_cache = if cfg!(target_os = "macos") {
+        environment.home("Library/Caches/pip")
+    } else {
+        environment.cache_home().map(|cache| cache.join("pip"))
+    };
+    // Bazel names its directory beneath the root after the user who runs
+    // Bazel. On macOS the root lies beneath `/private/var/tmp`, which the
+    // system owns, so the profile looks for the root on Linux alone.
+    let bazel_user = environment
+        .variables
+        .get("USER")
+        .and_then(|user| user.to_str())
+        .filter(|user| !user.is_empty() && !user.contains('/'));
+    let bazel_root = if cfg!(target_os = "linux") {
+        bazel_user.and_then(|_| environment.home(".cache/bazel"))
+    } else {
+        None
+    };
     vec![
         StoreSpec {
             id: "go.build-cache",
@@ -301,7 +334,8 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("GOCACHE")
                 .or_else(|| environment.cache_home().map(|cache| cache.join("go-build"))),
-            marker: Some("README"),
+            markers: vec!["README".to_owned()],
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "go.module-cache",
@@ -310,28 +344,32 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("GOMODCACHE")
                 .or_else(|| go_path.map(|path| path.join("pkg/mod"))),
-            marker: Some("cache/download"),
+            markers: vec!["cache/download".to_owned()],
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "cargo.registry",
             class: shared,
             ecosystem: Ecosystem::Cargo,
             path: cargo_home.map(|home| home.join("registry")),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "pnpm.store",
             class: shared,
             ecosystem: Ecosystem::Pnpm,
             path: pnpm_data.map(|data| data.join("store")),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "sccache.cache",
             class: shared,
             ecosystem: Ecosystem::Sccache,
             path: environment.path("SCCACHE_DIR").or(sccache),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "ccache.cache",
@@ -340,7 +378,8 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("CCACHE_DIR")
                 .or_else(|| environment.cache_home().map(|cache| cache.join("ccache"))),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "vcpkg.binary-cache",
@@ -349,7 +388,61 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("VCPKG_DEFAULT_BINARY_CACHE")
                 .or(vcpkg_cache),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
+        },
+        // Conan 2 records its packages in a database beneath `p`, and
+        // Conan 1 kept no such file, so the database proves the layout that
+        // `conan cache clean` trims.
+        StoreSpec {
+            id: "conan.cache",
+            class: shared,
+            ecosystem: Ecosystem::Conan,
+            path: environment
+                .path("CONAN_HOME")
+                .or_else(|| environment.home(".conan2")),
+            markers: vec!["p/cache.sqlite3".to_owned()],
+            any_marker: Vec::new(),
+        },
+        // Other tools tag a cache directory too, so the tag proves uv's
+        // cache only beside an entry of uv's own. A recent uv takes the lock
+        // for each use, and an older one writes no lock but keeps its
+        // unpacked archives in `archive-v0`, whose name every release shares.
+        StoreSpec {
+            id: "uv.cache",
+            class: shared,
+            ecosystem: Ecosystem::Uv,
+            path: environment.path("UV_CACHE_DIR").or(uv_cache),
+            markers: vec!["CACHEDIR.TAG".to_owned()],
+            any_marker: vec![".lock".to_owned(), "archive-v0".to_owned()],
+        },
+        StoreSpec {
+            id: "pip.cache",
+            class: shared,
+            ecosystem: Ecosystem::Pip,
+            path: environment.path("PIP_CACHE_DIR").or(pip_cache),
+            markers: vec!["http-v2".to_owned()],
+            any_marker: Vec::new(),
+        },
+        StoreSpec {
+            id: "npm.cache",
+            class: shared,
+            ecosystem: Ecosystem::Npm,
+            path: environment
+                .path("npm_config_cache")
+                .or_else(|| environment.home(".npm")),
+            markers: vec!["_cacache".to_owned()],
+            any_marker: Vec::new(),
+        },
+        StoreSpec {
+            id: "bazel.output-bases",
+            class: shared,
+            ecosystem: Ecosystem::Bazel,
+            path: bazel_root,
+            markers: bazel_user
+                .map(|user| vec![format!("_bazel_{user}")])
+                .unwrap_or_default(),
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "lima.machines",
@@ -358,7 +451,8 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("LIMA_HOME")
                 .or_else(|| environment.home(".lima")),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
         },
         // Colima keeps its machines in a Lima directory of its own.
         StoreSpec {
@@ -368,7 +462,8 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("COLIMA_HOME")
                 .or_else(|| environment.home(".colima")),
-            marker: Some("_lima"),
+            markers: vec!["_lima".to_owned()],
+            any_marker: Vec::new(),
         },
         StoreSpec {
             id: "mise.installs",
@@ -378,7 +473,8 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
                 .path("MISE_DATA_DIR")
                 .or_else(|| environment.data_home().map(|data| data.join("mise")))
                 .map(|data| data.join("installs")),
-            marker: None,
+            markers: Vec::new(),
+            any_marker: Vec::new(),
         },
     ]
 }
@@ -394,6 +490,11 @@ pub(crate) fn is_configured_store(id: &str) -> bool {
             | "sccache.cache"
             | "ccache.cache"
             | "vcpkg.binary-cache"
+            | "conan.cache"
+            | "uv.cache"
+            | "pip.cache"
+            | "npm.cache"
+            | "bazel.output-bases"
             | "lima.machines"
             | "colima.machines"
             | "mise.installs"
@@ -425,6 +526,12 @@ fn is_file(path: &Path) -> bool {
 
 fn is_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Whether a store's marker stands at `path`. A symbolic link names an
+/// entry elsewhere, so it proves nothing about the store's own layout.
+fn marker_stands(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
 }
 
 /// Whether `own` has the layout of Go's build cache: its notice, its trim
@@ -860,8 +967,14 @@ pub(crate) fn inspect_with_tracker(
             } else if !present {
                 StoreStatus::Absent
             } else if spec
-                .marker
-                .is_some_and(|marker| fs::symlink_metadata(path.join(marker)).is_err())
+                .markers
+                .iter()
+                .any(|marker| !marker_stands(&path.join(marker)))
+                || (!spec.any_marker.is_empty()
+                    && !spec
+                        .any_marker
+                        .iter()
+                        .any(|marker| marker_stands(&path.join(marker))))
             {
                 StoreStatus::Unrecognized
             } else {

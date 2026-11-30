@@ -91,6 +91,7 @@ fn entry_budget_exhaustion_keeps_hard_pressure_without_false_recovery() {
         ceiling_bytes: 500_000_000_000,
         enforced: false,
         filesystem_available_bytes: Some(10_000_000_000),
+        filesystem_capacity_bytes: None,
         complete: true,
     };
     fs::write(dirs.pressure(), serde_json::to_vec(&prior).unwrap()).unwrap();
@@ -107,6 +108,7 @@ fn entry_budget_exhaustion_keeps_hard_pressure_without_false_recovery() {
         programs: &Programs::default(),
         git: &Git::default(),
         now: 1_795_600_000,
+        filesystem: half_full_filesystem,
     };
     let budget = Budget {
         max_entries: Some(5),
@@ -160,6 +162,7 @@ fn durable_pause_prevents_reclamation_and_corrupt_pause_fails_closed() {
         programs: &Programs::default(),
         git: &Git::default(),
         now: 1_795_600_000,
+        filesystem: half_full_filesystem,
     };
     let report =
         maintain::maintain_with_budget(&settings, &context, &Budget::default(), &mut || {
@@ -185,6 +188,7 @@ fn durable_pause_prevents_reclamation_and_corrupt_pause_fails_closed() {
         programs: &Programs::default(),
         git: &Git::default(),
         now: 1_795_600_000,
+        filesystem: half_full_filesystem,
     };
     let refusal =
         maintain::maintain_with_budget(&settings, &fresh_context, &Budget::default(), &mut || {
@@ -364,6 +368,7 @@ fn queued_maintenance_rechecks_pause_after_acquiring_lock() {
             programs: &Programs::default(),
             git: &Git::default(),
             now: 1_795_600_000,
+            filesystem: half_full_filesystem,
         };
         maintain::maintain_with_budget(&settings, &context, &Budget::default(), &mut || {
             1_795_600_001
@@ -415,4 +420,11 @@ fn concurrent_cancellation_leaves_no_additional_work_admitted() {
     ));
     assert!(scan.entries_visited <= 15);
     assert!(!cancel.load(Ordering::Acquire));
+}
+
+/// A filesystem of 1000 GiB with half free, so the pressure level follows
+/// the arena alone and not the host's disk.
+fn half_full_filesystem(_: &std::path::Path) -> Option<(u64, u64)> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    Some((1000 * GIB, 500 * GIB))
 }

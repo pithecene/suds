@@ -10,8 +10,8 @@ use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, re
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    Decision, EngineUsage, Inputs, Programs, StoresPlan, apply, builder_budget_option,
-    measure_after, plan_stores,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoresPlan, StoresReport,
+    apply, builder_budget_option, measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -31,12 +31,14 @@ struct Stubs {
 impl Stubs {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
-        for name in ["go", "pnpm", "ccache", "mise", "docker"] {
+        for name in [
+            "go", "pnpm", "ccache", "mise", "docker", "conan", "uv", "pip", "npm",
+        ] {
             let status = if name == "pnpm" { 1 } else { 0 };
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
                 dir.path().join("log").display()
             );
             program(&dir.path().join(name), &script, "755");
@@ -52,6 +54,10 @@ impl Stubs {
             ccache: stub("ccache"),
             mise: stub("mise"),
             docker: stub("docker"),
+            conan: stub("conan"),
+            uv: stub("uv"),
+            pip: stub("pip"),
+            npm: stub("npm"),
             search: None,
         }
     }
@@ -118,6 +124,11 @@ fn every_store() -> DevelopmentScan {
             9,
             StoreStatus::Unrecognized,
         ),
+        store("conan.cache", Ecosystem::Conan, 25, present),
+        store("uv.cache", Ecosystem::Uv, 11, present),
+        store("pip.cache", Ecosystem::Pip, 11, present),
+        store("npm.cache", Ecosystem::Npm, 11, present),
+        store("bazel.output-bases", Ecosystem::Bazel, 40, present),
     ])
 }
 
@@ -127,6 +138,14 @@ fn engine() -> Result<EngineUsage, String> {
         build_cache: 13 * GIB,
         unused_anonymous_volumes: 40 * GIB,
         unused_named_volumes: vec![("database".to_owned(), 2 * GIB)],
+        volumes_in_use: vec![
+            ("engine-state".to_owned(), 118 * GIB),
+            ("postgres".to_owned(), 6 * GIB),
+            ("models".to_owned(), 5 * GIB),
+            ("cache".to_owned(), 512 * 1024 * 1024),
+            ("queue".to_owned(), 3 * 1024 * 1024),
+            ("anonymous".to_owned(), 100),
+        ],
     })
 }
 
@@ -171,6 +190,10 @@ fn decides_each_store_by_its_budget_and_its_program() {
         "pnpm.store",
         "ccache.cache",
         "mise.installs",
+        "conan.cache",
+        "uv.cache",
+        "pip.cache",
+        "npm.cache",
         DOCKER_IMAGES,
         DOCKER_BUILD_CACHE,
         DOCKER_ANONYMOUS_VOLUMES,
@@ -186,6 +209,12 @@ fn decides_each_store_by_its_budget_and_its_program() {
         decision(&plan, "vcpkg.binary-cache"),
         Decision::Audit { .. }
     ));
+    // Bazel cleans one workspace's output base at a time and offers no trim
+    // of them all, so the store has no budget here.
+    assert!(matches!(
+        decision(&plan, "bazel.output-bases"),
+        Decision::Audit { .. }
+    ));
     assert!(plan.entries.iter().all(|entry| entry.id != "sccache.cache"));
     assert_eq!(
         decision(&plan, DOCKER_NAMED_VOLUMES),
@@ -193,6 +222,42 @@ fn decides_each_store_by_its_budget_and_its_program() {
             names: vec!["database".to_owned()]
         }
     );
+}
+
+#[test]
+fn reports_the_volumes_in_use_and_trims_none() {
+    let stubs = Stubs::new();
+    let plan = plan(&every_store(), &stubs.programs(), NOW);
+    let entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.id == DOCKER_VOLUMES_IN_USE)
+        .unwrap();
+    assert_eq!(
+        entry.measured_bytes,
+        Some(129 * GIB + 515 * 1024 * 1024 + 100)
+    );
+    assert_eq!(entry.budget_bytes, None);
+    assert_eq!(
+        entry.decision,
+        Decision::Audit {
+            reason: "a container uses each volume, so only its owner removes one: engine-state (118.0 GiB), postgres (6.0 GiB), models (5.0 GiB), cache (512.0 MiB), queue (3.0 MiB), and 1 more".to_owned()
+        }
+    );
+
+    let journal_dir = stubs.dir.path().join("journal");
+    let mut journal = Journal::open(&journal_dir).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.budget_bytes.unwrap_or(0))
+    })
+    .unwrap();
+    assert!(
+        report
+            .trims
+            .iter()
+            .all(|trim| trim.store != DOCKER_VOLUMES_IN_USE)
+    );
+    assert!(stubs.log().iter().all(|line| !line.contains("volume rm")));
 }
 
 #[test]
@@ -268,6 +333,10 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
             "pnpm store prune --store-dir /stores/pnpm.store | | /".to_owned(),
             "ccache --trim-dir /stores/ccache.cache --trim-max-size 10485760Ki | | /".to_owned(),
             "mise prune --yes | MISE_DATA_DIR=/stores | /".to_owned(),
+            "conan cache clean * --build --temp | CONAN_HOME=/stores/conan.cache | /".to_owned(),
+            "uv cache prune | UV_CACHE_DIR=/stores/uv.cache | /".to_owned(),
+            "pip cache purge | PIP_CACHE_DIR=/stores/pip.cache | /".to_owned(),
+            "npm cache clean --force | npm_config_cache=/stores/npm.cache | /".to_owned(),
             "docker image prune --all --force | | /".to_owned(),
             format!("docker builder prune --force --keep-storage {cache_budget} | | /"),
             "docker volume prune --force | | /".to_owned(),
@@ -284,12 +353,15 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
         .map(|trim| trim.store.as_str())
         .collect();
     assert_eq!(failed, ["go.build-cache", "pnpm.store"]);
-    assert_eq!(report.freed_bytes, (1 + 2 + 13 + 114 + 3 + 39) * GIB);
+    assert_eq!(
+        report.freed_bytes,
+        (1 + 2 + 13 + 5 + 1 + 1 + 1 + 114 + 3 + 39) * GIB
+    );
 
     let summaries = JournalState::from_records(&read(&journal_dir).unwrap()).summaries();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].kind, RunKind::Stores);
-    assert_eq!(summaries[0].trims.len(), 8);
+    assert_eq!(summaries[0].trims.len(), 12);
     assert!(
         summaries[0].trims[0]
             .command
@@ -546,4 +618,103 @@ fn a_program_beyond_the_search_path_runs_with_the_known_places_on_its_path() {
         let path = trim.environment.iter().find(|(name, _)| name == "PATH");
         assert_eq!(path.is_some(), carries, "{}", trim.display());
     }
+}
+
+/// A pip cache in a temporary directory whose `http-v2` is a real directory
+/// or a link to a directory outside the store.
+fn pip_store(root: &Path, linked: bool) -> PathBuf {
+    let store_path = root.join("pip");
+    fs::create_dir_all(store_path.join("wheels")).unwrap();
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), b"kept").unwrap();
+    if linked {
+        std::os::unix::fs::symlink(&outside, store_path.join("http-v2")).unwrap();
+    } else {
+        fs::create_dir_all(store_path.join("http-v2")).unwrap();
+    }
+    store_path
+}
+
+/// The temporary directory's real path. On macOS the system keeps temporary
+/// directories beneath a link, and a trim refuses a store beneath one.
+fn resolved(temporary: &TempDir) -> PathBuf {
+    fs::canonicalize(temporary.path()).unwrap()
+}
+
+/// The failure of the pip trim in `report`, after checking that pip never ran.
+fn pip_failure(stubs: &Stubs, report: &StoresReport) -> String {
+    assert!(!stubs.log().iter().any(|line| line.starts_with("pip ")));
+    let pip_trim = report.trims.iter().find(|trim| trim.store == "pip.cache");
+    pip_trim.unwrap().failure.clone().unwrap()
+}
+
+fn pip_scan(store_path: &Path) -> DevelopmentScan {
+    let mut pip = store("pip.cache", Ecosystem::Pip, 11, StoreStatus::Present);
+    pip.path = store_path.to_path_buf();
+    scan(vec![pip])
+}
+
+#[test]
+fn keeps_a_pip_cache_whose_purged_directory_is_a_link() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let root = resolved(&temporary);
+    let store_path = pip_store(&root, true);
+    let plan = plan(&pip_scan(&store_path), &stubs.programs(), NOW);
+
+    let Decision::Keep { reason } = decision(&plan, "pip.cache") else {
+        panic!("a link in a purged directory keeps the store");
+    };
+    assert!(reason.contains("http-v2 is a symbolic link"), "{reason}");
+}
+
+#[test]
+fn a_pip_trim_refuses_a_link_that_appears_after_the_plan() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let root = resolved(&temporary);
+    let store_path = pip_store(&root, false);
+    let plan = plan(&pip_scan(&store_path), &stubs.programs(), NOW);
+    let Decision::Trim { trim } = decision(&plan, "pip.cache") else {
+        panic!("the store exceeds its budget");
+    };
+    assert_eq!(trim.unlinked.len(), 4);
+
+    fs::remove_dir(store_path.join("http-v2")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), store_path.join("http-v2")).unwrap();
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+
+    // The run checks again before the program starts, so pip never runs,
+    // while the engine's own trims proceed.
+    let failure = pip_failure(&stubs, &report);
+    assert!(failure.contains("http-v2 is a symbolic link"), "{failure}");
+    assert!(root.join("outside/precious").exists());
+}
+
+#[test]
+fn a_pip_trim_refuses_a_store_that_became_a_link_after_the_plan() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let root = resolved(&temporary);
+    let store_path = pip_store(&root, false);
+    let plan = plan(&pip_scan(&store_path), &stubs.programs(), NOW);
+    assert!(matches!(
+        decision(&plan, "pip.cache"),
+        Decision::Trim { .. }
+    ));
+
+    // A whole cache elsewhere, with ordinary directories, takes the store's place.
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(elsewhere.join("http-v2")).unwrap();
+    fs::write(elsewhere.join("http-v2/precious"), b"kept").unwrap();
+    fs::remove_dir_all(&store_path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &store_path).unwrap();
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+
+    let failure = pip_failure(&stubs, &report);
+    assert!(failure.contains("symbolic link"), "{failure}");
+    assert!(elsewhere.join("http-v2/precious").exists());
 }

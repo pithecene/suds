@@ -52,10 +52,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # A run by hand takes any name, so the name must be a release's.
+      # A run by hand takes any name, so the name must be a release's. The
+      # match covers the whole value, so an embedded newline fails it.
       - name: 🔎 Match the Tag's Name
         run: |-
-          if ! printf '%s\n' "${TAG}" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+          if ! expr "X${TAG}" : 'Xv[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' > /dev/null; then
             echo "${TAG} is not a release tag of the form vX.Y.Z" >&2
             exit 1
           fi
@@ -69,8 +70,15 @@ jobs:
             echo "${TAG} is not an annotated tag, so it holds no release notes" >&2
             exit 1
           fi
+          commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          # A pushed tag's run belongs to the commit that the push named, so a
+          # tag that moved before the run started fails here.
+          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "$commit" != "${GITHUB_SHA}" ]; then
+            echo "${TAG} names ${commit}, and the push that started the run named ${GITHUB_SHA}" >&2
+            exit 1
+          fi
           echo "tag_object=$(git rev-parse "refs/tags/${TAG}")" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse "refs/tags/${TAG}^{commit}")" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
       # The manifest and the changelog come from the tagged commit, not from
       # the workflow's revision.

@@ -456,29 +456,18 @@ impl Model {
 
     /// Marks the selection in the outline and on the map, and fills the detail pane with it.
     /// A selection that the reading or the filter no longer holds lets go.
-    fn show_pick(&mut self) {
+    fn show_pick(&mut self, arriving: bool) {
         let found = self.pick.as_ref().and_then(|pick| self.selection_of(pick));
-        // A measurement in progress may not have reached the selected entry yet, so it keeps a
-        // selection that its reading lacks. A selection that the filter hides still goes.
-        let unreached = self.pick.as_ref().is_some_and(|pick| !self.holds(pick));
-        if found.is_none() && !(self.measuring && unreached) {
+        // The parts of a measurement may not have reached the selected entry yet, so a redraw for
+        // an `arriving` part keeps a selection that it lacks. Any other redraw, a change of
+        // filter among them, lets it go.
+        if found.is_none() && !arriving {
             self.pick = None;
         }
         let mut selection = found.unwrap_or_default();
         selection.row = self.pick.as_ref().and_then(|pick| self.row_of(pick));
         self.screen.selection = selection;
         self.changed.selection = true;
-    }
-
-    /// Whether the reading holds the entry of `pick`, whatever the filter keeps.
-    fn holds(&self, pick: &Pick) -> bool {
-        match pick {
-            Pick::Checkout(path) => self.checkouts().iter().any(|c| c.path == *path),
-            Pick::Project(key) => {
-                let all = projects(self.checkouts(), "", self.sort);
-                all.iter().any(|project| project.key == *key)
-            }
-        }
     }
 
     /// Fills the outline with the model's rows.
@@ -518,8 +507,9 @@ impl Model {
     }
 
     /// Groups the checkouts that the query keeps, in the order of the sort, and draws the
-    /// outline, the map, and the selection.
-    fn show_projects(&mut self) {
+    /// outline, the map, and the selection. The flag `arriving` marks a redraw for a part of
+    /// a measurement in progress.
+    fn show_projects(&mut self, arriving: bool) {
         let (query, sort) = (self.query.clone(), self.sort);
         self.group(&query, sort);
         let kept: usize = self.projects.iter().map(|p| p.members.len()).sum();
@@ -527,7 +517,7 @@ impl Model {
             present::counts(self.projects.len(), kept, self.checkouts().len());
         self.show_rows();
         self.show_map();
-        self.show_pick();
+        self.show_pick(arriving);
     }
 
     /// Draws the stores in their groups, with the stores of each open group.
@@ -567,7 +557,7 @@ impl Model {
         // The selection names its entry by path, so it follows the entry into the new reading.
         self.view = Some(view);
         self.show_stores();
-        self.show_projects();
+        self.show_projects(in_progress);
     }
 
     /// Draws a saved reading with its notices: the last one, or the one of a named file. The
@@ -686,7 +676,7 @@ impl Model {
     pub fn arrange(&mut self, query: &str, sort: Sort) {
         self.query = query.to_owned();
         self.sort = sort;
-        self.show_projects();
+        self.show_projects(false);
     }
 
     /// A click on the outline's row at `row`: it selects the row, opens or closes a project,
@@ -705,13 +695,13 @@ impl Model {
             }
             Pick::Checkout(_) => self.toggle(pick),
         }
-        self.show_pick();
+        self.show_pick(false);
     }
 
     /// A key's move to the outline's row at `row`, which selects it and changes nothing else.
     pub fn move_to(&mut self, row: i32) {
         self.pick = self.pick_at(row);
-        self.show_pick();
+        self.show_pick(false);
         self.changed.reveal = Some(Reveal::Outline);
     }
 
@@ -730,14 +720,14 @@ impl Model {
             _ => return,
         }
         self.show_rows();
-        self.show_pick();
+        self.show_pick(false);
         self.changed.reveal = Some(Reveal::Outline);
     }
 
     /// Lets the selection go.
     pub fn clear(&mut self) {
         self.pick = None;
-        self.show_pick();
+        self.show_pick(false);
     }
 
     /// A click on the map's tile of the checkout at `checkout`.
@@ -755,7 +745,7 @@ impl Model {
         let project = self.projects[project].key.clone();
         self.set_open(&project, true);
         self.show_rows();
-        self.show_pick();
+        self.show_pick(false);
         self.changed.reveal = Some(Reveal::Outline);
     }
 
@@ -765,7 +755,7 @@ impl Model {
         if let Some(project) = position.and_then(|position| self.projects.get(position)) {
             let key = project.key.clone();
             self.toggle(Pick::Project(key));
-            self.show_pick();
+            self.show_pick(false);
             self.changed.reveal = Some(Reveal::Outline);
         }
     }
@@ -1094,7 +1084,8 @@ mod tests {
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan, Subject};
     use suds_view::{Entry, Proposal};
 
-    use super::{Changed, Model, Page, Pick, Reveal, Row, Screen, chosen};
+    use super::{Changed, Model, Page, Pick, Reveal, Row, Screen, chosen, now};
+    use crate::present;
 
     /// A model that shows a plan of removals with these candidates.
     fn planned(candidates: &[usize]) -> Model {
@@ -1416,6 +1407,36 @@ mod tests {
         assert_eq!(model.pick, None);
         model.arrange("", Sort::Size);
         assert_eq!(model.pick, None);
+    }
+
+    #[test]
+    fn a_refresh_keeps_a_filtered_project_until_its_matching_checkout_arrives() {
+        let mut model = showing(&READING);
+        // The filter keeps the project through its linked checkout alone.
+        model.arrange("one", Sort::Size);
+        let key = model.projects[0].key.clone();
+        model.toggle(Pick::Project(key.clone()));
+        assert!(model.measure());
+        // The main checkout arrives first, and the filter keeps nothing of it.
+        model.show_partial(view_of(&READING[..1]));
+        assert_eq!(model.pick, Some(Pick::Project(key.clone())));
+        model.show_partial(view_of(&READING[..2]));
+        assert_eq!(model.pick, Some(Pick::Project(key)));
+        assert!(!model.screen().selection.name.is_empty());
+    }
+
+    #[test]
+    fn a_refresh_states_the_day_of_a_reading_from_before_midnight() {
+        let mut model = Model::default();
+        // A whole reading of yesterday, as a window holds after midnight.
+        let yesterday = suds_core::timestamp::format_utc(now() - 86_400);
+        model.observed_at = Some(yesterday.clone());
+        assert!(model.measure());
+        let observed = present::measured(&yesterday, now());
+        assert!(observed.contains(' '), "{observed}");
+        assert_eq!(model.screen().storage.observed, observed);
+        let again = format!("Measured {observed} · measuring again…");
+        assert_eq!(model.screen().storage.caption, again);
     }
 
     #[test]

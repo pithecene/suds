@@ -1085,7 +1085,9 @@ mod tests {
     #[test]
     fn only_a_delivered_reading_in_progress_lets_the_measurement_build_the_next() {
         let (_home, session, _wakes) = session();
-        // A measurement has taken the gate and builds a reading in progress.
+        // The model measures, and the measurement has taken the gate and builds a reading in
+        // progress. No thread runs, so the test hands every result over itself.
+        assert!(session.model().measure());
         assert!(session.drawn.swap(false, Ordering::AcqRel));
         // A delivery that holds no reading in progress, empty or of another act, keeps it shut.
         session.deliver();
@@ -1106,7 +1108,8 @@ mod tests {
             registry_error: None,
         };
         session.found().push(super::Found::Partial(view));
-        session.deliver();
+        assert!(session.deliver().storage);
+        assert!(session.storage().measured && session.storage().loading);
         assert!(session.drawn.load(Ordering::Acquire));
     }
 

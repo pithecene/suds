@@ -167,6 +167,11 @@ fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
     let machine = fixture.workspace.join("repo/.colima/_lima/colima");
     write(&machine.join("lima.yaml"), 30);
     write(&machine.join("diffdisk"), 5000);
+    // A machine in the workspace itself, which the walk of the workspace adds as a store.
+    let loose = fixture.workspace.join(".colima/_lima/colima");
+    write(&loose.join("lima.yaml"), 30);
+    write(&loose.join("diffdisk"), 700);
+    let mut sequence: Vec<PathBuf> = Vec::new();
     let mut parts = DevelopmentScan {
         workspaces: Vec::new(),
         checkouts: Vec::new(),
@@ -179,9 +184,18 @@ fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
         &mut |part, errors| {
             parts.error_count = errors;
             match part {
-                Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
-                Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
-                Part::Store(store) => parts.stores.push(store.clone()),
+                Part::Workspace(workspace) => {
+                    sequence.push(workspace.path.clone());
+                    parts.workspaces.push(workspace.clone());
+                }
+                Part::Checkout(checkout) => {
+                    sequence.push(checkout.path.clone());
+                    parts.checkouts.push(checkout.clone());
+                }
+                Part::Store(store) => {
+                    sequence.push(store.path.clone());
+                    parts.stores.push(store.clone());
+                }
             }
         },
     );
@@ -192,8 +206,15 @@ fn a_reporting_scan_hands_over_each_part_once_and_returns_the_same_scan() {
     assert_eq!(parts.checkouts, whole.checkouts);
     assert_eq!(parts.stores, whole.stores);
     assert!(!parts.checkouts.is_empty() && !parts.stores.is_empty());
-    assert!(parts.stores.iter().any(|store| store.path == machine));
     assert_eq!(parts.error_count, whole.error_count);
+    // A walk measures a machine before it finishes the tree that holds it, so the machine
+    // arrives first.
+    let at = |path: &Path| sequence.iter().position(|seen| seen == path).unwrap();
+    assert!(
+        at(&machine) < at(&fixture.workspace.join("repo")),
+        "{sequence:?}"
+    );
+    assert!(at(&loose) < at(&fixture.workspace), "{sequence:?}");
 }
 
 #[test]
@@ -306,12 +327,12 @@ fn follows_no_symbolic_link_on_a_store_path_beneath_the_home_directory() {
     assert_eq!(build_report(&scan, 0).status, ReportStatus::Partial);
 }
 
-/// Runs `scan` while no one may enter the fixture's `.local` directory, which holds the store
-/// of mise. The superuser searches every directory, so it returns none for the superuser.
-fn without_local<T>(fixture: &Fixture, scan: impl FnOnce() -> T) -> Option<T> {
+/// Runs `scan` while no one may enter the directory `name` of the fixture's home. The
+/// superuser searches every directory, so it returns none for the superuser.
+fn without<T>(fixture: &Fixture, name: &str, scan: impl FnOnce() -> T) -> Option<T> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let data = fixture.home.join(".local");
+    let data = fixture.home.join(name);
     if fs::symlink_metadata(&data).unwrap().uid() == 0 {
         return None;
     }
@@ -324,7 +345,7 @@ fn without_local<T>(fixture: &Fixture, scan: impl FnOnce() -> T) -> Option<T> {
 #[test]
 fn reports_a_store_that_it_cannot_examine_as_unreadable() {
     let fixture = Fixture::new();
-    let Some(scan) = without_local(&fixture, || inspect(&[], &fixture.environment())) else {
+    let Some(scan) = without(&fixture, ".local", || inspect(&[], &fixture.environment())) else {
         return;
     };
 
@@ -341,7 +362,8 @@ fn reports_a_store_that_it_cannot_examine_as_unreadable() {
 fn a_reporting_scan_hands_over_its_unread_entries_with_the_part_that_met_them() {
     let fixture = Fixture::new();
     let mut counts: Vec<(String, u64)> = Vec::new();
-    let reported = without_local(&fixture, || {
+    // The module cache of Go is the second store that the scan measures.
+    let reported = without(&fixture, "go", || {
         inspect_reporting(&[], &fixture.environment(), &mut |part, errors| {
             if let Part::Store(store) = part {
                 counts.push((store.id.clone(), errors));
@@ -353,10 +375,17 @@ fn a_reporting_scan_hands_over_its_unread_entries_with_the_part_that_met_them() 
     };
 
     assert!(scan.error_count >= 1);
-    let (_, at_mise) = counts.iter().find(|(id, _)| id == "mise.installs").unwrap();
-    assert!(*at_mise >= 1, "{counts:?}");
-    let (_, last) = counts.last().unwrap();
-    assert_eq!(*last, scan.error_count);
+    let at = |id: &str| counts.iter().position(|(store, _)| store == id).unwrap();
+    let (before, failed) = (at("go.build-cache"), at("go.module-cache"));
+    assert_eq!(counts[before].1, 0, "{counts:?}");
+    // The count rises on the store that failed and holds on each store after it.
+    assert!(counts[failed].1 >= 1, "{counts:?}");
+    assert!(
+        counts[failed..]
+            .iter()
+            .all(|(_, errors)| *errors >= counts[failed].1)
+    );
+    assert_eq!(counts.last().unwrap().1, scan.error_count);
 }
 
 #[test]

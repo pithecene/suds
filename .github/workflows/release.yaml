@@ -48,9 +48,14 @@ jobs:
           persist-credentials: false
 
       # A run by hand can start from any ref, so the ref must be a release's
-      # tag. The match covers the whole name.
+      # tag. A branch can bear a tag's name, so the ref's type counts too, and
+      # the match covers the whole name.
       - name: 🔎 Match the Tag's Name
         run: |-
+          if [ "${GITHUB_REF_TYPE}" != tag ]; then
+            echo "the run started from the ${GITHUB_REF_TYPE} ${TAG}, and a release starts only from a tag" >&2
+            exit 1
+          fi
           if ! expr "X${TAG}" : 'Xv[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' > /dev/null; then
             echo "${TAG} is not a release tag of the form vX.Y.Z" >&2
             exit 1

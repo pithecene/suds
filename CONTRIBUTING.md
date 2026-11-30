@@ -111,8 +111,10 @@ steps:
    than the object that the check read. No rule of the repository yet stops
    a person from moving the tag.
 
-To run the release again for a tag whose run GitHub lost, run the workflow by
-hand and choose the tag, not a branch, as its ref.
+To run the release again for a tag whose run GitHub lost, run
+`gh workflow run release.yaml --ref vX.Y.Z`. A run from a tag uses the
+workflow that the tag holds, so only a tag made after these checks gains
+them. An older tag, such as `v0.1.10`, keeps its own workflow.
 
 ## Security
 

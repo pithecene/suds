@@ -893,7 +893,7 @@ pub(crate) fn git_revision(checkout: &Path) -> Result<EntryRevision, String> {
     let git = checkout.join(".git");
     fs::symlink_metadata(&git)
         .map(|meta| EntryRevision::from_metadata(&meta))
-        .map_err(|err| format!("could not read {}: {err}", git.display()))
+        .map_err(|err| format!("Suds could not read {}: {err}", git.display()))
 }
 
 fn surveyed(survey: &Survey, evidence: &mut Vec<String>) -> Option<Kept> {

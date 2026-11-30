@@ -1762,6 +1762,89 @@ fn apply_with_concurrent_register(
     report
 }
 
+/// A linked checkout whose claimant registered it and then released its build state.
+fn released_build_state(fixture: &Fixture) {
+    fixture.record(&fixture.linked, registry::Event::Registered);
+    registry::append_build_state_released(
+        &fixture.registry(),
+        &fixture.linked,
+        "bosun",
+        Some("wf-1"),
+        0,
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_unreadable_covering_checkout_keeps_released_build_state_as_unverified() {
+    let fixture = Fixture::new();
+    released_build_state(&fixture);
+    // A registration of the directory above the repository covers the build
+    // state too, and that directory has no .git entry for Suds to read.
+    registry::append(
+        &fixture.registry(),
+        &fixture.workspace,
+        "lab",
+        None,
+        registry::Event::Registered,
+        0,
+    )
+    .unwrap();
+    let plan = fixture.plan(&nobody(), true);
+    let candidate = find(&plan, &fixture.linked.join("target"));
+    assert_eq!(candidate.kept, Some(Kept::Unverified));
+    let fact = candidate.evidence.last().unwrap();
+    assert!(
+        fact.contains("registered") && fact.contains("Suds could not read"),
+        "{fact}"
+    );
+}
+
+#[test]
+fn a_covering_checkout_unreadable_under_the_lock_keeps_its_build_state() {
+    let fixture = Fixture::new();
+    released_build_state(&fixture);
+    let target = fixture.linked.join("target");
+    let plan = fixture.plan(&nobody(), true);
+    assert_eq!(find(&plan, &target).decision, Decision::Remove);
+    let registry_path = fixture.registry();
+    let git = fixture.linked.join(".git");
+    let mut hook = |candidate: &suds_core::reclaim::plan::Candidate| {
+        if candidate.path.as_path() == target && git.exists() {
+            fs::rename(&git, fixture.linked.join("earlier.git")).unwrap();
+        }
+    };
+    let mut journal = open_journal(&fixture.journal);
+    let report = suds_core::reclaim::execute::apply_with_hooks(
+        &mut journal,
+        &plan,
+        Conditions {
+            authority: Authority::Person,
+            observe: &mut nobody,
+            registry: &mut || fixture.standings(),
+            registry_path: Some(&registry_path),
+            git: &Git::default(),
+            now: now() + 2 * IDLE_SECONDS,
+        },
+        suds_core::reclaim::execute::ApplyHooks {
+            before_lock: Some(&mut hook),
+            under_lock_before_remove: None,
+        },
+    )
+    .unwrap();
+    assert!(target.exists());
+    let refusal = report
+        .removals
+        .iter()
+        .find(|r| r.path.as_path() == target)
+        .and_then(|r| r.refusal.clone())
+        .unwrap();
+    assert!(
+        refusal.contains("Suds could not read") && refusal.contains(".git"),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn registration_after_observation_wins_over_reclaim_commit() {
     let fixture = Fixture::new();

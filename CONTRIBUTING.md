@@ -38,8 +38,16 @@ privilege once `mise install` has run. The `task desktop:check` command
 needs a display's libraries, and CI runs it on Linux. The `task macos:check`
 command needs a Swift compiler, and CI runs it on macOS.
 
+The macOS window needs a Swift 6 toolchain, which the Command Line Tools
+supply, and a full Xcode installation is unnecessary. The package builds in
+the Swift 6 language mode for macOS 14 and later. CI tests it with Swift
+6.3.3: it selects Xcode 26.6 on the `macos-26` runner, and that release
+holds Swift 6.3.3 and the macOS 26.5 SDK. A CI step fails when either
+version differs.
+
 In CI, each pull request passes `task check` on macOS and Linux. It also
-passes `task desktop:check` on Linux and `task macos:check` on macOS.
+passes `task desktop:check` on Linux, and `task macos:check`,
+`task macos:test`, and `task macos:build` on macOS.
 
 ## Tests
 

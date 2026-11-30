@@ -47,6 +47,20 @@ pub struct Record {
     /// of an earlier version states nothing, so the claim holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_ended: Option<EntryRevision>,
+    /// The part of the checkout that the record concerns. A record without a
+    /// subject concerns the whole checkout, as every earlier version wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<RecordSubject>,
+}
+
+/// The part of a checkout that a record concerns, when it is not the whole
+/// checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordSubject {
+    /// The build state beneath the checkout, which a build regenerates. A
+    /// release of it ends no claim on the checkout.
+    BuildState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +129,9 @@ pub struct Standing {
     pub claim_ended: Option<EntryRevision>,
     /// The claim of each client and attempt.
     pub claims: Vec<Claim>,
+    /// Whether each client and attempt that claims the checkout released its
+    /// build state after its latest record on the checkout.
+    pub build_state_released: bool,
 }
 
 /// The latest standing of each checkout that the registry names.
@@ -198,6 +215,7 @@ pub fn append_claim(
         claim: Some(claim.to_owned()),
         landed: None,
         claim_ended: None,
+        subject: None,
     };
     write(path, record)
 }
@@ -223,6 +241,7 @@ pub fn append(
         claim: None,
         landed: None,
         claim_ended: None,
+        subject: None,
     };
     write(path, record)
 }
@@ -258,6 +277,31 @@ pub fn append_ended(
     release(path, checkout, client, attempt, landed, ended, now)
 }
 
+/// Appends a release of the build state beneath `checkout` alone. The claim
+/// on the checkout stays, and a later record of the same client and attempt
+/// on the checkout protects the build state again.
+pub fn append_build_state_released(
+    path: &Path,
+    checkout: &Path,
+    client: &str,
+    attempt: Option<&str>,
+    now: i64,
+) -> Result<Record, String> {
+    let record = Record {
+        schema: REGISTRY_SCHEMA.to_owned(),
+        at: timestamp::format_utc(now),
+        checkout: NativePath::new(checkout.to_path_buf()),
+        client: client.to_owned(),
+        attempt: attempt.map(str::to_owned),
+        event: Event::Released,
+        claim: None,
+        landed: None,
+        claim_ended: None,
+        subject: Some(RecordSubject::BuildState),
+    };
+    write(path, record)
+}
+
 fn release(
     path: &Path,
     checkout: &Path,
@@ -286,6 +330,7 @@ fn release(
         claim: None,
         landed: landed.map(str::to_owned),
         claim_ended,
+        subject: None,
     };
     write(path, record)
 }
@@ -409,6 +454,7 @@ pub fn register(
         claim,
         landed: None,
         claim_ended: None,
+        subject: None,
     };
     write_locked(path, record)
 }
@@ -503,9 +549,28 @@ fn committed_length(bytes: &[u8]) -> usize {
 
 /// One client can release only its own registration for an attempt.
 pub fn standings(records: &[Record]) -> Standings {
+    // A record of the build state alone neither claims nor releases the
+    // checkout. The latest such release of each client and attempt counts only
+    // when no record of theirs on the checkout came after it.
+    let mut build_released = HashMap::new();
+    for (position, record) in records.iter().enumerate() {
+        if record.subject == Some(RecordSubject::BuildState) {
+            let key = (
+                record.checkout.as_path(),
+                record.client.as_str(),
+                record.attempt.as_deref(),
+            );
+            build_released.insert(key, (position, record.event == Event::Released));
+        }
+    }
+    let records: Vec<(usize, &Record)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.subject.is_none())
+        .collect();
     // A release states no text, so it keeps that of its registration.
     let mut claims = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for &(position, record) in &records {
         let attempt = record.attempt.as_deref();
         let key = (record.checkout.as_path(), record.client.as_str(), attempt);
         let claim = claims.entry(key).or_insert_with(|| Claim {
@@ -532,7 +597,7 @@ pub fn standings(records: &[Record]) -> Standings {
     }
     let mut seen = HashSet::new();
     let mut standings = Standings::new();
-    for record in records.iter().rev() {
+    for &(_, record) in records.iter().rev() {
         let path = record.checkout.as_path();
         if !seen.insert((path, record.client.as_str(), record.attempt.as_deref())) {
             continue;
@@ -563,6 +628,7 @@ pub fn standings(records: &[Record]) -> Standings {
                 landed: record.landed.clone(),
                 claim_ended,
                 claims: Vec::new(),
+                build_state_released: false,
             },
         );
     }
@@ -570,6 +636,19 @@ pub fn standings(records: &[Record]) -> Standings {
         if let Some(standing) = standings.get_mut(path) {
             standing.claims.push(claim);
         }
+    }
+    for (path, standing) in &mut standings {
+        standing.build_state_released = !standing.claims.is_empty()
+            && standing.claims.iter().all(|claim| {
+                let key = (
+                    path.as_path(),
+                    claim.client.as_str(),
+                    claim.attempt.as_deref(),
+                );
+                build_released
+                    .get(&key)
+                    .is_some_and(|&(position, released)| released && position > claim.position)
+            });
     }
     standings
 }
@@ -581,7 +660,66 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Event, append, holder, read, reading, standings};
+    use super::{
+        Event, append, append_build_state_released, append_claim, holder, read, reading, standings,
+    };
+
+    #[test]
+    fn a_build_state_release_leaves_the_checkout_claimed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let checkout = Path::new("/work/a");
+        append_claim(&path, checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_build_state_released(&path, checkout, "bosun", Some("wf-1"), 20).unwrap();
+        let standings = standings(&read(&path).unwrap());
+        assert_eq!(standings[checkout].event, Event::Registered);
+        assert!(standings[checkout].build_state_released);
+        assert!(holder(&standings, checkout).is_some());
+    }
+
+    #[test]
+    fn a_later_registration_protects_the_build_state_again() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let checkout = Path::new("/work/a");
+        append_claim(&path, checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_build_state_released(&path, checkout, "bosun", Some("wf-1"), 20).unwrap();
+        append_claim(&path, checkout, "bosun", Some("wf-1"), "session s", 30).unwrap();
+        let standings = standings(&read(&path).unwrap());
+        assert!(!standings[checkout].build_state_released);
+    }
+
+    #[test]
+    fn another_claimant_keeps_the_build_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let checkout = Path::new("/work/a");
+        append_claim(&path, checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
+        append_claim(&path, checkout, "lab", None, "session t", 15).unwrap();
+        append_build_state_released(&path, checkout, "bosun", Some("wf-1"), 20).unwrap();
+        let standings = standings(&read(&path).unwrap());
+        assert!(!standings[checkout].build_state_released);
+    }
+
+    #[test]
+    fn a_record_without_a_subject_reads_as_the_whole_checkout() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let checkout = Path::new("/work/a");
+        append(
+            &path,
+            checkout,
+            "bosun",
+            Some("wf-1"),
+            Event::Registered,
+            10,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("subject"), "{text}");
+        let standings = standings(&read(&path).unwrap());
+        assert!(!standings[checkout].build_state_released);
+    }
 
     #[test]
     fn the_latest_record_of_a_checkout_decides_its_standing() {

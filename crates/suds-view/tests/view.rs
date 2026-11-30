@@ -173,6 +173,7 @@ fn released(client: &str, landed: Option<&str>) -> Standing {
         landed: landed.map(str::to_owned),
         claim_ended: None,
         claims: Vec::new(),
+        build_state_released: false,
     }
 }
 

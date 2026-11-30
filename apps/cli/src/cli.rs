@@ -115,6 +115,12 @@ pub struct HoldArgs {
     /// its build output.
     #[arg(long)]
     pub claim_ended: bool,
+
+    /// With `release`, release only the build state beneath the checkout. The
+    /// claim on the checkout stays, and a later registration protects the
+    /// build state again.
+    #[arg(long, conflicts_with_all = ["claim_ended", "landed"])]
+    pub build_state: bool,
 }
 
 #[derive(Debug, Args)]

@@ -62,6 +62,9 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
     if args.claim_ended && event != Event::Released {
         return Err("only a release states an ended claim".to_owned());
     }
+    if args.build_state && event != Event::Released {
+        return Err("only a release names the build state alone".to_owned());
+    }
     if args.claim.is_some() && event != Event::Registered {
         return Err("only a registration states a claim's text".to_owned());
     }
@@ -79,6 +82,9 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
             now,
         )?,
         Event::Released => match landed {
+            _ if args.build_state => {
+                registry::append_build_state_released(&path, &checkout, &args.client, attempt, now)?
+            }
             _ if args.claim_ended => {
                 registry::append_ended(&path, &checkout, &args.client, attempt, landed, now)?
             }

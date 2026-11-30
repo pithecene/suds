@@ -139,6 +139,29 @@ fn a_measurement_in_progress_shows_each_checkout_as_it_finishes() {
 }
 
 #[test]
+fn a_whole_reading_reads_the_holds_again_after_its_scan() {
+    let (_temp, environment, root) = home();
+    configure(&environment, &root);
+    fs::create_dir_all(root.join("app/.git")).unwrap();
+    let registry = Directories::of(&environment).unwrap().registry();
+
+    let mut errors_in_progress = Vec::new();
+    let Observation::Measured(whole) = observe_reporting(&environment, 0, &mut |progress| {
+        // The registry turns unreadable once the scan has begun, as a client may change it.
+        fs::create_dir_all(&registry).unwrap();
+        errors_in_progress.push(progress.view().registry_error);
+    })
+    .unwrap() else {
+        panic!("the settings name a root");
+    };
+    // Each reading in progress shows the holds of the measurement's start.
+    assert!(!errors_in_progress.is_empty());
+    assert!(errors_in_progress.iter().all(Option::is_none));
+    // The whole reading reads the registry as it stands at the end.
+    assert!(whole.registry_error.is_some());
+}
+
+#[test]
 fn a_reading_states_a_registry_that_it_could_not_read() {
     let (_temp, environment, root) = home();
     configure(&environment, &root);

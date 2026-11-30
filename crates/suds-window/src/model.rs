@@ -279,8 +279,8 @@ pub struct Model {
     home: Option<String>,
     /// Whether a measurement runs. A second request waits for none and starts none.
     measuring: bool,
-    /// Whether the window has drawn a whole reading: a measured one or a saved one.
-    whole: bool,
+    /// The time of the last whole reading that the window drew, a measured one or a saved one.
+    observed_at: Option<String>,
     /// The reclaim plan that the window shows.
     proposal: Option<Proposal>,
     /// The removals that a person left out of the run, by their candidates.
@@ -458,15 +458,27 @@ impl Model {
     /// A selection that the reading or the filter no longer holds lets go.
     fn show_pick(&mut self) {
         let found = self.pick.as_ref().and_then(|pick| self.selection_of(pick));
-        // A measurement in progress may not have reached the selected entry yet, so only a
-        // whole reading lets the selection go.
-        if found.is_none() && !self.measuring {
+        // A measurement in progress may not have reached the selected entry yet, so it keeps a
+        // selection that its reading lacks. A selection that the filter hides still goes.
+        let unreached = self.pick.as_ref().is_some_and(|pick| !self.holds(pick));
+        if found.is_none() && !(self.measuring && unreached) {
             self.pick = None;
         }
         let mut selection = found.unwrap_or_default();
         selection.row = self.pick.as_ref().and_then(|pick| self.row_of(pick));
         self.screen.selection = selection;
         self.changed.selection = true;
+    }
+
+    /// Whether the reading holds the entry of `pick`, whatever the filter keeps.
+    fn holds(&self, pick: &Pick) -> bool {
+        match pick {
+            Pick::Checkout(path) => self.checkouts().iter().any(|c| c.path == *path),
+            Pick::Project(key) => {
+                let all = projects(self.checkouts(), "", self.sort);
+                all.iter().any(|project| project.key == *key)
+            }
+        }
     }
 
     /// Fills the outline with the model's rows.
@@ -531,13 +543,11 @@ impl Model {
     /// Draws the figures of one reading: a measurement's, the saved one's at the window's
     /// opening, or one `in_progress` that holds the parts of a measurement so far.
     fn draw(&mut self, view: Workstation, in_progress: bool) {
-        let storage = &mut self.screen.storage;
-        // The model reads the clock once it holds the reading, so a reading of the day before states
-        // its day even when its load ran past midnight. A reading in progress keeps the time of
-        // the whole reading that it has yet to replace.
+        // A reading in progress keeps the time of the whole reading that it has yet to replace.
         if !in_progress {
-            storage.observed = present::measured(&view.observed_at, now());
+            self.observed_at = Some(view.observed_at.clone());
         }
+        let storage = &mut self.screen.storage;
         if let Some(card) = &view.pressure {
             let (level, rank) = present::level(card.level);
             storage.usage = suds_view::bytes(card.usage_bytes);
@@ -553,7 +563,6 @@ impl Model {
             .collect();
         storage.measured = true;
         self.changed.storage = true;
-        self.whole = self.whole || !in_progress;
         self.show_caption();
         // The selection names its entry by path, so it follows the entry into the new reading.
         self.view = Some(view);
@@ -571,7 +580,15 @@ impl Model {
     /// States when the window measured and whether it measures now.
     fn show_caption(&mut self) {
         let storage = &mut self.screen.storage;
-        storage.caption = present::caption(&storage.observed, storage.loading, self.whole);
+        // The model reads the clock as it states the time, so a reading of the day before states
+        // its day, also while the window measures again after midnight.
+        let observed = self
+            .observed_at
+            .as_deref()
+            .map(|at| present::measured(at, now()));
+        storage.observed = observed.unwrap_or_default();
+        let whole = self.observed_at.is_some();
+        storage.caption = present::caption(&storage.observed, storage.loading, whole);
         self.changed.storage = true;
     }
 
@@ -1386,6 +1403,19 @@ mod tests {
         model.show_partial(view_of(&READING));
         assert_eq!(model.pick, Some(checkout("/work/b")));
         assert_eq!(model.screen().selection.name, "b");
+    }
+
+    #[test]
+    fn a_refresh_lets_go_a_selection_that_the_filter_hides() {
+        let mut model = showing(&READING);
+        model.toggle(checkout("/work/b"));
+        assert!(model.measure());
+        model.show_partial(view_of(&READING));
+        // The reading holds the selected checkout, so only the filter hides it.
+        model.arrange("a", Sort::Size);
+        assert_eq!(model.pick, None);
+        model.arrange("", Sort::Size);
+        assert_eq!(model.pick, None);
     }
 
     #[test]

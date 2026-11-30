@@ -1083,6 +1083,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_delivered_reading_in_progress_lets_the_measurement_build_the_next() {
+        let (_home, session, _wakes) = session();
+        // A measurement has taken the gate and builds a reading in progress.
+        assert!(session.drawn.swap(false, Ordering::AcqRel));
+        // A delivery that holds no reading in progress, empty or of another act, keeps it shut.
+        session.deliver();
+        assert!(!session.drawn.load(Ordering::Acquire));
+        session
+            .found()
+            .push(super::Found::History(Ok(Default::default())));
+        session.deliver();
+        assert!(!session.drawn.load(Ordering::Acquire));
+        // The delivery of the reading in progress opens it.
+        let view = model::Workstation {
+            observed_at: String::new(),
+            pressure: None,
+            classes: Vec::new(),
+            checkouts: Vec::new(),
+            stores: Vec::new(),
+            error_count: 0,
+            registry_error: None,
+        };
+        session.found().push(super::Found::Partial(view));
+        session.deliver();
+        assert!(session.drawn.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn a_plan_opens_its_view_at_once_and_arrives_on_delivery() {
         let (_home, session, wakes) = session();
         let opened = session.clone().plan_reclaim(false);

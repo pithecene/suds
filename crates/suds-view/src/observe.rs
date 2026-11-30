@@ -117,40 +117,43 @@ pub fn observe_reporting(
     // arena's ceiling.
     let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
     let previous = maintain::read_pressure(&directories.pressure());
-    // The view states an unreadable registry, so no hold never reads as an empty registry. A
-    // reading in progress shows the holds of the measurement's start.
-    let registry = registry::reading(&directories.registry());
     let budgets = budgets_of(&settings);
     let mut origins = HashMap::new();
-    let mut parts = DevelopmentScan {
-        workspaces: Vec::new(),
-        checkouts: Vec::new(),
-        stores: Vec::new(),
-        outcome: ExecutionOutcome::Partial,
-        entries_visited: 0,
-        directories_deferred: 0,
-        draining_workers: 0,
-        skipped_mount_count: 0,
-        error_count: 0,
-        errors: Vec::new(),
+    // The parts and the holds of the measurement's start serve only the readings in progress,
+    // so the block releases them before the whole reading.
+    let scan = {
+        // The view states an unreadable registry, so no hold never reads as an empty registry.
+        let registry = registry::reading(&directories.registry());
+        let mut parts = DevelopmentScan {
+            workspaces: Vec::new(),
+            checkouts: Vec::new(),
+            stores: Vec::new(),
+            outcome: ExecutionOutcome::Partial,
+            entries_visited: 0,
+            directories_deferred: 0,
+            draining_workers: 0,
+            skipped_mount_count: 0,
+            error_count: 0,
+            errors: Vec::new(),
+        };
+        development::inspect_reporting(&settings.roots, environment, &mut |part, errors| {
+            parts.error_count = errors;
+            match part {
+                Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
+                Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
+                Part::Store(store) => parts.stores.push(store.clone()),
+            }
+            report(&mut Progress {
+                scan: &parts,
+                now,
+                previous: previous.as_ref(),
+                audited: &audited,
+                registry: &registry,
+                budgets: &budgets,
+                origins: &mut origins,
+            });
+        })
     };
-    let scan = development::inspect_reporting(&settings.roots, environment, &mut |part, errors| {
-        parts.error_count = errors;
-        match part {
-            Part::Workspace(workspace) => parts.workspaces.push(workspace.clone()),
-            Part::Checkout(checkout) => parts.checkouts.push(checkout.clone()),
-            Part::Store(store) => parts.stores.push(store.clone()),
-        }
-        report(&mut Progress {
-            scan: &parts,
-            now,
-            previous: previous.as_ref(),
-            audited: &audited,
-            registry: &registry,
-            budgets: &budgets,
-            origins: &mut origins,
-        });
-    });
     let complete = scan.error_count == 0 && scan.workspaces.iter().all(|w| w.measured);
     let reading = pressure_of(&scan, complete, &audited, previous.as_ref(), now);
     // A client may register or release a checkout while the scan runs, so the whole reading

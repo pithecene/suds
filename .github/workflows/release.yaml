@@ -1,8 +1,10 @@
 # Releases a version of Suds. An annotated tag vX.Y.Z holds the release notes,
-# which `bosun release X.Y.Z --notes notes.md` checks and writes. Each
-# platform's job builds the command-line program at the tag and packs it. A
-# Linux job packs the desktop application beside it. The release job
-# publishes the archives under the tag's notes.
+# which `bosun release X.Y.Z --notes notes.md` checks and writes. The release
+# gate checks the changelog and the tag's notes again, and the checks of CI run
+# at the tag. Each platform's job then builds the command-line program at the
+# tag and packs it, and a Linux job packs the desktop application beside it.
+# A maintainer approves the release in the `release` environment, and the
+# release job then publishes the archives under the tag's notes.
 
 name: 🚀 Release
 
@@ -29,8 +31,72 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release_check:
+    name: 🧾 Release Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Use the same Bosun version as mise.toml, whose image holds the release gate.
+    container:
+      image: ghcr.io/pithecene/bosun:0.33.0
+      credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      # The checkout replaces an annotated tag with a lightweight one, which
+      # has no message, so the job fetches the tag object again.
+      - name: 🏷️ Fetch the Annotated Tag
+        run: git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+
+      # The manifest's version names the release that the tag names, so a tag
+      # on the wrong commit fails before any build.
+      - name: 🔎 Match the Tag and the Manifest
+        run: |-
+          version="${TAG#v}"
+          if ! grep -qx "version = \"${version}\"" Cargo.toml; then
+            echo "Cargo.toml states no version ${version}, which the tag ${TAG} names" >&2
+            exit 1
+          fi
+
+      - name: 📝 Extract the Release Notes
+        run: sh .github/scripts/release-notes.sh "${TAG}" release-notes.md
+
+      - name: 🧾 Check the Changelog
+        run: release-gate check CHANGELOG.md
+
+      # The notes repeat the Breaking Changes, Upgrade Notes, and Known
+      # Limitations of the version's changelog section, which the gate compares.
+      - name: 🧾 Check the Release Notes
+        run: release-gate notes --changelog CHANGELOG.md --version "${TAG#v}" release-notes.md
+
+  verify:
+    name: ✅ Verify (${{ matrix.os }})
+    strategy:
+      # Each platform's result separates a platform defect from a general one.
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: 🧰 Mise
+        uses: jdx/mise-action@v4
+
+      - name: ✅ Check
+        run: task check
+
   archives:
     name: 📦 Archive (${{ matrix.platform }})
+    needs: [release_check, verify]
     strategy:
       matrix:
         include:
@@ -96,9 +162,22 @@ jobs:
           path: ${{ runner.temp }}/archives/
           if-no-files-found: error
 
+  # The `release` environment requires a maintainer's approval, so nothing
+  # publishes until a person has read the checked notes and the built archives.
+  hold:
+    name: ⏸️ Release Approval
+    needs: [archives]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: release
+    steps:
+      - name: ✅ Await Approval
+        run: echo "A maintainer approved the release of ${TAG}."
+
   release:
     name: 🏷️ Release
-    needs: [archives]
+    needs: [hold]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -124,11 +203,8 @@ jobs:
           # The checkout replaces an annotated tag with a lightweight one, which
           # has no message, so the job fetches the tag object again.
           git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
-          if [ "$(git cat-file -t "refs/tags/${TAG}")" != tag ]; then
-            echo "${TAG} is not an annotated tag, so it holds no release notes" >&2
-            exit 1
-          fi
-          git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "${TAG}" |
-            sed '/^-----BEGIN PGP SIGNATURE-----/,$d' > "$RUNNER_TEMP/release-notes.md"
+          # The release check read the notes through the same script, so the
+          # published notes are the checked notes.
+          sh .github/scripts/release-notes.sh "${TAG}" "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" --verify-tag --title "$TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" "$RUNNER_TEMP"/archives/*

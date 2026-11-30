@@ -378,13 +378,10 @@ fn a_reporting_scan_hands_over_its_unread_entries_with_the_part_that_met_them() 
     let at = |id: &str| counts.iter().position(|(store, _)| store == id).unwrap();
     let (before, failed) = (at("go.build-cache"), at("go.module-cache"));
     assert_eq!(counts[before].1, 0, "{counts:?}");
-    // The count rises on the store that failed and holds on each store after it.
+    // The count rises on the store that failed and never falls from one store to the next.
     assert!(counts[failed].1 >= 1, "{counts:?}");
-    assert!(
-        counts[failed..]
-            .iter()
-            .all(|(_, errors)| *errors >= counts[failed].1)
-    );
+    let rising = counts.windows(2).all(|pair| pair[0].1 <= pair[1].1);
+    assert!(rising, "{counts:?}");
     assert_eq!(counts.last().unwrap().1, scan.error_count);
 }
 

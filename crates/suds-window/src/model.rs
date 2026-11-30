@@ -672,8 +672,11 @@ impl Model {
     /// map, and the selection.
     pub fn arrange(&mut self, query: &str, sort: Sort) {
         // A new order hides nothing, so during a measurement it keeps a selection that the parts
-        // have not reached yet. A new filter lets a hidden selection go.
-        let keep_missing = self.measuring && query == self.query;
+        // have not reached yet. A new filter lets a hidden selection go. Two queries filter alike
+        // when they differ in surrounding spaces or the case of ASCII letters, as
+        // `suds_view::arrange` matches them.
+        let same_filter = query.trim().eq_ignore_ascii_case(self.query.trim());
+        let keep_missing = self.measuring && same_filter;
         self.query = query.to_owned();
         self.sort = sort;
         self.show_projects(keep_missing);
@@ -1465,23 +1468,38 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_states_the_day_of_a_reading_from_before_midnight() {
+    fn a_refresh_formats_the_time_of_its_whole_reading_again() {
+        // Two days that are never today, so each states its day whenever the test runs.
+        let (first, second) = ("2026-01-01T12:00:00Z", "2026-01-02T12:00:00Z");
         let mut model = Model::default();
-        // A whole reading of today shows its time alone.
-        let mut today = view_of(&READING);
-        today.observed_at = suds_core::timestamp::format_utc(now());
-        model.open_saved(today);
-        assert!(!model.screen().storage.observed.is_empty());
-        assert!(!model.screen().storage.observed.contains(' '));
-        // After midnight the same reading is of yesterday, and the refresh states its day.
-        let yesterday = suds_core::timestamp::format_utc(now() - 86_400);
-        model.observed_at = Some(yesterday.clone());
+        let mut reading = view_of(&READING);
+        reading.observed_at = first.to_owned();
+        model.open_saved(reading);
+        let shown = model.screen().storage.observed.clone();
+        assert_eq!(shown, present::measured(first, now()));
+        // The model keeps the raw time and formats it as the refresh begins, so a clock that
+        // passed midnight since the drawing gives the reading its day.
+        model.observed_at = Some(second.to_owned());
         assert!(model.measure());
-        let observed = present::measured(&yesterday, now());
-        assert!(observed.contains(' '), "{observed}");
+        let observed = present::measured(second, now());
+        assert_ne!(observed, shown);
         assert_eq!(model.screen().storage.observed, observed);
         let again = format!("Measured {observed} · measuring again…");
         assert_eq!(model.screen().storage.caption, again);
+    }
+
+    #[test]
+    fn a_refresh_keeps_a_pending_selection_through_an_equal_filter() {
+        let mut model = showing(&READING);
+        model.arrange("b", Sort::Size);
+        model.toggle(checkout("/work/b"));
+        assert!(model.measure());
+        model.show_partial(view_of(&READING[..1]));
+        // The same filter with a space and capitals hides nothing more.
+        model.arrange(" B ", Sort::Size);
+        assert_eq!(model.pick, Some(checkout("/work/b")));
+        model.show_partial(view_of(&READING));
+        assert_eq!(model.screen().selection.name, "b");
     }
 
     #[test]

@@ -111,6 +111,9 @@ steps:
    than the object that the check read. No rule of the repository yet stops
    a person from moving the tag.
 
+To run the release again for a tag whose run GitHub lost, run the workflow by
+hand and choose the tag, not a branch, as its ref.
+
 ## Security
 
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes,

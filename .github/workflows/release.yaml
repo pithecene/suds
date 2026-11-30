@@ -11,17 +11,14 @@ name: 🚀 Release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-  # A person can run the workflow again on a tag whose run GitHub lost.
+  # A person can run the workflow again on a tag whose run GitHub lost, by
+  # choosing the tag as the run's ref. The run then holds the tag's own
+  # context and cache scope, never those of the default branch.
   workflow_dispatch:
-    inputs:
-      tag:
-        description: The existing tag to release, such as v0.1.0
-        required: true
-        type: string
 
 env:
-  # The tag that the run releases: the pushed tag, or the one that a person names.
-  TAG: ${{ inputs.tag || github.ref_name }}
+  # The tag that the run releases, which is the run's own ref.
+  TAG: ${{ github.ref_name }}
 
 permissions:
   contents: read
@@ -39,21 +36,19 @@ jobs:
     container:
       image: ghcr.io/pithecene/bosun:0.33.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
-    # The verify and archive jobs check out the commit that this job read, and
-    # the release job refuses a tag that names another object when it compares.
+    # Every job checks out the run's commit, which this job matches with the
+    # tag, and the release job refuses a tag that names another object when it
+    # compares.
     outputs:
       tag_object: ${{ steps.tag.outputs.tag_object }}
-      commit: ${{ steps.tag.outputs.commit }}
     steps:
-      # The workflow's own revision holds the notes script, so a run by hand
-      # on an older tag still reads that tag's notes.
-      - name: 📥 Checkout the Workflow's Revision
+      - name: 📥 Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      # A run by hand takes any name, so the name must be a release's. The
-      # match covers the whole value, so an embedded newline fails it.
+      # A run by hand can start from any ref, so the ref must be a release's
+      # tag. The match covers the whole name.
       - name: 🔎 Match the Tag's Name
         run: |-
           if ! expr "X${TAG}" : 'Xv[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' > /dev/null; then
@@ -71,28 +66,20 @@ jobs:
             exit 1
           fi
           commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-          # A pushed tag's run belongs to the commit that the push named, so a
-          # tag that now names a different commit fails here.
-          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "$commit" != "${GITHUB_SHA}" ]; then
-            echo "${TAG} names ${commit}, and the push that started the run named ${GITHUB_SHA}" >&2
+          # Every job builds the run's commit, so a tag that now names a
+          # different commit fails here.
+          if [ "$commit" != "${GITHUB_SHA}" ]; then
+            echo "${TAG} names ${commit}, and the run started at ${GITHUB_SHA}" >&2
             exit 1
           fi
           echo "tag_object=$(git rev-parse "refs/tags/${TAG}")" >> "$GITHUB_OUTPUT"
-          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
-
-      # The manifest and the changelog come from the tagged commit, not from
-      # the workflow's revision.
-      - name: 📄 Read the Tagged Manifest and Changelog
-        run: |-
-          git show "${{ steps.tag.outputs.commit }}:Cargo.toml" > tagged-Cargo.toml
-          git show "${{ steps.tag.outputs.commit }}:CHANGELOG.md" > CHANGELOG.md
 
       # The manifest's version names the release that the tag names, so a tag
       # on the wrong commit fails before any build.
       - name: 🔎 Match the Tag and the Manifest
         run: |-
           version="${TAG#v}"
-          if ! grep -Fqx "version = \"${version}\"" tagged-Cargo.toml; then
+          if ! grep -Fqx "version = \"${version}\"" Cargo.toml; then
             echo "Cargo.toml states no version ${version}, which the tag ${TAG} names" >&2
             exit 1
           fi
@@ -130,11 +117,10 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release_check.outputs.commit }}
           persist-credentials: false
 
       # A release run reads and writes no shared cache, so no other run can
-      # change what it builds, and it changes nothing that the next run on main restores.
+      # change what it builds.
       - name: 🧰 Mise
         uses: jdx/mise-action@v4
         with:
@@ -161,11 +147,10 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release_check.outputs.commit }}
           persist-credentials: false
 
       # A release run reads and writes no shared cache, so no other run can
-      # change what it builds, and it changes nothing that the next run on main restores.
+      # change what it builds.
       - name: 🧰 Mise
         uses: jdx/mise-action@v4
         with:

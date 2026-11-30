@@ -139,10 +139,10 @@ pub struct BuildRelease {
     pub revision: EntryRevision,
 }
 
-/// Whether the build state of `standing`'s checkout, at the `.git` revision
-/// `current`, may leave while a claim keeps the checkout: each claim that has
-/// not ended for `current` released the build state of `current` after its
-/// latest record.
+/// Whether the build state of `standing`'s checkout may leave while a claim
+/// keeps the checkout. Each claim that has not ended for the `.git` revision
+/// `current` must have released the build state of `current` after its latest
+/// record.
 pub fn build_state_released(standing: &Standing, current: Option<&EntryRevision>) -> bool {
     let Some(current) = current else {
         return false;

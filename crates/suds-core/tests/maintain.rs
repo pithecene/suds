@@ -271,13 +271,20 @@ fn only_measures_without_the_standing_approval() {
     assert!(!reading.enforced);
     assert!(reading.complete);
     assert_eq!(report.error_count, 0);
-    // The run leaves no staged file beside the reading and its lock.
+    // The run leaves no staged file beside the reading, its lock, and the record of the run.
     let mut state: Vec<_> = fs::read_dir(&fixture.directories.state)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     state.sort();
-    assert_eq!(state, ["pressure.json", "pressure.maintain.lock"]);
+    assert_eq!(
+        state,
+        [
+            "maintain-last.json",
+            "pressure.json",
+            "pressure.maintain.lock"
+        ]
+    );
 }
 
 #[test]
@@ -791,4 +798,373 @@ fn lock_wait_does_not_backdate_initial_observation_or_bypass_transition() {
 /// the arena alone and not the host's disk.
 fn half_full_filesystem(_: &Path) -> Option<(u64, u64)> {
     Some((1000 * GIB, 500 * GIB))
+}
+
+/// The record of the last run, as JSON.
+fn last_record(directories: &Directories) -> serde_json::Value {
+    let text = fs::read_to_string(directories.maintain_last()).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_cancelled_run_records_its_stop_and_the_phase_that_saw_it() {
+    let fixture = Fixture::new();
+    let budget = suds_core::budget::Budget::for_maintenance();
+    let cancel = std::sync::Arc::clone(&budget.cancel);
+    // The run reads its clock once its scan ends, so the cancellation arrives after the scan finished its work and
+    // stops the reclamation, the first phase that it denies work.
+    let mut clock = || {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        LATER
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &fixture.settings(true),
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    assert_eq!(
+        report.outcome,
+        suds_core::budget::ExecutionOutcome::Cancelled
+    );
+    assert!(report.is_partial());
+    assert_eq!(
+        report.incomplete.first(),
+        Some(&suds_core::maintain::IncompleteReason::BudgetStopped {
+            cause: suds_core::budget::StopCause::Cancelled,
+            phase: suds_core::maintain::Phase::Reclaim,
+        })
+    );
+    assert_eq!(report.budget.max_entries, Some(5_000_000));
+    assert_eq!(report.budget.max_helper_launches, 256);
+    assert!(report.budget.entries_visited > 0);
+    // The cancellation stops the reclamation before it removes anything.
+    assert!(fixture.repo.join("target/debug/app").exists());
+
+    let record = last_record(&fixture.directories);
+    assert_eq!(record["partial"], true);
+    assert_eq!(
+        record["report"]["incomplete"][0],
+        serde_json::json!({"reason": "budget_stopped", "cause": "cancelled", "phase": "reclaim"})
+    );
+}
+
+#[test]
+fn an_attempt_that_never_holds_the_lock_keeps_the_last_run_record() {
+    let fixture = Fixture::new();
+    let git = Git::default();
+    maintain(&fixture.settings(false), &fixture.context(&git)).unwrap();
+    let before = fs::read(fixture.directories.maintain_last()).unwrap();
+
+    // A cancellation before the lock stops the attempt, and an older attempt can finish after a newer run, so it
+    // records only its stage, in a file of its own.
+    let budget = suds_core::budget::Budget::for_maintenance();
+    budget
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut clock = || LATER;
+    let cancelled = suds_core::maintain::maintain_with_budget(
+        &fixture.settings(false),
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    );
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    assert_eq!(
+        fs::read(fixture.directories.maintain_last()).unwrap(),
+        before
+    );
+    let text = fs::read_to_string(fixture.directories.maintain_attempt()).unwrap();
+    let attempt: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(attempt["schema"], "suds.maintain-attempt/v1");
+    assert_eq!(attempt["stage"], "lock");
+
+    // Settings that name no root stop the attempt before the lock as well.
+    let rootless = maintain(&Settings::default(), &fixture.context(&git));
+    assert!(rootless.is_err());
+    assert_eq!(
+        fs::read(fixture.directories.maintain_last()).unwrap(),
+        before
+    );
+    let text = fs::read_to_string(fixture.directories.maintain_attempt()).unwrap();
+    let attempt: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(attempt["stage"], "roots");
+}
+
+#[test]
+fn a_run_that_returns_last_never_replaces_the_record_of_a_later_run() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings(false);
+    let lock = fixture
+        .directories
+        .pressure()
+        .with_extension("maintain.lock");
+    let first_time = 1_000_000;
+    let second_time = 2_000_000;
+    let (first, second) = std::thread::scope(|scope| {
+        let second_run = std::cell::RefCell::new(None);
+        let second_result = std::cell::RefCell::new(None);
+        let mut after_record = || {
+            // The first run has written its record and still holds the lock, so no other caller can take it here.
+            assert_eq!(
+                last_record(&fixture.directories)["report"]["pressure"]["observed_at"],
+                suds_core::timestamp::format_utc(first_time)
+            );
+            let probe = registry::lock_bounded(
+                &lock,
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_millis(50),
+                "probe",
+            );
+            assert!(
+                probe.is_err(),
+                "the lock was free once the first run had recorded"
+            );
+            *second_run.borrow_mut() = Some(scope.spawn(|| {
+                let git = Git::default();
+                let mut clock = || second_time;
+                suds_core::maintain::maintain_with_clock(
+                    &settings,
+                    &fixture.context(&git),
+                    &mut clock,
+                )
+            }));
+        };
+        // The second run takes the lock, records, and returns before the first run delivers its own result, so
+        // the first run completes last.
+        let mut after_unlock = || {
+            let handle = second_run.borrow_mut().take().unwrap();
+            *second_result.borrow_mut() = Some(handle.join().unwrap());
+        };
+        let git = Git::default();
+        let mut clock = || first_time;
+        let first = suds_core::maintain::maintain_with_hooks(
+            &settings,
+            &fixture.context(&git),
+            &suds_core::budget::Budget::for_maintenance(),
+            &mut clock,
+            false,
+            suds_core::maintain::MaintainHooks {
+                after_record: Some(&mut after_record),
+                after_unlock: Some(&mut after_unlock),
+            },
+        );
+        (first, second_result.into_inner().unwrap())
+    });
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.record_failure, None);
+    assert_eq!(second.record_failure, None);
+    let record = last_record(&fixture.directories);
+    assert_eq!(record["schema"], "suds.maintain-last/v1");
+    assert_eq!(record["partial"], false);
+    assert_eq!(record["report"], serde_json::to_value(&second).unwrap());
+    assert_eq!(
+        record["report"]["pressure"]["observed_at"],
+        suds_core::timestamp::format_utc(second_time)
+    );
+}
+
+#[test]
+fn a_cancellation_after_an_observation_finished_stops_nothing() {
+    let fixture = Fixture::new();
+    let budget = suds_core::budget::Budget::for_maintenance();
+    let cancel = std::sync::Arc::clone(&budget.cancel);
+    let mut clock = || {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        LATER
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &fixture.settings(false),
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    // The observation had finished its work when the cancellation arrived, so no stop belongs in the report.
+    assert!(report.pressure.complete);
+    assert_eq!(report.incomplete, []);
+    assert!(!report.is_partial());
+}
+
+/// A reclaiming cursor over the fixture's workspace with `completed` and `pending` checkouts.
+fn write_cursor(
+    fixture: &Fixture,
+    completed: Vec<PathBuf>,
+    pending: Vec<PathBuf>,
+    had_errors: bool,
+    measurement_invalidated: bool,
+) {
+    let cursor = suds_core::state::MaintainCursor {
+        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+        mode: suds_core::state::MaintainCursorMode::Reclaim,
+        roots: fixture.settings(true).roots,
+        completed_checkouts: completed,
+        pending_checkouts: pending,
+        completed_stores: Vec::new(),
+        discovered_machine_paths: Vec::new(),
+        accumulated_usage_bytes: 4096,
+        workspaces_counted: true,
+        had_errors,
+        measurement_invalidated,
+        dedup: suds_core::state::CursorDedup::default(),
+        updated_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
+        .unwrap();
+}
+
+#[test]
+fn an_invalidated_cursor_with_nothing_left_records_a_partial_run() {
+    let fixture = Fixture::new();
+    write_cursor(
+        &fixture,
+        vec![fixture.repo.clone()],
+        Vec::new(),
+        false,
+        true,
+    );
+    let git = Git::default();
+    let report = maintain(&fixture.settings(true), &fixture.context(&git)).unwrap();
+    assert!(!report.pressure.complete);
+    assert!(report.is_partial());
+    assert!(
+        report
+            .incomplete
+            .contains(&suds_core::maintain::IncompleteReason::EarlierSliceInvalidated),
+        "{:?}",
+        report.incomplete
+    );
+    assert_eq!(last_record(&fixture.directories)["partial"], true);
+}
+
+#[test]
+fn a_complete_measurement_after_reclamation_supersedes_the_cursor_conditions() {
+    let fixture = Fixture::new();
+    write_cursor(
+        &fixture,
+        Vec::new(),
+        vec![fixture.repo.clone()],
+        true,
+        false,
+    );
+    let git = Git::default();
+    let report = maintain(&fixture.settings(true), &fixture.context(&git)).unwrap();
+    // The run measured every root again after its reclamation, so the earlier slice's errors no longer describe
+    // the reading that it leaves.
+    assert!(report.pressure.complete, "{report:?}");
+    assert_eq!(report.incomplete, []);
+    assert!(!report.is_partial());
+    assert_eq!(last_record(&fixture.directories)["partial"], false);
+}
+
+#[test]
+fn a_cancellation_after_an_incomplete_observation_stops_nothing() {
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(false);
+    // A second root that does not exist leaves the observation incomplete through a traversal error.
+    settings.roots.push(
+        fixture
+            .repo
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("absent"),
+    );
+    let budget = suds_core::budget::Budget::for_maintenance();
+    let cancel = std::sync::Arc::clone(&budget.cancel);
+    let mut clock = || {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        LATER
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    // The traversal error left the observation short, and the cancellation arrived after its work.
+    assert!(report.is_partial());
+    assert_ne!(
+        report.outcome,
+        suds_core::budget::ExecutionOutcome::Cancelled
+    );
+    assert!(
+        report.incomplete.iter().all(|reason| !matches!(
+            reason,
+            suds_core::maintain::IncompleteReason::BudgetStopped { .. }
+        )),
+        "{:?}",
+        report.incomplete
+    );
+    assert!(
+        report.incomplete.iter().any(|reason| matches!(
+            reason,
+            suds_core::maintain::IncompleteReason::TraversalErrors { .. }
+        )),
+        "{:?}",
+        report.incomplete
+    );
+}
+
+#[test]
+fn a_cancellation_after_the_final_measurement_stops_nothing() {
+    let fixture = Fixture::new();
+    let second = fixture
+        .repo
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("second");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("notes.txt"), "notes").unwrap();
+    let mut settings = fixture.settings(true);
+    settings.roots.push(second.clone());
+    let budget = suds_core::budget::Budget::for_maintenance();
+    let cancel = std::sync::Arc::clone(&budget.cancel);
+    let mut readings = 0;
+    // The first reading follows the scan, and the second follows the measurement after the reclamation. Removing
+    // the second root between them leaves that measurement short, and the cancellation arrives after it.
+    let mut clock = || {
+        readings += 1;
+        if readings == 1 {
+            fs::remove_dir_all(&second).unwrap();
+        } else {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        LATER
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    assert_eq!(readings, 2, "the run measured again after its reclamation");
+    // The removed root, not the cancellation, left the measurement short.
+    assert_eq!(report.outcome, suds_core::budget::ExecutionOutcome::Partial);
+    assert!(
+        report
+            .incomplete
+            .contains(&suds_core::maintain::IncompleteReason::PostScanIncomplete),
+        "{:?}",
+        report.incomplete
+    );
+    assert!(
+        report.incomplete.iter().all(|reason| !matches!(
+            reason,
+            suds_core::maintain::IncompleteReason::BudgetStopped { .. }
+        )),
+        "{:?}",
+        report.incomplete
+    );
 }

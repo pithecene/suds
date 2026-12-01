@@ -82,6 +82,12 @@ impl Directories {
         self.state.join("maintain-last.json")
     }
 
+    /// The last maintenance attempt that failed before it held the lock. Such an attempt never replaces the record of
+    /// a run, which follows the order of the lock.
+    pub fn maintain_attempt(&self) -> PathBuf {
+        self.state.join("maintain-attempt.json")
+    }
+
     /// The last reading that the desktop application showed.
     pub fn reading(&self) -> PathBuf {
         self.state.join("reading.json")
@@ -200,6 +206,9 @@ pub const MAINTAIN_CURSOR_SCHEMA: &str = "suds.maintain-cursor/v2";
 
 /// Schema tag of the record of the last maintenance run.
 pub const MAINTAIN_LAST_SCHEMA: &str = "suds.maintain-last/v1";
+
+/// Schema tag of the record of the last maintenance attempt that failed before it held the lock.
+pub const MAINTAIN_ATTEMPT_SCHEMA: &str = "suds.maintain-attempt/v1";
 
 /// Mode of a bounded maintenance pass recorded in the cursor so observation
 /// progress never causes subsequent reclamation runs to skip checkouts.

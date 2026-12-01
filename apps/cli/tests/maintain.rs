@@ -65,6 +65,12 @@ impl Fixture {
         serde_json::from_str(&text).unwrap()
     }
 
+    /// The record of the last attempt that failed before the maintenance lock.
+    fn last_attempt(&self) -> serde_json::Value {
+        let text = fs::read_to_string(self.state.join("maintain-attempt.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_suds"));
         command
@@ -129,6 +135,7 @@ fn each_run_records_its_report_where_a_scheduler_cannot_discard_it() {
     assert_eq!(record["schema"], "suds.maintain-last/v1");
     assert_eq!(record["partial"], false);
     assert_eq!(record["report"]["outcome"], "complete");
+    assert_eq!(record["report"]["incomplete"], serde_json::json!([]));
     assert!(record["recorded_at"].is_string(), "{record}");
 
     // A root that does not exist makes the run partial whatever the user's privileges, and the observation
@@ -141,6 +148,13 @@ fn each_run_records_its_report_where_a_scheduler_cannot_discard_it() {
     let record = fixture.last_record();
     assert_eq!(record["partial"], true);
     assert_eq!(record["report"], printed);
+    let reasons = record["report"]["incomplete"].as_array().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason["reason"] == "traversal_errors"),
+        "{record}"
+    );
     let errors = record["report"]["errors"].as_array().unwrap();
     assert!(
         errors
@@ -151,30 +165,32 @@ fn each_run_records_its_report_where_a_scheduler_cannot_discard_it() {
 }
 
 #[test]
-fn a_failed_run_records_its_stage_and_no_value_from_its_files() {
+fn a_failed_attempt_records_its_stage_apart_from_the_last_run() {
     let fixture = Fixture::new();
     let complete = fixture.maintain(&[]);
     assert_eq!(complete.status.code(), Some(0), "{complete:?}");
+    let run = fixture.last_record();
 
-    // A setting of the wrong type fails the run at its settings, and the record keeps no part of the rejected value.
+    // A setting of the wrong type fails the attempt at its settings, before the lock. The record of the last run
+    // stays, and the attempt's own record keeps no part of the rejected value.
     fixture.write_settings(r#"{"roots": [], "idle_minutes": "SENTINEL-VALUE-42"}"#);
     let rejected = fixture.maintain(&[]);
     assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
-    let record = fixture.last_record();
-    assert_eq!(record["stage"], "settings");
-    assert!(record.get("report").is_none(), "{record}");
+    assert_eq!(fixture.last_record(), run);
+    let attempt = fixture.last_attempt();
+    assert_eq!(attempt["schema"], "suds.maintain-attempt/v1");
+    assert_eq!(attempt["stage"], "settings");
     assert!(
-        !record.to_string().contains("SENTINEL-VALUE-42"),
-        "{record}"
+        !attempt.to_string().contains("SENTINEL-VALUE-42"),
+        "{attempt}"
     );
 
-    // Settings that name no root fail the run at its maintenance, and that record replaces the previous one.
+    // Settings that name no root fail the attempt before the lock too.
     fixture.write_settings(r#"{"roots": [], "tolerate_unreadable_processes": true}"#);
     let rootless = fixture.maintain(&["--observe"]);
     assert_eq!(rootless.status.code(), Some(2), "{rootless:?}");
-    let record = fixture.last_record();
-    assert_eq!(record["stage"], "maintenance");
-    assert!(record.get("report").is_none(), "{record}");
+    assert_eq!(fixture.last_record(), run);
+    assert_eq!(fixture.last_attempt()["stage"], "roots");
 }
 
 #[test]
@@ -194,4 +210,46 @@ fn an_unwritable_record_and_a_closed_stderr_leave_the_result_as_it_is() {
     assert_eq!(run.status.code(), Some(0), "{run:?}");
     let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
     assert_eq!(report["outcome"], "complete");
+    // The printed report states the failure that the closed stderr could not.
+    assert!(report["record_failure"].is_string(), "{report}");
+}
+
+#[test]
+fn a_run_that_fails_under_the_lock_records_only_its_stage() {
+    let fixture = Fixture::new();
+    // A first root that does not exist fails the run's audit while it holds the lock.
+    fixture.name_roots(&[fixture.root.join("absent")]);
+    let failed = fixture.maintain(&[]);
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    let record = fixture.last_record();
+    assert_eq!(record["schema"], "suds.maintain-last/v1");
+    assert_eq!(record["stage"], "maintenance");
+    assert!(record.get("report").is_none(), "{record}");
+
+    // When Suds cannot write the record either, the message names both failures and the status stays 2.
+    fs::remove_file(fixture.state.join("maintain-last.json")).unwrap();
+    fs::create_dir_all(fixture.state.join("maintain-last.json")).unwrap();
+    let unrecorded = fixture.maintain(&[]);
+    assert_eq!(unrecorded.status.code(), Some(2), "{unrecorded:?}");
+    let stderr = String::from_utf8_lossy(&unrecorded.stderr);
+    assert!(stderr.contains("could not record the run"), "{stderr}");
+    assert!(stderr.contains("absent"), "{stderr}");
+}
+
+#[test]
+fn a_settings_error_that_cannot_be_recorded_keeps_both_failures() {
+    let fixture = Fixture::new();
+    let complete = fixture.maintain(&[]);
+    assert_eq!(complete.status.code(), Some(0), "{complete:?}");
+    let run = fixture.last_record();
+
+    // A directory where the attempt's record belongs makes its write fail.
+    fs::create_dir_all(fixture.state.join("maintain-attempt.json")).unwrap();
+    fixture.write_settings(r#"{"roots": [], "idle_minutes": "not a number"}"#);
+    let rejected = fixture.maintain(&[]);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("settings"), "{stderr}");
+    assert!(stderr.contains("could not record the run"), "{stderr}");
+    assert_eq!(fixture.last_record(), run);
 }

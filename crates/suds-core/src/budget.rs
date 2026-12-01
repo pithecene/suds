@@ -5,7 +5,7 @@
 //! filesystem metadata operations.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,41 @@ pub struct BudgetTracker {
     exhausted: AtomicBool,
     cancelled: AtomicBool,
     draining_workers: AtomicUsize,
+    /// The limit that first stopped the operation, as a `StopCause` code, or 0 while none has. The outcome folds the
+    /// entry limit and the deadline into `exhausted`, and a report must still name the one that held.
+    first_stop: AtomicU8,
+    started: Instant,
+}
+
+/// The limit that stopped a bounded operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    /// The caller, or a global request, cancelled the operation.
+    Cancelled,
+    /// The operation visited its maximum number of entries.
+    EntryLimit,
+    /// The operation reached its deadline.
+    Deadline,
+}
+
+impl StopCause {
+    fn code(self) -> u8 {
+        match self {
+            StopCause::Cancelled => 1,
+            StopCause::EntryLimit => 2,
+            StopCause::Deadline => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<StopCause> {
+        match code {
+            1 => Some(StopCause::Cancelled),
+            2 => Some(StopCause::EntryLimit),
+            3 => Some(StopCause::Deadline),
+            _ => None,
+        }
+    }
 }
 
 /// Snapshot of the budget consumed by a bounded operation.
@@ -155,6 +190,8 @@ impl BudgetTracker {
             exhausted: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             draining_workers: AtomicUsize::new(0),
+            first_stop: AtomicU8::new(0),
+            started: Instant::now(),
         })
     }
 
@@ -182,6 +219,7 @@ impl BudgetTracker {
 
     /// Requests cancellation of this operation.
     pub fn cancel(&self) {
+        self.note_stop(StopCause::Cancelled);
         self.budget.cancel.store(true, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
     }
@@ -192,6 +230,7 @@ impl BudgetTracker {
             || self.cancelled.load(Ordering::Acquire)
             || crate::helper::is_globally_cancelled()
         {
+            self.note_stop(StopCause::Cancelled);
             self.cancelled.store(true, Ordering::Release);
             return Some(ExecutionOutcome::Cancelled);
         }
@@ -203,10 +242,37 @@ impl BudgetTracker {
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            self.note_stop(StopCause::Deadline);
             self.exhausted.store(true, Ordering::Release);
             return Some(ExecutionOutcome::Exhausted);
         }
         None
+    }
+
+    /// Keeps the first cause alone. Each limit that this tracker enforces notes its cause before it sets the flag that
+    /// stops work, so no reader sees a stop without its cause. A helper runner notes the stop that refused its launch.
+    /// A caller's cancellation sets its flag first, and the first check that denies work notes it.
+    pub fn note_stop(&self, cause: StopCause) {
+        let _ =
+            self.first_stop
+                .compare_exchange(0, cause.code(), Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The limit that first stopped the operation, or `None` while none has.
+    pub fn stop_cause(&self) -> Option<StopCause> {
+        StopCause::from_code(self.first_stop.load(Ordering::Acquire))
+    }
+
+    /// The time since the tracker began.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// The time that the deadline left the operation when the tracker began, or `None` without a deadline.
+    pub fn time_allowed(&self) -> Option<Duration> {
+        self.budget
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(self.started))
     }
 
     /// Whether the operation must admit no additional work.
@@ -225,6 +291,7 @@ impl BudgetTracker {
             && next > limit
         {
             self.entries_visited.fetch_sub(1, Ordering::AcqRel);
+            self.note_stop(StopCause::EntryLimit);
             self.exhausted.store(true, Ordering::Release);
             return false;
         }

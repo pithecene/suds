@@ -19,7 +19,7 @@ const FUTURE_NOW: i64 = 2_000_000_000;
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// A workspace of three Cargo repositories, each with a build directory of known files. Each repository starts
-/// from an empty Git template, so no hook that a Git installation ships changes the number of entries.
+/// with Git's templates turned off, so no hook that a Git installation ships changes the number of entries.
 struct Workspace {
     _dir: TempDir,
     root: PathBuf,
@@ -34,11 +34,9 @@ impl Workspace {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let base = fs::canonicalize(dir.path()).unwrap();
-        let template = base.join("empty-template");
-        fs::create_dir_all(&template).unwrap();
         let root = base.join("workspace");
         for name in ["repo-a", "repo-b", "repo-c"] {
-            create_repository(&root.join(name), &template);
+            create_repository(&root.join(name));
         }
         Workspace {
             directories: Directories {
@@ -134,10 +132,10 @@ impl Workspace {
     }
 }
 
-fn create_repository(repo: &Path, template: &Path) {
+fn create_repository(repo: &Path) {
     fs::create_dir_all(repo).unwrap();
-    let template = format!("--template={}", template.display());
-    git(repo, &["init", "-q", "-b", "main", &template]);
+    // An empty template copies no hook, whatever the Git installation ships.
+    git(repo, &["init", "-q", "-b", "main", "--template="]);
     git(repo, &["config", "user.email", "test@example.com"]);
     git(repo, &["config", "user.name", "Test"]);
     fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();

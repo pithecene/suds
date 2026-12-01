@@ -1,11 +1,8 @@
 #!/bin/sh
 #
-# Builds the archive of one platform's release of Suds, as the release and its
-# rehearsal pack it: the command-line program, the license and the readme, and
-# on Linux the desktop application with its installer, desktop entry, and icon.
-# The program must state the version, so a manifest that names another version
-# fails before anything packs. The archive and its SHA-256 land in the output
-# directory.
+# Builds one platform's release archive of Suds and its SHA-256: the program,
+# the license, the readme, and on Linux the desktop application. A program
+# that states another version fails before anything packs.
 #
 # Usage: archive.sh <version> <platform> <output-directory>
 # Exit status: 0 when packed, 1 for a failed build or another version, 2 for misuse.
@@ -29,7 +26,12 @@ if [ "$stated" != "suds $version" ]; then
     exit 1
 fi
 
-root="$(mktemp -d)"
+# The archive's root is an ordinary directory inside a private scratch one, so the root keeps an installation's
+# usual mode, and the scratch directory goes when the script ends.
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+root="$scratch/suds"
+mkdir -m 0755 "$root"
 mkdir -p "$root/bin" "$output"
 cp target/release/suds "$root/bin/suds"
 cp LICENSE README.md "$root/"

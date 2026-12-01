@@ -1,25 +1,28 @@
 #!/bin/sh
 #
-# Runs the command that a release archive of Suds packs, as a person who
-# downloads it runs it: unpacked into an empty directory, without the runner's
-# environment, from an empty home. The program must state the release's
-# version and print its help. A Linux archive must also hold the desktop
-# application as an executable file.
+# Unpacks a release archive of Suds and runs its program without the runner's
+# environment: it must state the version and print its help. With `desktop`,
+# the archive must hold an executable desktop application too.
 #
-# Usage: archive-smoke.sh <archive> <version>
+# Usage: archive-smoke.sh <archive> <version> [desktop]
 # Exit status: 0 when the command runs, 1 when it does not, 2 for misuse.
 
 set -eu
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: archive-smoke.sh <archive> <version>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && [ "$3" != desktop ]; }; then
+    echo "usage: archive-smoke.sh <archive> <version> [desktop]" >&2
     exit 2
 fi
 
 archive="$1"
 version="$2"
-unpacked="$(mktemp -d)"
-home="$(mktemp -d)"
+desktop="${3:-}"
+# The unpacked tree and the empty home go when the script ends.
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+unpacked="$scratch/unpacked"
+home="$scratch/home"
+mkdir "$unpacked" "$home"
 tar -xzf "$archive" -C "$unpacked"
 
 # A file without the execute permission installs a command that no person can run.
@@ -33,7 +36,7 @@ if [ "$stated" != "suds $version" ]; then
     exit 1
 fi
 env -i HOME="$home" PATH=/usr/bin:/bin "$unpacked/bin/suds" --help > /dev/null
-if [ "$(uname -s)" = Linux ] && { [ ! -f "$unpacked/bin/suds-desktop" ] || [ ! -x "$unpacked/bin/suds-desktop" ]; }; then
+if [ "$desktop" = desktop ] && { [ ! -f "$unpacked/bin/suds-desktop" ] || [ ! -x "$unpacked/bin/suds-desktop" ]; }; then
     echo "archive-smoke.sh: $archive holds no executable desktop application at bin/suds-desktop" >&2
     exit 1
 fi

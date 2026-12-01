@@ -58,8 +58,8 @@ jobs:
       # The release refuses a version below a released one, so the rehearsal does too.
       - name: 🔢 Refuse a Version Below a Release
         run: |-
-          git fetch --quiet --force --tags origin
-          newest="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          # The remote's tag names, read without a fetch, so the tag that the check recorded stays as it was.
+          newest="$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "v${VERSION}" | sort -V | tail -n 1)" != "v${VERSION}" ]; then
             echo "${VERSION} is lower than the released ${newest}" >&2
             exit 1
@@ -76,28 +76,13 @@ jobs:
           printf '%s\n' "$NOTES" > "$RUNNER_TEMP/release-notes.md"
           release-gate notes --changelog CHANGELOG.md --version "${VERSION}" "$RUNNER_TEMP/release-notes.md"
 
+  # CI's own checks run at the release's commit, every platform's included, without the shared caches.
   verify:
-    name: ✅ Verify (${{ matrix.os }})
+    name: ✅ Verify
     needs: [release_check]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - name: 📥 Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: 🧰 Mise
-        uses: jdx/mise-action@v4
-        with:
-          cache: false
-
-      - name: ✅ Check
-        run: task check
+    uses: ./.github/workflows/ci.yml
+    with:
+      cache: false
 
   archives:
     name: 📦 Archive (${{ matrix.platform }})
@@ -137,4 +122,7 @@ jobs:
       - name: 🧪 Run the Archive's Command
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-$VERSION-$PLATFORM.tar.gz" "$VERSION"
+        run: |-
+          # A Linux archive holds the desktop application too.
+          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set --; fi
+          sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-$VERSION-$PLATFORM.tar.gz" "$VERSION" "$@"

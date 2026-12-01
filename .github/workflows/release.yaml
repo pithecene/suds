@@ -93,8 +93,8 @@ jobs:
       # it, as `bosun release` does before it tags. The remote's tags decide, since this checkout fetched none.
       - name: 🔢 Refuse a Version Below a Release
         run: |-
-          git fetch --quiet --force --tags origin
-          newest="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          # The remote's tag names, read without a fetch, so the tag that the check recorded stays as it was.
+          newest="$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
             echo "${TAG} is lower than the released ${newest}" >&2
             exit 1
@@ -119,31 +119,13 @@ jobs:
           path: release-notes.md
           if-no-files-found: error
 
+  # CI's own checks run at the release's commit, every platform's included, without the shared caches.
   verify:
-    name: ✅ Verify (${{ matrix.os }})
+    name: ✅ Verify
     needs: [release_check]
-    strategy:
-      # Each platform's result separates a platform defect from a general one.
-      fail-fast: false
-      matrix:
-        os: [macos-26, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - name: 📥 Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      # A release run reads and writes no shared cache, so no other run can
-      # change what it builds.
-      - name: 🧰 Mise
-        uses: jdx/mise-action@v4
-        with:
-          cache: false
-
-      - name: ✅ Check
-        run: task check
+    uses: ./.github/workflows/ci.yml
+    with:
+      cache: false
 
   archives:
     name: 📦 Archive (${{ matrix.platform }})
@@ -186,7 +168,10 @@ jobs:
       - name: 🧪 Run the Archive's Command
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-$PLATFORM.tar.gz" "${TAG#v}"
+        run: |-
+          # A Linux archive holds the desktop application too.
+          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set --; fi
+          sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-$PLATFORM.tar.gz" "${TAG#v}" "$@"
 
       - name: 📤 Upload the Archive
         uses: actions/upload-artifact@v7
@@ -242,6 +227,14 @@ jobs:
           current="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq .object.sha)"
           if [ "$current" != "$CHECKED_TAG_OBJECT" ]; then
             echo "${TAG} names ${current}, and the run checked ${CHECKED_TAG_OBJECT}" >&2
+            exit 1
+          fi
+          # A higher version can be tagged while this run waits, and a retried job skips the check that passed, so the
+          # order holds again against the tags that the remote holds now.
+          newest="$(gh api "repos/${GH_REPO}/git/matching-refs/tags/v" --paginate --jq '.[].ref' |
+            sed 's|^refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            echo "${TAG} is lower than the released ${newest}, so the run publishes nothing" >&2
             exit 1
           fi
           gh release create "$TAG" --verify-tag --title "$TAG" \

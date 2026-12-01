@@ -5,12 +5,21 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release and its rehearsal run these checks themselves, without a shared cache, so no other run can change what
+  # they build.
+  workflow_call:
+    inputs:
+      cache:
+        description: Whether the run reads and writes the shared caches
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # A calling workflow's name joins the group, so a release's checks never cancel a branch's own CI run.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -44,8 +53,11 @@ jobs:
 
       - name: 🧰 Mise
         uses: jdx/mise-action@v4
+        with:
+          cache: ${{ inputs.cache != false }}
 
       - name: 📦 Cargo Cache
+        if: inputs.cache != false
         uses: actions/cache@v6
         with:
           path: |

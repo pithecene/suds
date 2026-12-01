@@ -105,6 +105,7 @@ the review, and the record names the new commit.
   - Scope: Documentation alone. The decision settles the identity of the measurement state. It sets the maximum age of a measurement, the recovery gap, the admission of an unknown or stale reading, whether an estimated provider can raise `hard`, and the projection for an older consumer. It chooses the unit partitioning, the storage and its transactions, and the resource envelope from the baseline, and states the upgrade and the rollback.
   - Acceptance: The owner approves the decision and records an independent review of this design or a waiver of one. The decision invents no numeric default, reviews each invariant against the code and against Bosun's consumer contract, and names its open questions with their owners. It rejects a restart on churn, a scalar subtraction, a silent clone overcount, and a single-pass recovery as the default.
   - Rationale: Each later task changes what a reading means to Bosun, and the owner sets that meaning.
+  - PR: #195
 - [ ] **observation-contract**: Ownership of a requested observation (F01)
   - After: contract
   - Outcome: The contract states that Suds owns each observation that a client requests: the identity of the measurement state, its lock, the coalescing of requests, and their durable backoff. It separates the freshness of a publication, when Suds produced the reading, from the freshness of its measurement, the age of the reading's evidence.

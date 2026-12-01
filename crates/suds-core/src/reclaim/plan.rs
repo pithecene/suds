@@ -690,15 +690,11 @@ impl Judge<'_> {
         if reasons.settled() || self.registry.is_err() {
             return;
         }
-        // The check of the checkout's identity reads its `.git` pointer alone, so it answers beside a missing release.
-        let commit = self.landed(path);
-        if commit.is_none() {
+        let Some(commit) = self.landed(path) else {
             evidence.push(format!("no client reported {} as landed", path.display()));
             reasons.note(Some(Kept::NoLandedRelease), evidence);
-            if reasons.settled() {
-                return;
-            }
-        }
+            return;
+        };
         if repository.is_none()
             || development::linked_repository(path, &path.join(".git")).as_deref() != repository
         {
@@ -709,9 +705,6 @@ impl Judge<'_> {
             reasons.note(Some(Kept::Unverified), evidence);
             return;
         }
-        let Some(commit) = commit else {
-            return;
-        };
         self.landed_contents(path, commit, reasons, evidence);
         reasons.check_git(evidence, |evidence| self.clean_for_removal(path, evidence));
     }

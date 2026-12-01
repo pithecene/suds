@@ -1,0 +1,163 @@
+---
+plan: reconciled-measurement
+---
+# Reconciled Measurement
+
+A multi-slice run of `suds maintain` keeps one accumulated total in its
+cursor. A later slice adds its own bytes to that total and never measures
+again a checkout that an earlier slice completed, so a checkout that leaves
+the disk between two slices stays charged
+(`crates/suds-core/src/maintain.rs`, `accumulated_usage_bytes`). A
+regression test on a fixture of twelve repositories reads 540,672 bytes
+where 360,448 remain. During the incident of 30 November 2026 maintenance
+runs reported complete readings of 625.3 and 530.2 GiB, and a later fresh
+inspection reported about 392.5 GiB. Those readings came at different times,
+so they corroborate the defect without measuring its share of the incident.
+
+This plan replaces the scalar total with an inventory of measurement units.
+Each unit's raw allocation stays replaceable on its own, and deduplication
+follows from membership rather than from the unit that a scan reached first.
+Physical capacity, the quality of the arena's accounting, and the pressure
+policy stay separate. The tasks follow the owner's engineering handoff
+"Reconciled storage measurement" of 30 November 2026, whose baseline is
+c59c6d6. Its ticket names appear in parentheses. The handoff stays with the
+owner, so this plan carries the invariants and the test matrix that the
+tasks need. Two other plans hold the work that delivers apart from this
+stack: [maintenance-operations](maintenance-operations.md) and
+[linux-filesystem-lab](linux-filesystem-lab.md).
+
+## Gate
+
+The task **baseline** starts now. No task redesigns production code until
+the owner records the decision of **contract**, with an independent review
+of this design or a waiver of one. The handoff's execution protocol holds
+over the stack: one pull request carries one task, and no task starts before
+each task in its After line merges.
+
+## Invariants
+
+Each pull request names the invariants that it covers.
+
+- **I01 Order independence**: a quiescent scope gives one aggregate for every scan order and slice partition.
+- **I02 Idempotence**: a replayed unit commit adds no bytes and no membership.
+- **I03 Local replacement**: a unit's new contributions replace its old ones atomically, and an absence removes only the confirmed unit.
+- **I04 Membership**: shared allocation leaves the aggregate only with its last measured reference. No scalar subtraction stands in for it.
+- **I05 Coverage**: every included category carries an explicit status, and overlap, aliases, and nested scopes count once.
+- **I06 Freshness**: a publication time never stands for the age of the observations beneath it, and a dirty or unknown fact never qualifies.
+- **I07 Durability**: after a cancellation or a restart, the committed generation and its membership agree, and no stale delta replays.
+- **I08 Scope integrity**: resolution stays relative to a descriptor, follows no link and crosses no mount by accident, and verifies identity at observation and at commit.
+- **I09 Errors**: confirmed absence, replacement, permission, I/O, an unsupported capability, and a budget stop stay distinct, and no error reads as zero.
+- **I10 Bounded work**: discovery, probes, extent pages, index builds, persistence, and helpers each run under a resource bound and a cancellation bound.
+- **I11 Progress**: unrelated churn resets no useful work, a finite stable workload converges under a sufficient budget, and an oversized unit advances or names its obstruction.
+- **I12 Pressure**: only evidence that the policy qualifies changes the level, and the physical signal and the arena signal stay separately observable.
+- **I13 Authority**: no inventory, estimate, or notification authorizes a deletion, and each removal keeps its verification at execution.
+- **I14 Portability**: each platform's provider keeps the same semantics and reports an unsupported or degraded capability explicitly.
+
+## Test Matrix
+
+| Scenario | Expected observation |
+| :--- | :--- |
+| Stable scope, replay, reorder | The same qualified method and totals on a quiescent scope, and an idempotent replay |
+| Removal of the first or the last clone | A shared contribution stays while a measured reference holds it and leaves after the last one |
+| Partial overlap, clone divergence | The correct union where the provider maps extents, and an honest degraded result elsewhere |
+| Rewrite or rename of a hard link | One object counted, and a conflicting stale observation refreshed or unqualified |
+| Path reuse, nested truncation or growth | The old unit invalidated, and a surviving unit refreshed although its root's modification time stays the same |
+| New unit, store, or disk image of a virtual machine | Discovered and reconciled, with every category represented |
+| Scope, bind mount, link race | No traversal outside the scope, an explicit invalidation or exclusion, and identity checked on the descriptor |
+| `EACCES`, `EIO`, unsupported capability | A distinct status, with no false zero and no clean completion |
+| Cancellation, crash, replay | No partial unit committed, a consistent restart, and the publication derived again |
+| Repeated churn, oversized unit | Unrelated units progress, and a bounded continuation or a named obstruction |
+| Pressure with missing facts | No unsupported rise or release, while a fresh physical `hard` still shows |
+| Wake, clock jump, duplicate read | No manufactured recovery evidence, and distinct eligible readings required |
+| Upgrade from the scalar cursor, rollback, mixed versions | No imported stale total and no unsafe `normal` projection |
+| Reclamation of shared allocation | A dirty marker and fresh verification, with no deletion authority from accounting |
+| ext4, XFS, and Btrfs on Linux, and APFS | Fixtures on each real filesystem, with each limit recorded and no silent skip |
+
+Pure algebra and policy take unit tests, and controlled slice and mutation
+boundaries take deterministic fixtures. An independent reference calculation
+checks each normalized contribution, and each provider's behavior needs a
+real filesystem. A fresh inspection serves as a parity check and never as the
+only oracle. Logical timing tests inject a clock and budget hooks and never
+sleep.
+
+## Evidence
+
+Every task's pull request adds the file `records/evidence/<plan>/<task>.md`,
+its checkpoint record. That record names the task and its
+dependent pull requests, the base commit, the commit on which the checks
+ran, the scope and its non-goals, and the invariants that the change
+covers. Each acceptance criterion maps to a test, and each command that ran
+appears with its exit status. The record also states the system, the
+filesystem, the kernel, each skipped capability, the measured cost, each
+unresolved review finding, the rollback, and the next task. A commit that
+holds only the record may follow the commit that it names. A substantive
+change to any deliverable, a decision as much as code, reruns the checks and
+the review, and the record names the new commit.
+
+## Tasks
+
+- [ ] **baseline**: Regression and baseline of a multi-slice run (S01)
+  - Outcome: An ignored test reproduces the stale total with its instructions to run, and a report measures a run's costs on small and large synthetic trees and on a real host.
+  - Scope: Tests and diagnostics alone, with no runtime fix. The test interrupts a run after a known completed unit through a control that no Git template's size can shift, and default CI stays green.
+  - Acceptance: Tests cover a deletion, a path replacement, and two successive partial runs on macOS, and on Linux where a host exists. They check the exact bytes removed on a simple fixture. The report records each partial run's reason, the helper launches, the entries, and the extent pages. It also records the processor and wall time, the peak resident memory, and the persisted bytes, with the commands, the raw artifacts, and the commit. It skips no capability without a record.
+  - Rationale: The contract chooses its envelope from measured costs, and a repair needs a failing test.
+- [ ] **contract**: Decision on reconciled measurement (S00)
+  - After: baseline
+  - Outcome: A decision in `docs/decisions/` records the current behavior, the invariants, the effective scope, each metric's meaning, the quality states, the pressure policy, and the compatibility of each consumer, with the owner's approval.
+  - Scope: Documentation alone. The decision sets the maximum age of a measurement, the recovery gap, the admission of an unknown or stale reading, whether an estimated provider can raise `hard`, and the projection for an older consumer. It chooses the unit partitioning, the storage and its transactions, and the resource envelope from the baseline, and states the upgrade and the rollback.
+  - Acceptance: The owner approves the decision and records an independent review of this design or a waiver of one. The decision invents no numeric default, reviews each invariant against the code and against Bosun's consumer contract, and names its open questions with their owners. It rejects a restart on churn, a scalar subtraction, a silent clone overcount, and a single-pass recovery as the default.
+  - Rationale: Each later task changes what a reading means to Bosun, and the owner sets that meaning.
+- [ ] **oracle**: Pure reversible accounting oracle (S02a)
+  - After: contract
+  - Outcome: A pure model inserts, replaces, and removes normalized unit contributions and recomputes the aggregate from them.
+  - Scope: No filesystem and no pressure. The model uses checked arithmetic, deduplicates hard-linked objects by qualified identity, unions overlapping ranges, and keeps unknown allocation apart from exclusive allocation. It keeps no persistent index and charges no first owner.
+  - Acceptance: Tests check every small interval exhaustively, permute operations, and compare seeded random operations against an independent simple oracle, with overflowing and malformed inputs.
+  - Rationale: The incremental index of a later task needs an oracle that a reviewer can verify by reading.
+- [ ] **contributions**: Capture of allocation before its discount (S02b)
+  - After: oracle
+  - Outcome: The scanners record each unit's raw contributions beside the current output, which stays unchanged.
+  - Scope: `scan.rs`, `clones.rs`, `bulk_macos.rs`, and the development scanners. The capture keeps a repeated reference that the current aggregate charges at zero, exposes each provider's limits, revalidates identity on the opened descriptor, and budgets extent paging. It changes no pressure.
+  - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. On a quiet fixture the shadow aggregate matches the current one. The record measures the memory, the disk, and the aggregation time.
+  - Rationale: The durable format records what the providers capture, so the provider model comes first.
+- [ ] **inventory**: Versioned durable inventory (S03)
+  - After: contributions
+  - Outcome: Suds commits unit facts, membership, and pending work together in a versioned inventory with a monotonic generation and a scope fingerprint.
+  - Scope: The state module and an internal store, through the existing staged-file pattern unless evidence and the owner's approval admit another. The inventory rejects the cursor's scalar total and migrates by fresh discovery, and it keeps the held pressure with an explicit stale quality. It bounds serialization, loading, cleanup, and its own size.
+  - Acceptance: Fault injection before and after each write, sync, rename, generation commit, and pressure publication leaves the last complete read intact and replays no stale pressure. Tests cover duplicate replay, corruption, an incompatible scope, and a rollback. No production path reads the inventory yet.
+  - Rationale: A crash between a commit and a publication must leave a generation from which Suds can derive the reading again.
+- [ ] **discovery**: Membership discovery and safe validation (S04a)
+  - After: inventory
+  - Outcome: Suds discovers roots, checkouts, stores, toolchains, machines, and unclassified contents apart from any refresh of their measurement.
+  - Scope: Resolution relative to a descriptor that follows no link. It separates a missing or replaced entry from an error, and it refuses an unapproved mount or an ancestor link during a race. Keys stay stable within the scope, and overlapping roots and stores follow one ownership policy. An invalidation persists before the next authoritative publication.
+  - Acceptance: Tests replace a path with an unrelated directory and rename a checkout across roots. They also cover an ancestor link, a bind mount, a missing root, a permission error, a path that is not valid UTF-8, and a new nested checkout. No test traverses outside the scope.
+  - Rationale: A unit leaves the inventory only on proof of its absence, so discovery must separate absence from every error.
+- [ ] **refresh**: Refresh queue, fairness, and integration (S04b)
+  - After: discovery
+  - Outcome: Independently replaceable unit records replace the pass-local scalar progress, under the existing budget and the existing bound on helpers.
+  - Scope: The queue schedules discovery and the oldest or dirty refresh fairly, continues an oversized unit within a bound, and charges every probe, helper, extent page, and persistence step. A reclamation invalidates its units, or commits a durable dirty marker, before it mutates anything.
+  - Acceptance: Tests cover a nested truncation and growth, a large disk image of a virtual machine, repeated unrelated churn, and a small budget. They also cover cancellation in every phase, the reclamation of a shared cache, and interactive and scheduled runs whose environments differ. Each result after quiescence matches the reference. The baseline's test of a deleted checkout runs by default, without `#[ignore]`, and expects the bytes that remain.
+  - Rationale: Churn on the workstation never stops, so useful work must survive it, and default CI must catch a return of the stale total.
+- [ ] **pressure-evidence**: Versioned pressure evidence (S05a)
+  - After: refresh
+  - Outcome: The pressure reading carries its measurement window, its oldest observation, its last qualified reading, its generation, its scope, its quality, and its reasons, under the policy that the contract approves.
+  - Scope: An internal or additive contract. Suds reads each relevant volume's capacity without waiting for a complete arena. A fresh physical `hard` raises the level alone, and an unknown reading never maps to `normal`. The thresholds and the public contract keep their meaning unless an explicit version changes it.
+  - Acceptance: Tests with an injected clock cover a rise, a recovery, a dirty or unknown fact, a fresh physical `hard`, and the replay of one generation. They also cover backward time, sleep and boot, a mount change, a ceiling change, missing telemetry, and a capacity of zero.
+  - Rationale: A reading must never rest on a stale sum, and a fresh physical reading must still raise the level.
+- [ ] **consumers**: Compatibility of Suds' own readers (S05b)
+  - After: pressure-evidence
+  - Outcome: Both desktop windows and every reader in Suds read the new evidence, and every pairing of old and new readers and writers stays safe.
+  - Scope: Suds alone, with no unrelated change to a window. No upgrade clears a held `hard`, and no stale reading appears newly fresh. A window's read never triggers a reclamation and never overwrites authoritative state without the lock. Bosun's reader changes in a pull request of pithecene/bosun, which this task's record names.
+  - Acceptance: Fixture tests and contract snapshots cover each pairing of old and new readers and writers, missing and malformed fields, and a rollback. Bosun's pull request carries tests of its admission decision and its wait reason for a stale, an unknown, and a held `hard` reading under the approved policy. Suds' new writer stays disabled until that pull request merges with the owner's approval, and the record names its merge commit.
+  - Rationale: Bosun admits work on the reading, so a change in its meaning needs both repositories.
+- [ ] **recovery-cadence**: Bounded maintenance after recovery (O02)
+  - After: pressure-evidence
+  - Outcome: A proposal, with tests, bounds a maintenance run that follows a recovery of pressure.
+  - Scope: The proposal holds the maintenance lock, a backoff, a maximum duty cycle, and the handling of a wake, under the policy that the contract approves. It spawns no unbounded retry loop, and the standing approval of unattended reclamation keeps its terms.
+  - Acceptance: Tests drive mocked scheduler commands through a timer, a wake, a pause through `suds maintain --pause`, and a backoff. A real disposable canary runs only with the owner's approval.
+  - Rationale: A scheduled interval sets the only cadence today, so a recovered arena waits for the next interval.
+- [ ] **qualification**: Integration and qualification (S06)
+  - After: consumers
+  - Outcome: The release candidate passes the test matrix on macOS with APFS and on Linux, and a canary observes it beside the current inspection.
+  - Scope: A fixture of 664 retired worktrees, or a documented scaled equivalent with a real canary, and the costs measured against the baseline. The Linux results come from the laboratory of [linux-filesystem-lab](linux-filesystem-lab.md), whose task **linux-lab** must merge first. The scheduler under test is the one that the release installs. A recovery cadence counts only once an approved implementation of it has merged. The canary observes before it reclaims anything. No tag and no deployment happen without the owner's approval.
+  - Acceptance: Totals stay stable after quiescence and recover under the policy. APFS fixtures cover real clone groups with divergence and the accounting of resource forks and residual bytes, and record each unsupported or approximate case. Tests cover mutation, crash, churn, pressure, the scheduled run, and each consumer, and the record names each unsupported test.
+  - Rationale: The defect appeared at scale on a real workstation, and only a real workstation qualifies its repair.

@@ -10,9 +10,6 @@ the disk between two slices stays charged
 (`crates/suds-core/src/maintain.rs`, `accumulated_usage_bytes`). A
 regression test on a fixture of three repositories, with twelve object files
 in each `target/debug` directory, reads 540,672 bytes where 360,448 remain.
-During the incident of 30 November 2026 maintenance runs reported complete readings of 625.3 and 530.2 GiB, and a later fresh
-inspection reported about 392.5 GiB. Those readings came at different times,
-so they corroborate the defect without measuring its share of the incident.
 
 This plan replaces the scalar total with an inventory of measurement units.
 Each unit's raw allocation stays replaceable on its own, and deduplication
@@ -82,15 +79,15 @@ sleep.
 
 ## Evidence
 
-Every task's pull request adds the file `records/evidence/<plan>/<task>.md`,
-its checkpoint record. That record names the task and its
-dependent pull requests, the base commit, the commit on which the checks
+Every task keeps a checkpoint record outside the repository, since the
+record describes the workstation that ran its checks and `records/` holds
+normative documents alone. That record names the task and its dependent pull
+requests, the base commit, the commit on which the checks
 ran, the scope and its non-goals, and the invariants that the change
 covers. Each acceptance criterion maps to a test, and each command that ran
 appears with its exit status. The record also states the system, the
 filesystem, the kernel, each skipped capability, the measured cost, each
-unresolved review finding, the rollback, and the next task. A commit that
-holds only the record may follow the commit that it names. A substantive
+unresolved review finding, the rollback, and the next task. A substantive
 change to any deliverable, a decision as much as code, reruns the checks and
 the review, and the record names the new commit.
 
@@ -158,6 +155,6 @@ the review, and the record names the new commit.
 - [ ] **qualification**: Integration and qualification (S06)
   - After: consumers
   - Outcome: The release candidate passes the test matrix on macOS with APFS and on Linux, and a canary observes it beside the current inspection.
-  - Scope: A fixture of 664 retired worktrees, or a documented scaled equivalent with a real canary, and the costs measured against the baseline. The Linux results come from the laboratory of [linux-filesystem-lab](linux-filesystem-lab.md), whose task **linux-lab** must merge first. The scheduler under test is the one that the release installs. A recovery cadence counts only once an approved implementation of it has merged. The canary observes before it reclaims anything. No tag and no deployment happen without the owner's approval.
+  - Scope: A fixture that retires several hundred worktrees between slices, or a documented scaled equivalent with a real canary, and the costs measured against the baseline. The Linux results come from the laboratory of [linux-filesystem-lab](linux-filesystem-lab.md), whose task **linux-lab** must merge first. The scheduler under test is the one that the release installs. A recovery cadence counts only once an approved implementation of it has merged. The canary observes before it reclaims anything. No tag and no deployment happen without the owner's approval.
   - Acceptance: Totals stay stable after quiescence and recover under the policy. APFS fixtures cover real clone groups with divergence and the accounting of resource forks and residual bytes, and record each unsupported or approximate case. Tests cover mutation, crash, churn, pressure, the scheduled run, and each consumer, and the record names each unsupported test.
   - Rationale: The defect appeared at scale on a real workstation, and only a real workstation qualifies its repair.

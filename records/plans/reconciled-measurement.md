@@ -135,7 +135,7 @@ the review, and the record names the new commit.
   - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. On a quiet fixture the shadow aggregate matches the current one. The record measures the memory, the disk, and the aggregation time.
   - Rationale: The durable format records what the providers capture, so the provider model comes first.
 - [ ] **inventory**: Versioned durable inventory (S03)
-  - After: contributions
+  - After: contributions, observation-contract
   - Outcome: Suds commits unit facts, membership, and pending work together in a versioned inventory with a monotonic generation and a scope fingerprint.
   - Scope: The state module and an internal store, through the existing staged-file pattern unless evidence and the owner's approval admit another. The inventory rejects the cursor's scalar total and migrates by fresh discovery, and it keeps the held pressure with an explicit stale quality. It bounds serialization, loading, cleanup, and its own size.
   - Acceptance: Fault injection before and after each write, sync, rename, generation commit, and pressure publication leaves the last complete read intact and replays no stale pressure. Tests cover duplicate replay, corruption, an incompatible scope, and a rollback. No production path reads the inventory yet.

@@ -4,11 +4,14 @@ plan: store-trims
 # Store Trims
 
 A workstation can stay at `hard` pressure while its disk holds ample free
-space, because a store's trim cannot bring the store within its budget. Two
-gaps cause it. The shim that mise writes refuses to run a program that only
-a project pins, so the scheduled trim of such a store never starts (#200).
-Conan's trim keeps every package, so its store stays beyond its budget even
-when a later revision supersedes much of what it holds (#199).
+space, because a store's trim cannot bring the store within its budget. Three
+gaps cause it. The scheduled maintenance skips the trim of every store whose
+program runs outside Suds, since no bound held such a program, so only
+Suds' own eviction of Go's cache runs. The shim that mise writes refuses to
+run a program that only a project pins, so even an attempted trim of such a
+store fails (#200). Conan's trim keeps every package, so its store stays
+beyond its budget even when a later revision supersedes much of what it
+holds (#199).
 
 The tasks follow the escalation of 1 December 2026, and each issue's number
 appears in its task. The units of a schedule that an earlier release placed
@@ -17,16 +20,18 @@ and writes the units again. This plan does not take that work.
 
 ## Gate
 
-The task **pinned-programs** starts once the owner merges this plan, and
-each later task starts after the task that its `After` names. Each trim stays
-the store's own program's, as AGENTS.md requires.
+The task **bounded-trims** starts once the owner merges this plan, and each
+later task starts after the task that its `After` names. Each trim stays the
+store's own program's, as AGENTS.md requires.
 
 The task **conan-revisions** removes a superseded package revision under the
 standing approval. Conan resolves the latest binary of each package by
-default, so no ordinary build reads a superseded one. A command that names a
-superseded revision in full, such as `conan cache path` or `conan upload` of
-that revision, finds it gone afterwards. The owner's merge of this plan
-accepts that loss for the unattended trim.
+default, so a new resolution reads no superseded one. Two kinds of use lose
+it. A command that names a superseded revision in full, such as `conan cache
+path` or `conan upload` of that revision, finds it gone. A build that Conan
+configured before the removal, such as one whose `CMakeDeps` files name the
+old package's folder, needs a new `conan install` and a new configuration.
+The owner's merge of this plan accepts both losses for the unattended trim.
 
 ## Open Decision
 
@@ -42,10 +47,16 @@ revision met, since Conan reports no last use.
 
 ## Tasks
 
+- [ ] **bounded-trims**: Store trims within the bounds of maintenance
+  - Outcome: The scheduled maintenance runs the trim of each store whose program runs outside Suds, within the run's deadline, its cancellation, and its budget of launches, and it records each trim's outcome.
+  - Scope: `maintain.rs` and the store trims of `stores.rs`. Each trim's program runs through the bounded helper runner that maintenance gives Git, so a trim that outlasts the deadline or meets a cancellation stops, and its record says so. `suds stores --apply` keeps its behavior.
+  - Acceptance: Tests drive `suds maintain` with stand-in programs and show a trim that runs, a trim that outlasts the deadline, a cancelled trim, and a trim that the budget of launches refuses. The safeguard tests in `tests/bounded_helpers.rs` keep passing, with each trim now bounded rather than skipped.
+  - Rationale: Maintenance skips each such trim today because nothing bounded its program, so no scheduled run trims pnpm, ccache, mise, Conan, uv, pip, npm, or Docker.
 - [ ] **pinned-programs**: A store's program that only a project pins (#200)
+  - After: bounded-trims
   - Outcome: The scheduled maintenance runs the trim of a store whose program mise installed and only a project pins, such as Conan.
-  - Scope: The resolution of each store's program in `stores.rs`. When the shim names no version outside a project, Suds runs the program from its installation's own path, never through `mise exec`, which can install a missing tool. A sole installed version runs. With several, Suds runs the newest installed version that handles the layout of the measured store, and it refuses with a stated reason when no installed version handles it. The run's record names the program that ran. A program that mise did not install keeps its resolution.
-  - Acceptance: Tests cover a shim that refuses outside a project, a sole installed version, and two installed versions against the measured layout. Further tests cover an installation that disappears after resolution, which then installs nothing, a program that no version manager installed, and an absent mise. The stores guide drops its limitation.
+  - Scope: The resolution of each store's program in `stores.rs`. When the shim names no version outside a project, Suds runs the program from its installation's own path, never through `mise exec`, which can install a missing tool. Among one installation or several, Suds runs the newest version that handles the layout of the measured store. It refuses with a stated reason when no installed version handles that layout. A program that starts a runtime through the search path, such as pnpm's launcher and its Node, runs with an installed runtime's directory first on that path, or Suds refuses without an installation. The run's record names each program that ran. A program that mise did not install keeps its resolution.
+  - Acceptance: Tests cover a shim that refuses outside a project, a sole compatible version, a sole incompatible version, and two versions against the measured layout. Further tests cover a launcher whose runtime only a project pins, an installation that disappears after resolution, which then installs nothing, a program that no version manager installed, and an absent mise. The stores guide drops its limitation.
   - Rationale: A scheduled run starts outside every project, so each trim of such a store fails, and the store grows without a bound.
 - [ ] **trim-report**: A trim that cannot start or cannot reach its budget (#199, #200)
   - After: pinned-programs
@@ -56,6 +67,6 @@ revision met, since Conan reports no last use.
 - [ ] **conan-revisions**: Superseded binaries of a Conan package (#199)
   - After: trim-report
   - Outcome: The trim of `conan.cache` also removes each package revision that a later revision of the same binary supersedes within its recipe revision, through Conan's own `conan remove`.
-  - Scope: The Conan trim in `stores.rs` and the stores guide. The selector names the package-revision position, and the task verifies that position against a fixture of the installed Conan rather than against its help text. The trim runs only when Conan's effective local store is the store that Suds measured, and it refuses when Conan's settings place its packages elsewhere.
-  - Acceptance: Tests use a fixture of Conan's cache that holds one package ID under two recipe revisions. A superseded binary leaves, and the newest binary within each recipe revision stays. Further tests show that a redirected store refuses the trim and that a Conan without the selector runs the earlier trim alone.
+  - Scope: The Conan trim in `stores.rs` and the stores guide. The plan of a trim lists the clean and the removal as two commands, and the journal records the outcome of each. The selector names the package-revision position, and the task verifies that position against a fixture of the installed Conan rather than against its help text. The trim runs only when Conan's effective local store is the store that Suds measured. Each package folder that the removal reaches must lie beneath that store without a symbolic link, checked again before the removal, and the trim refuses otherwise.
+  - Acceptance: Tests use a fixture of Conan's cache. One recipe revision holds two package IDs, one of them in two revisions, and a second recipe revision holds one package ID. Only the older revision of the pair leaves. Further tests show that a redirected store and a linked package folder each refuse the trim and leave the outside directory, and that a Conan without the selector runs the clean alone.
   - Rationale: The current trim keeps every superseded binary, so a few large packages hold the store beyond its budget.

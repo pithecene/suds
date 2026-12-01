@@ -35,6 +35,17 @@ impl Fixture {
         Fixture { _dir: dir, root }
     }
 
+    /// The record of the last maintenance run in the home directory's Suds state.
+    fn last_record(&self) -> serde_json::Value {
+        let state = if cfg!(target_os = "macos") {
+            self.root.join("home/Library/Application Support/Suds")
+        } else {
+            self.root.join("home/.local/state/suds")
+        };
+        let text = fs::read_to_string(state.join("maintain-last.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
     fn maintain(&self, arguments: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_suds"))
             .arg("maintain")
@@ -84,4 +95,32 @@ fn a_paused_run_measures_and_its_status_follows_the_measurement() {
     // Status 1 is a partial result, and status 2 would be an invocation that failed.
     assert_eq!(observed.status.code(), Some(1), "{observed:?}");
     assert_eq!(scheduled.status.code(), Some(1), "{scheduled:?}");
+}
+
+#[test]
+fn each_run_records_its_report_where_a_scheduler_cannot_discard_it() {
+    let fixture = Fixture::new();
+    let complete = fixture.maintain(&[]);
+    assert_eq!(complete.status.code(), Some(0), "{complete:?}");
+    let record = fixture.last_record();
+    assert_eq!(record["schema"], "suds.maintain-last/v1");
+    assert_eq!(record["partial"], false);
+    assert_eq!(record["report"]["outcome"], "complete");
+    assert!(record["recorded_at"].is_string(), "{record}");
+
+    // A directory that the run cannot read makes the run partial, and the record keeps the error that caused it.
+    let closed = fixture.root.join("workspace/project/closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged user reads the directory whatever its mode, and then nothing is partial to compare.
+    let unreadable = fs::read_dir(&closed).is_err();
+    let partial = fixture.maintain(&[]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    if !unreadable {
+        return;
+    }
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    let record = fixture.last_record();
+    assert_eq!(record["partial"], true);
+    assert!(record["report"]["error_count"].as_u64().unwrap() > 0, "{record}");
 }

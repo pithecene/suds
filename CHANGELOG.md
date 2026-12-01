@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **The last maintenance run keeps its report**: each `suds maintain` that measures writes its report to `maintain-last.json` in Suds' state directory, with whether the run ended partial or the failure that stopped it. launchd and systemd discard what a scheduled run prints, so before this change the reason that a scheduled run ended partial was lost.
+
 ## [0.1.11] - 2026-11-30
 
 ### Breaking Changes

@@ -15,7 +15,8 @@ use suds_core::registry::{self, Event, Record};
 use suds_core::roots;
 use suds_core::schedule::{self, Change, InstallPlan, Standing, Unit, UnitFile};
 use suds_core::state::{
-    self, Directories, PAUSE_SCHEMA, PauseState, clear_pause, load_settings, write_pause,
+    self, Directories, MAINTAIN_LAST_SCHEMA, PAUSE_SCHEMA, PauseState, clear_pause, load_settings,
+    write_pause,
 };
 use suds_core::stores::Programs;
 use suds_core::timestamp;
@@ -232,10 +233,17 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
         now: now_seconds(),
         filesystem: pressure::filesystem,
     };
-    let report = if args.observe {
-        maintain::maintain_observe(&settings, &context)?
+    let result = if args.observe {
+        maintain::maintain_observe(&settings, &context)
     } else {
-        maintain::maintain(&settings, &context)?
+        maintain::maintain(&settings, &context)
+    };
+    let report = match result {
+        Ok(report) => report,
+        Err(failure) => {
+            record_last_maintenance(&directories, &serde_json::json!({ "failure": failure }))?;
+            return Err(failure);
+        }
     };
     // A paused run measures, so its outcome and errors decide the status, as for any other run.
     let partial = !report.outcome.is_complete()
@@ -250,7 +258,31 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
             .iter()
             .flat_map(|stores| &stores.trims)
             .any(|trim| trim.failure.is_some());
+    record_last_maintenance(
+        &directories,
+        &serde_json::json!({ "partial": partial, "report": report }),
+    )?;
     ran(emit(args.format, &report, write_maintenance), partial)
+}
+
+/// Records the outcome of one maintenance run in Suds' state. launchd and
+/// systemd discard what a scheduled run prints, so without this record a
+/// partial run's reason is lost.
+fn record_last_maintenance(
+    directories: &Directories,
+    outcome: &serde_json::Value,
+) -> Result<(), String> {
+    let mut record = serde_json::json!({
+        "schema": MAINTAIN_LAST_SCHEMA,
+        "recorded_at": timestamp::format_utc(now_seconds()),
+    });
+    if let (Some(record), Some(outcome)) = (record.as_object_mut(), outcome.as_object()) {
+        record.extend(outcome.clone());
+    }
+    let path = directories.maintain_last();
+    let text = serde_json::to_vec_pretty(&record).map_err(|err| err.to_string())?;
+    state::write_staged(&path, &text)
+        .map_err(|err| format!("writing the maintenance record {}: {err}", path.display()))
 }
 
 fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Result<()> {

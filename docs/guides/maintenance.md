@@ -50,6 +50,12 @@ build state, and each store. Docker keeps its own storage, which the usage
 leaves out. The `pressure` command prints the last reading and measures
 nothing, so a client can read it before each start.
 
+Each run that measures also writes its report to `maintain-last.json` in
+the state directory, with `partial` set when the run ends with status 1,
+or with the failure that stopped it. A scheduler discards what a run
+prints, so this record keeps the reason that a scheduled run ended
+partial, such as a traversal error or an exhausted budget.
+
 | Level | Usage | A client's response |
 | :--- | :--- | :--- |
 | `normal` | Below 80 percent of the ceiling and of the filesystem | Start work |

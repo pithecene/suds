@@ -1,8 +1,8 @@
 # 0008 Reconciled Measurement
 
 Status: Proposed (2026-12-01). The owner approves or rejects the decision as
-a whole, and an independent review of this design, or the owner's waiver of
-one, comes before any task that changes production code. This decision changes no
+a whole. An independent review of this design, which the owner keeps
+required, comes before any task that changes production code. This decision changes no
 contract of Bosun.
 
 ## Context
@@ -95,35 +95,49 @@ resolved Suds state.
    reading only from a committed generation, after its commit. A crash before
    the commit leaves the previous generation, and a crash after it derives
    the reading again from that generation, never from a replayed delta.
-7. **Quality and freshness.** A reading's quality is exactly one of three.
-   It is unknown while discovery of the scope stays incomplete, or when no
-   unit holds a qualified observation. It is partial when discovery completed
-   and at least one unit holds a qualified observation while at least one
-   other lacks one, a dirty unit included. It is complete when discovery
-   completed and every unit holds one. A scope that discovery proved empty is
-   complete at zero, and the time of that proof serves as its evidence.
-   Freshness is separate from quality. The freshness of a publication states
-   when Suds produced the reading. The freshness of its measurement states the
-   age of its oldest qualified evidence, a unit's observation or a proof of an
-   empty scope. A reading whose measurement exceeds the maximum age is stale
-   whatever its quality.
-8. **Transitions.** The thresholds stay at 80 and 95 percent. Fresh qualified
-   arena evidence, or a fresh physical sample of a volume, raises the level
-   immediately, and a lower bound suffices to raise it. A fall needs both
-   signals at each of its readings. The arena's evidence must be complete and
-   fresh, and its value exact or a qualified upper bound below the held
-   level's threshold, since a lower bound proves a rise and never a fall.
-   Every relevant volume needs a valid physical sample below that threshold,
-   taken after the previous reading's publication. A missing or old physical
-   sample blocks a fall and raises no level. The fall needs two distinct
-   readings across the recovery gap: two generations, where the later one's
-   arena evidence and physical samples both follow the earlier one's
-   publication. Republishing one generation therefore counts once, and so
-   does refreshing the arena alone. A disqualifying gap, a regression, a
-   change of scope or ceiling, or contrary evidence between the readings
-   restarts the recovery, and so does a boot, a sleep, or a clock change that
-   breaks continuity. Unknown never maps to normal, and it implies nothing
-   about safety.
+7. **Four dimensions of a reading.** A reading states its coverage, its
+   freshness, its allocation certainty, and its eligibility, each apart from
+   the others.
+   - Coverage is unknown while discovery of the scope stays incomplete, or
+     when no unit holds a qualified observation. It is partial when discovery
+     completed and at least one unit holds a qualified observation while at
+     least one other lacks one, a dirty unit included. It is complete when
+     discovery completed and every unit holds one. A scope that discovery
+     proved empty is complete at zero, and the time of that proof serves as
+     its evidence.
+   - Freshness has two limits that measure different things. The freshness
+     of a publication is the age of `published_at`. The freshness of the
+     evidence is the age of its oldest qualified evidence, which a unit's
+     observation, a discovery of the scope's membership, or a proof of an
+     empty scope supplies. Evidence whose age exceeds its limit is stale
+     whatever the coverage.
+   - Allocation certainty is exact, a lower bound, an upper bound, or an
+     unbounded estimate, by the provider's method. A qualified lower bound at
+     or above a threshold establishes that level. A qualified upper bound
+     below a threshold establishes that the arena lies below it. An exact
+     value establishes both. A bound that straddles a threshold, or an
+     unbounded estimate, establishes neither side of it.
+   - Eligibility states whether the reading may admit governed work, with
+     the reasons for an ineligible one, as Pressure Compatibility defines.
+8. **Transitions.** The thresholds stay at 80 and 95 percent. Fresh arena
+   evidence that establishes a higher level, by decision 7, raises the level
+   immediately, and so does a fresh physical sample of a volume at that
+   level. A fresh physical sample at `hard` stays authoritative on its own. A
+   fall needs two distinct, qualified reconciliation results separated by the
+   recovery gap. Each result has complete coverage, fresh evidence, and
+   arena evidence that establishes the lower level, and each carries a fresh
+   physical sample below the threshold for every relevant volume. Between the
+   two, the later result must add new reconciliation work: a discovery of
+   the scope's membership and the refresh of the units that the queue chose.
+   A unit whose observation stays qualified, fresh, and free of any known
+   invalidation keeps it, so a fall never waits for Suds to measure every
+   unchanged unit again. Republishing a generation, advancing a timestamp, or
+   refreshing physical samples alone never counts as a second result. A
+   missing or old physical sample blocks a fall and raises no level. A
+   disqualifying gap, a regression, a change of scope or ceiling, or contrary
+   evidence between the results restarts the recovery, and so does a boot, a
+   sleep, or a clock change that breaks continuity. Unknown never maps to
+   normal, and it implies nothing about safety.
 9. **Compatibility invariants.** Every rollout and rollback between a writer
    under this decision and an older Suds writer or Bosun reader keeps seven
    invariants, through a crash and a power loss as well.
@@ -143,10 +157,15 @@ resolved Suds state.
      share its home. Each reader's path of access, such as
      `suds pressure --format json` for Bosun, then returns what that reader's
      version can act on safely.
-   - C6: No step of the rollout stops governed work on a healthy host whose
-     evidence is fresh.
-   - C7: The floor of a reader after activation is a Bosun release that reads
-     the added fields with this eligibility. A downgrade below that floor is
+   - C6: Before a host activates, Suds prepares a generation whose reading
+     is eligible under the new meaning, so activation stops no governed work
+     on a healthy host. Where Suds cannot prepare one, the host holds
+     admission explicitly, with a diagnosed reason, rather than admit work
+     unsafely.
+   - C7: The floor of a reader after activation is a Bosun release whose
+     tested capabilities read the added fields with this eligibility, and
+     whose binary each consumer on the host runs. Neither a
+     specification's text nor a merged pull request establishes the floor. A downgrade below that floor is
      unsupported, so a host leaves activation before any reader below the
      floor runs there, as C5 requires in reverse. The guarantees of a
      rollback hold only for readers that enforce STORAGE §5.1. An older
@@ -160,10 +179,10 @@ resolved Suds state.
    matrix of every writer's and reader's version, under `storage.hard` set to
    `wait` and to `proceed`.
 10. **Suds' own readers.** `suds pressure` prints the last publication with its
-    quality and both freshnesses. Both windows draw the shared model of
+    coverage, its certainty, its eligibility, and both freshnesses. Both windows draw the shared model of
     decision 0005, which states unknown, partial, stale, and missing evidence
     in words, and neither window interprets the inventory itself. A reading
-    from an older writer without quality fields reads as of unknown quality,
+    from an older writer without these fields reads as of unknown coverage,
     with its level and its time as written.
 11. **Migration.** A new state never imports the cursor's scalar total. An
     upgrade migrates by a fresh discovery and keeps the held level, marked
@@ -201,21 +220,26 @@ The owner approves or rejects this decision as a whole. Each value comes
 from a default that the code already holds or from the baseline, whose
 measurements stay outside the repository.
 
-- **Maximum age of qualified evidence: 2,100 seconds.** That is the default
+- **The evidence's limit: 2,100 seconds initially.** That is the default
   interval of `suds schedule`, 30 minutes, plus one run's deadline of 300
   seconds, so evidence turns stale when one scheduled run fails to refresh
-  it.
+  it. The value comes from the schedule, not from evidence that the whole
+  inventory refreshes within it, and the task **refresh** establishes
+  whether the inventory meets it. The limit of a publication stays the reader's
+  `storage.max_age`.
 - **Recovery gap: 300 seconds**, the current transition period and the
   default `storage.max_age` of Bosun's reader.
-- **Estimated providers.** A provider may raise `hard` only when its method
-  yields a lower bound of the allocation. A provider that can overcount,
-  such as one that charges a partly diverged clone group in full, raises at
-  most `soft` until an exact provider confirms. A fresh physical sample
-  raises `hard` on its own.
+- **Allocation certainty** follows decision 7. A provider whose method can
+  overcount, such as one that charges a partly diverged clone group in full,
+  yields an upper bound, and one whose method can undercount yields a lower
+  bound. Neither raises nor lowers a level beyond what its bound
+  establishes.
 - **The store's form: one staged file for each generation**, written through
-  the existing staged-file pattern and renamed into place, so a generation
-  commits by one rename. The task **inventory** measures its size and sets
-  its limit.
+  the existing staged-file pattern and renamed into place, as the initial
+  choice. A generation commits by that rename, and its durability includes
+  the directory entry, so Suds syncs the parent directory as well. The task
+  **inventory** qualifies the choice by the inventory's size and the cost of
+  its persistence.
 - **Resource envelope: 300 seconds, 5,000,000 entries, and 256 helper
   launches per run**, the current budget, as a limit that the new
   implementation must meet. The tasks **refresh** and **inventory** each
@@ -224,10 +248,13 @@ measurements stay outside the repository.
 - **The host's identity: the platform's machine identifier**, never the
   host's name, which two hosts can share. On macOS Suds reads the hardware UUID
   through an interface that needs no `unsafe` code, which the task
-  **observation-coordination** establishes. On Linux it reads `/etc/machine-id`, and this
-  decision is the explicit capability that authorizes that one read of a
-  file's contents. When Suds cannot obtain the identifier, it shares no state
-  and publishes no eligible reading.
+  **observation-coordination** establishes. On Linux it reads
+  `/etc/machine-id`, and this decision is the explicit capability that
+  authorizes that one read of a file's contents. That task also qualifies
+  the identifier on both platforms, including cloned Linux installations
+  that share one identifier and hosts that share a home. When Suds cannot
+  obtain the identifier, it shares no state and publishes no eligible
+  reading.
 
 ### Pressure Compatibility
 
@@ -237,18 +264,25 @@ Bosun's released reader ignores fields that it does not know.
 - **The added fields.** `semantics` holds `reconciled` in a reading under
   this decision. `published_at` states when Suds produced the reading, and
   `evidence_oldest_at` states the time of its oldest qualified evidence, or
-  holds null when no evidence qualifies. `evidence_max_age` states this
-  decision's maximum age, and `quality`, `generation`, and `identity` state
-  decision 7's quality, the generation, and a fingerprint of decision 1's
-  identity.
-- **Eligibility.** A reading marked `reconciled` is eligible only when its
-  identity matches the reader's own, its quality is complete, and
-  `evidence_oldest_at` lies within the smaller of `evidence_max_age` and the
-  reader's own maximum age. A reading marked `reconciled` with a missing or
-  foreign identity is ineligible, never read as legacy. An ineligible reading
-  starts no governed work, which replaces the eligibility that Bosun's
-  STORAGE §5.1 grants every partial reading today. What a reader does with an
-  eligible reading at `hard` stays Bosun's choice, such as its setting
+  holds null when no evidence qualifies. `evidence_max_age` states the
+  evidence's limit. `coverage`, `certainty`, `generation`, and `identity`
+  state decision 7's coverage and allocation certainty, the generation, and a
+  fingerprint of decision 1's identity. `eligible` states the reading's
+  eligibility, and `reasons` names each condition that makes it ineligible.
+- **Eligibility.** A reading marked `reconciled` is eligible only when each
+  of these holds. Its identity matches the reader's own, and its coverage is
+  complete. `published_at` lies within the reader's `storage.max_age`, 300
+  seconds by default, and `evidence_oldest_at` lies within
+  `evidence_max_age`, 2,100 seconds initially. Neither limit replaces the
+  other. A discovery of the scope's membership lies within the evidence's
+  limit, and every relevant volume carries a fresh physical sample. The
+  arena's evidence establishes which side of the `hard` threshold it lies
+  on. A reading marked `reconciled` with a missing or foreign identity is
+  ineligible, never read as legacy. An ineligible reading starts no governed
+  work, which replaces the eligibility that Bosun's STORAGE §5.1 grants every
+  partial reading today, and Bosun's STORAGE §5.1 amends to these two limits
+  in the task **observation-contract**. What a reader does with an eligible
+  reading at `hard` stays Bosun's choice, such as its setting
   `storage.hard`.
 - **An unmarked reading.** On a host that has not activated, or that
   completed its return from activation, a reading without `semantics`
@@ -281,7 +315,7 @@ Bosun's released reader ignores fields that it does not know.
   the shared model, which the inventory's format defines.
 - The coordinator of observations and the inventory depend on this decision,
   and neither starts before the owner approves it.
-- A reading can stay partial for longer than today, and its quality then
+- A reading can stay partial for longer than today, and its coverage then
   says so, rather than a complete reading that hides old evidence.
 - Bosun's STORAGE §5.1 and CONFIG amend in the plan's task
   **observation-contract**, which follows this decision, and the task

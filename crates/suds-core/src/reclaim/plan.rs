@@ -39,10 +39,10 @@ pub struct Policy {
     /// Whether a removal may proceed while the system hides the working
     /// directory of one of this user's processes.
     pub tolerate_unreadable_processes: bool,
-    /// Whether the plan runs every check of a kept candidate and names each
-    /// reason that holds. A person reads such a plan to tell build state that
-    /// only a claim keeps from build state in use. A further check can launch
-    /// Git, so a plan within a budget of launches stops at the first reason.
+    /// Whether the plan runs every check of a kept candidate that calls no Git
+    /// and names each reason that holds. A person reads such a plan to tell
+    /// build state that only a claim keeps from build state in use. Past the
+    /// first reason, no check calls Git, so the plan launches Git no more.
     pub every_reason: bool,
 }
 
@@ -170,22 +170,22 @@ impl Reasons {
         self.note(reason, evidence);
     }
 
-    /// Runs `check`, which walks the candidate's tree through Git, only while no reason holds, as a judgment of the
-    /// first reason runs it. An earlier reason can stand for a mount point or an unread entry, which such a walk
-    /// would cross, so no judgment walks the tree past one.
-    fn check_walk(
+    /// Runs `check`, which calls Git, only while no reason holds. A judgment of the first reason calls Git at the same
+    /// points. An earlier reason can stand for a mount point or an unread entry, and Git's walk of a tree would cross
+    /// it.
+    fn check_git(
         &mut self,
         evidence: &mut Vec<String>,
         check: impl FnOnce(&mut Vec<String>) -> Option<Kept>,
     ) {
-        if !self.walks() {
+        if !self.runs_git() {
             return;
         }
         self.check(evidence, check);
     }
 
-    /// Whether a walk of the candidate's tree through Git may run: no reason holds yet.
-    fn walks(&self) -> bool {
+    /// Whether a check may call Git: no reason holds yet.
+    fn runs_git(&self) -> bool {
         self.found.is_empty()
     }
 
@@ -592,7 +592,7 @@ impl Judge<'_> {
         reasons.check(&mut evidence, |evidence| {
             self.recent(measure.newest_modified.as_deref(), evidence)
         });
-        reasons.check_walk(&mut evidence, |evidence| {
+        reasons.check_git(&mut evidence, |evidence| {
             self.tracked(checkout, path, evidence)
         });
         (reasons, evidence)
@@ -634,7 +634,7 @@ impl Judge<'_> {
         self.in_use(checkout, &mut reasons, &mut evidence);
         reasons.check(&mut evidence, |evidence| self.recent(newest, evidence));
         self.fetched(&[path.to_path_buf()], &mut reasons, &mut evidence);
-        reasons.check_walk(&mut evidence, |evidence| {
+        reasons.check_git(&mut evidence, |evidence| {
             self.tracked(checkout, path, evidence)
         });
         (reasons, evidence)
@@ -657,8 +657,8 @@ impl Judge<'_> {
         self.in_use(path, reasons, evidence);
         reasons.check(evidence, |evidence| self.recent(newest, evidence));
         self.fetched(repositories, reasons, evidence);
-        reasons.check_walk(evidence, |evidence| self.uncommitted(path, evidence));
-        self.unpushed(path, reasons, evidence);
+        reasons.check_git(evidence, |evidence| self.uncommitted(path, evidence));
+        reasons.check_git(evidence, |evidence| self.unpushed(path, evidence));
     }
 
     /// Judges a linked checkout under standing approval. Each check from the
@@ -690,11 +690,15 @@ impl Judge<'_> {
         if reasons.settled() || self.registry.is_err() {
             return;
         }
-        let Some(commit) = self.landed(path) else {
+        // The check of the checkout's identity reads its `.git` pointer alone, so it answers beside a missing release.
+        let commit = self.landed(path);
+        if commit.is_none() {
             evidence.push(format!("no client reported {} as landed", path.display()));
             reasons.note(Some(Kept::NoLandedRelease), evidence);
-            return;
-        };
+            if reasons.settled() {
+                return;
+            }
+        }
         if repository.is_none()
             || development::linked_repository(path, &path.join(".git")).as_deref() != repository
         {
@@ -705,8 +709,11 @@ impl Judge<'_> {
             reasons.note(Some(Kept::Unverified), evidence);
             return;
         }
+        let Some(commit) = commit else {
+            return;
+        };
         self.landed_contents(path, commit, reasons, evidence);
-        reasons.check_walk(evidence, |evidence| self.clean_for_removal(path, evidence));
+        reasons.check_git(evidence, |evidence| self.clean_for_removal(path, evidence));
     }
 
     /// The checks of a landed checkout's head and contents. Each one reads a
@@ -719,6 +726,9 @@ impl Judge<'_> {
         reasons: &mut Reasons,
         evidence: &mut Vec<String>,
     ) {
+        if !reasons.runs_git() {
+            return;
+        }
         let head = match self.git.head(path) {
             Ok(head) => head,
             Err(reason) => {
@@ -774,7 +784,8 @@ impl Judge<'_> {
         reasons: &mut Reasons,
         evidence: &mut Vec<String>,
     ) -> Option<Vec<PathBuf>> {
-        if reasons.settled() {
+        // The accounting calls Git, so it runs only while no reason holds.
+        if !reasons.runs_git() {
             return None;
         }
         let surveyed = self
@@ -801,45 +812,32 @@ impl Judge<'_> {
         changes(self.git.is_clean(checkout), evidence)
     }
 
-    /// Keeps a checkout whose head holds a commit that no remote holds. For
-    /// a head that its client reported as landed, the worktree's private
-    /// references and the remote-tracking references answer apart.
-    fn unpushed(&self, checkout: &Path, reasons: &mut Reasons, evidence: &mut Vec<String>) {
-        if reasons.settled() {
-            return;
-        }
+    /// Keeps a checkout whose head holds a commit that no remote holds.
+    fn unpushed(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
         if let Some(commit) = self.landed(checkout)
             && self.git.head(checkout).is_ok_and(|head| head == commit)
         {
-            let private = match self.git.unpushed_private(checkout) {
-                Ok(0) => None,
+            match self.git.unpushed_private(checkout) {
+                Ok(0) => {}
                 Ok(count) => {
                     evidence.push(format!(
                         "its worktree-private references hold {count} commits that no remote holds"
                     ));
-                    Some(Kept::UnpushedCommits)
+                    return Some(Kept::UnpushedCommits);
                 }
                 Err(reason) => {
                     evidence.push(reason);
-                    Some(Kept::Unverified)
+                    return Some(Kept::Unverified);
                 }
-            };
-            reasons.note(private, evidence);
-            if reasons.settled() || self.record_tracking_ref(checkout, commit, evidence) {
-                return;
+            }
+            if self.record_tracking_ref(checkout, commit, evidence) {
+                return None;
             }
             evidence.push(format!(
                 "its client reported the head {commit} as landed, but no remote-tracking reference holds it"
             ));
-            reasons.note(Some(Kept::UnpushedCommits), evidence);
-            return;
+            return Some(Kept::UnpushedCommits);
         }
-        reasons.check(evidence, |evidence| self.unpushed_head(checkout, evidence));
-    }
-
-    /// Keeps a checkout whose head holds a commit that no remote-tracking
-    /// branch holds.
-    fn unpushed_head(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
         match self.git.unpushed(checkout) {
             Ok(0) => {
                 evidence.push("a remote-tracking branch holds every commit of its head".to_owned());
@@ -1151,8 +1149,8 @@ impl Judge<'_> {
     fn fetched(&self, repositories: &[PathBuf], reasons: &mut Reasons, evidence: &mut Vec<String>) {
         let mut held = false;
         for repository in repositories {
-            // Git's status walks each repository's tree, so it runs only while no reason holds.
-            if !reasons.walks() {
+            // The check calls Git, so it runs only while no reason holds.
+            if !reasons.runs_git() {
                 return;
             }
             let reason = match self.git.holds_only_fetched(repository) {

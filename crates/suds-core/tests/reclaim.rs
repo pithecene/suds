@@ -139,6 +139,17 @@ impl Fixture {
         at: i64,
         every_reason: bool,
     ) -> ReclaimPlan {
+        self.plan_counted(liveness, scope, at, every_reason).0
+    }
+
+    /// A plan and the number of times that its planning launched Git.
+    fn plan_counted(
+        &self,
+        liveness: &Result<Liveness, String>,
+        scope: CheckoutScope,
+        at: i64,
+        every_reason: bool,
+    ) -> (ReclaimPlan, u64) {
         let scan = inspect(
             std::slice::from_ref(&self.workspace),
             &Environment::default(),
@@ -153,7 +164,9 @@ impl Fixture {
             liveness,
             registry: &self.standings(),
         };
-        plan_reclaim(&scan, &observed, &Git::default(), policy, at)
+        let git = Git::default();
+        let plan = plan_reclaim(&scan, &observed, &git, policy, at);
+        (plan, git.runner().launches())
     }
 
     /// The registry's standings in this fixture's state directory.
@@ -2211,4 +2224,32 @@ fn a_plan_runs_no_walk_of_git_over_an_unread_entry() {
         candidate.evidence
     );
     first_reason_agrees(&first, &every, &target);
+}
+
+/// A plan of every reason calls Git at the points where a plan of the first
+/// reason calls it. Both plans launch Git equally often in each case of the
+/// task.
+#[test]
+fn a_plan_of_every_reason_launches_git_as_a_plan_of_the_first_does() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.registry()).unwrap();
+    let later = now() + 2 * IDLE_SECONDS;
+    let working = || Ok(Liveness::of(vec![fixture.linked.join("src")]));
+    let hiding = || {
+        Ok(Liveness::of(vec![fixture.linked.join("src")])
+            .with_unreadable(vec!["4242 (cargo)".to_owned()]))
+    };
+    let cases: [(&str, Result<Liveness, String>, i64); 4] = [
+        ("a claim alone", nobody(), later),
+        ("a claim and a process", working(), later),
+        ("a claim and a recent change", nobody(), now()),
+        ("a hidden process beside a working one", hiding(), later),
+    ];
+    for (case, liveness, at) in cases {
+        for scope in [CheckoutScope::Released, CheckoutScope::AllLinked] {
+            let (_, first) = fixture.plan_counted(&liveness, scope, at, false);
+            let (_, every) = fixture.plan_counted(&liveness, scope, at, true);
+            assert_eq!(every, first, "{case} in {scope:?}");
+        }
+    }
 }

@@ -140,9 +140,6 @@ pub struct KeptReason {
 pub(crate) struct Reasons {
     every: bool,
     found: Vec<KeptReason>,
-    /// Whether a survey of the candidate found a mount point, an entry that it could not read, or another user's
-    /// directory. A walk of the tree by Git then crosses what the survey skipped or reads what Suds could not.
-    unwalkable: bool,
 }
 
 impl Reasons {
@@ -150,7 +147,6 @@ impl Reasons {
         Reasons {
             every,
             found: Vec::new(),
-            unwalkable: false,
         }
     }
 
@@ -174,17 +170,23 @@ impl Reasons {
         self.note(reason, evidence);
     }
 
-    /// Runs `check`, which walks the candidate's tree through Git, unless the judgment holds its answer already or a
-    /// survey found a condition that such a walk must not cross.
+    /// Runs `check`, which walks the candidate's tree through Git, only while no reason holds, as a judgment of the
+    /// first reason runs it. An earlier reason can stand for a mount point or an unread entry, which such a walk
+    /// would cross, so no judgment walks the tree past one.
     fn check_walk(
         &mut self,
         evidence: &mut Vec<String>,
         check: impl FnOnce(&mut Vec<String>) -> Option<Kept>,
     ) {
-        if self.unwalkable {
+        if !self.walks() {
             return;
         }
         self.check(evidence, check);
+    }
+
+    /// Whether a walk of the candidate's tree through Git may run: no reason holds yet.
+    fn walks(&self) -> bool {
+        self.found.is_empty()
     }
 
     /// Records `reason`, whose fact is the last line of `evidence`. Two
@@ -540,13 +542,6 @@ fn note_problems(
     reasons: &mut Reasons,
     evidence: &mut Vec<String>,
 ) {
-    let unwalkable = problems.iter().any(|(kept, _)| {
-        matches!(
-            kept,
-            Kept::HoldsMountPoint | Kept::OwnedByAnotherUser | Kept::Unverified
-        )
-    });
-    reasons.unwalkable |= unwalkable;
     for (kept, fact) in problems {
         if reasons.settled() {
             return;
@@ -681,9 +676,8 @@ impl Judge<'_> {
         self.landed_release(path, repository, reasons, evidence);
     }
 
-    /// The checks of a landed checkout that follow from the client's
-    /// release of it. The survey's own conditions, the recency of its
-    /// entries, and Git's report of changes answer apart.
+    /// The checks of a landed checkout that follow from the client's release of it. Git's report of changes walks the
+    /// tree, so it runs only while no reason holds.
     fn landed_release(
         &self,
         path: &Path,
@@ -696,14 +690,11 @@ impl Judge<'_> {
         if reasons.settled() || self.registry.is_err() {
             return;
         }
-        let commit = self.landed(path);
-        if commit.is_none() {
+        let Some(commit) = self.landed(path) else {
             evidence.push(format!("no client reported {} as landed", path.display()));
             reasons.note(Some(Kept::NoLandedRelease), evidence);
-            if reasons.settled() {
-                return;
-            }
-        }
+            return;
+        };
         if repository.is_none()
             || development::linked_repository(path, &path.join(".git")).as_deref() != repository
         {
@@ -714,11 +705,7 @@ impl Judge<'_> {
             reasons.note(Some(Kept::Unverified), evidence);
             return;
         }
-        if let Some(commit) = commit {
-            self.landed_contents(path, commit, reasons, evidence);
-        }
-        // Git's report of changes needs only the checkout's identity. It answers beside a missing release, and beside
-        // each failed check of the head, the remote, or the survey.
+        self.landed_contents(path, commit, reasons, evidence);
         reasons.check_walk(evidence, |evidence| self.clean_for_removal(path, evidence));
     }
 
@@ -1164,7 +1151,8 @@ impl Judge<'_> {
     fn fetched(&self, repositories: &[PathBuf], reasons: &mut Reasons, evidence: &mut Vec<String>) {
         let mut held = false;
         for repository in repositories {
-            if reasons.settled() {
+            // Git's status walks each repository's tree, so it runs only while no reason holds.
+            if !reasons.walks() {
                 return;
             }
             let reason = match self.git.holds_only_fetched(repository) {
@@ -1227,9 +1215,6 @@ pub(crate) fn git_revision(checkout: &Path) -> Result<EntryRevision, String> {
 }
 
 fn surveyed(survey: &Survey, reasons: &mut Reasons, evidence: &mut Vec<String>) {
-    reasons.unwalkable |= survey.skipped_mount_count > 0
-        || survey.foreign_directory_count > 0
-        || survey.error_count > 0;
     reasons.check(evidence, |evidence| {
         (survey.checkouts_beneath > 0).then(|| {
             evidence.push(format!(

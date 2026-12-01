@@ -2152,10 +2152,11 @@ fn a_plan_names_a_checkout_claim_beside_a_registration_above_it() {
     );
 }
 
-/// A landed checkout's tracked file changed within the idle time, so the
-/// recent change and the uncommitted change both keep it.
+/// A landed checkout's tracked file changed within the idle time. The recent
+/// change keeps the checkout, and the plan then runs no walk of its tree by
+/// Git, as a plan of the first reason runs none.
 #[test]
-fn a_plan_names_a_recent_and_an_uncommitted_change_of_a_landed_checkout() {
+fn a_plan_walks_no_landed_checkout_past_a_recent_change() {
     let fixture = Fixture::new();
     fixture.release_landed();
     write(&fixture.linked.join("src/lib.rs"), "pub fn g() {}");
@@ -2163,7 +2164,16 @@ fn a_plan_names_a_recent_and_an_uncommitted_change_of_a_landed_checkout() {
     let every = fixture.plan_judged(&nobody(), CheckoutScope::Landed, at, true);
     assert_eq!(
         listed_reasons(&every, &fixture.linked),
-        [Kept::RecentlyModified, Kept::UncommittedChanges]
+        [Kept::RecentlyModified]
+    );
+    let candidate = find(&every, &fixture.linked);
+    assert!(
+        !candidate
+            .evidence
+            .iter()
+            .any(|fact| fact.starts_with("Git reports")),
+        "{:?}",
+        candidate.evidence
     );
     let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Landed, at);
     first_reason_agrees(&first, &every, &fixture.linked);
@@ -2201,20 +2211,4 @@ fn a_plan_runs_no_walk_of_git_over_an_unread_entry() {
         candidate.evidence
     );
     first_reason_agrees(&first, &every, &target);
-}
-
-/// No client reported the landed checkout's head, and a tracked file changed,
-/// so both keep the checkout.
-#[test]
-fn a_plan_names_a_change_beside_a_missing_landed_release() {
-    let fixture = Fixture::new();
-    write(&fixture.linked.join("src/lib.rs"), "pub fn g() {}");
-    let at = now() + 2 * IDLE_SECONDS;
-    let every = fixture.plan_judged(&nobody(), CheckoutScope::Landed, at, true);
-    assert_eq!(
-        listed_reasons(&every, &fixture.linked),
-        [Kept::NoLandedRelease, Kept::UncommittedChanges]
-    );
-    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Landed, at);
-    first_reason_agrees(&first, &every, &fixture.linked);
 }

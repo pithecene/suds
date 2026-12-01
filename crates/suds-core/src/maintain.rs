@@ -15,7 +15,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::arena;
-use crate::budget::{self, Budget, BudgetTracker, ExecutionOutcome};
+use crate::budget::{self, Budget, BudgetTracker, ExecutionOutcome, StopCause};
 use crate::clones::Counted;
 use crate::development::{self, DevelopmentScan, Environment, SliceResume, Store, StoreStatus};
 use crate::model::{ReportStatus, TraversalError};
@@ -28,8 +28,8 @@ use crate::reclaim::plan::{CheckoutScope, Observed, Policy, plan_reclaim};
 use crate::registry;
 use crate::scan::ScanDedup;
 use crate::state::{
-    self, CursorDedup, Directories, MAINTAIN_CURSOR_SCHEMA, MaintainCursor, MaintainCursorMode,
-    Settings, write_staged,
+    self, CursorDedup, Directories, MAINTAIN_ATTEMPT_SCHEMA, MAINTAIN_CURSOR_SCHEMA,
+    MAINTAIN_LAST_SCHEMA, MaintainCursor, MaintainCursorMode, Settings, write_staged,
 };
 use crate::stores::{self, Budgets, Inputs, Programs, StoresReport};
 use crate::timestamp;
@@ -71,6 +71,228 @@ pub struct MaintenanceReport {
     pub filesystem_available_after_bytes: Option<u64>,
     pub reclaim: Option<ReclaimReport>,
     pub stores: Option<StoresReport>,
+    /// Each condition that left the run short, in the order of its phases. Each one states a fact and no cause beyond
+    /// it.
+    pub incomplete: Vec<IncompleteReason>,
+    /// What the run used of its budget.
+    pub budget: BudgetUse,
+    /// Why Suds could not record this report in `maintain-last.json`, when it could not. The record itself never holds
+    /// this field, since Suds learns of the failure only after its write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_failure: Option<String>,
+}
+
+impl MaintenanceReport {
+    /// Whether the run ended short: a condition in `incomplete`, an outcome or a reading that is not complete, a
+    /// traversal error, a removal that failed, or a trim that failed. A partial run ends with status 1.
+    pub fn is_partial(&self) -> bool {
+        !self.incomplete.is_empty()
+            || !self.outcome.is_complete()
+            || !self.pressure.complete
+            || self.error_count > 0
+            || self.failed_removals() > 0
+            || self.failed_trims() > 0
+    }
+
+    fn failed_removals(&self) -> usize {
+        self.reclaim
+            .iter()
+            .flat_map(|reclaim| &reclaim.removals)
+            .filter(|removal| !removal.removed)
+            .count()
+    }
+
+    fn failed_trims(&self) -> usize {
+        self.stores
+            .iter()
+            .flat_map(|stores| &stores.trims)
+            .filter(|trim| trim.failure.is_some())
+            .count()
+    }
+}
+
+/// A phase of a maintenance run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// The slice that measures the development storage.
+    Scan,
+    /// The verification and removal of derived state.
+    Reclaim,
+    /// The trims of the shared stores.
+    Stores,
+    /// The measurement after the reclamation.
+    PostScan,
+}
+
+/// A condition that left a maintenance run short of a complete measurement and reclamation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum IncompleteReason {
+    /// The budget stopped the run. Its phase is the first phase whose work the stop denied: the phase that it cut
+    /// short, or the phase that it kept from starting.
+    BudgetStopped { cause: StopCause, phase: Phase },
+    /// The scan reached its share of the entries, which keeps the rest of the budget for verification and
+    /// reclamation.
+    ScanSliceCapped,
+    /// The scan's own traversal ended short, through a stop, a deferred directory, or an error.
+    ScanIncomplete { outcome: ExecutionOutcome },
+    /// Checkouts that the cursor keeps for a later run.
+    CheckoutsRemaining { count: usize },
+    /// Stores that the cursor keeps for a later run.
+    StoresRemaining,
+    /// The scan has not yet counted the workspaces outside the checkouts.
+    WorkspacesUncounted,
+    /// Workspaces whose measurement the scan could not finish.
+    WorkspacesUnmeasured { count: usize },
+    /// The traversal of this run could not read some entries.
+    TraversalErrors { count: u64 },
+    /// An earlier slice of the cursor met traversal errors, and they hold every later slice of it incomplete.
+    EarlierSliceErrors,
+    /// A reclamation in an earlier slice of the cursor changed state that its total counted.
+    EarlierSliceInvalidated,
+    /// The traversal deferred directories that held too many entries.
+    DirectoriesDeferred { count: u64 },
+    /// Removals that the reclamation refused or that failed. The journal records each one's reason.
+    RemovalsFailed { count: usize },
+    /// Trims that failed. The journal records each one's reason.
+    TrimsFailed { count: usize },
+    /// The launch limit refused helpers, so the reclamation kept the checkouts that it could not verify.
+    HelperLimitReached { refused: u64 },
+    /// The measurement after the reclamation ended short.
+    PostScanIncomplete,
+}
+
+/// What a maintenance run used of its budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BudgetUse {
+    pub entries_visited: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<u64>,
+    pub elapsed_ms: u64,
+    /// The time that the deadline left the run when it began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_allowed_ms: Option<u64>,
+    /// The launches of external programs, such as Git and `lsof`, that the run charged against its allowance. A
+    /// charged launch can still fail to start.
+    pub helper_launches: u64,
+    /// The launches that the allowance refused.
+    pub helper_launches_refused: u64,
+    pub max_helper_launches: u64,
+}
+
+/// The helpers that a run charged and the launches that its limit refused.
+#[derive(Debug, Clone, Copy, Default)]
+struct HelperUse {
+    charged: u64,
+    refused: u64,
+}
+
+impl BudgetUse {
+    fn of(tracker: &BudgetTracker, helpers: HelperUse) -> BudgetUse {
+        BudgetUse {
+            entries_visited: tracker.entries_visited(),
+            max_entries: tracker.budget().max_entries,
+            elapsed_ms: duration_ms(tracker.elapsed()),
+            time_allowed_ms: tracker.time_allowed().map(duration_ms),
+            helper_launches: helpers.charged,
+            helper_launches_refused: helpers.refused,
+            max_helper_launches: crate::helper::MAINTENANCE_MAX_LAUNCHES,
+        }
+    }
+}
+
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The outcome of one maintenance run that held the lock.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RunOutcome<'a> {
+    /// `partial` states [`MaintenanceReport::is_partial`].
+    Measured {
+        partial: bool,
+        report: &'a MaintenanceReport,
+    },
+    /// A failure's message can quote a value from a file, so the record names its stage alone.
+    Failed { stage: &'static str },
+}
+
+#[derive(Serialize)]
+struct RunRecord<'a> {
+    schema: &'static str,
+    recorded_at: String,
+    #[serde(flatten)]
+    outcome: RunOutcome<'a>,
+}
+
+/// The stage of an attempt that failed before it held the maintenance lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStage {
+    /// Suds could not read the settings.
+    Settings,
+    /// Suds could not read the durable pause.
+    Pause,
+    /// The settings name no root.
+    Roots,
+    /// The run could not take the maintenance lock, through cancellation, a timeout, or an error.
+    Lock,
+}
+
+#[derive(Serialize)]
+struct AttemptRecord {
+    schema: &'static str,
+    recorded_at: String,
+    stage: AttemptStage,
+}
+
+fn recorded_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+    timestamp::format_utc(seconds)
+}
+
+/// Records an attempt that failed before it held the maintenance lock in `maintain-attempt.json`. Such an attempt
+/// never replaces `maintain-last.json`: it ran outside the lock, so a newer run's record may already stand there.
+/// Returns the failure to write the record, which leaves the attempt's own failure as it stands.
+pub fn record_attempt(directories: &Directories, stage: AttemptStage) -> Result<(), String> {
+    let record = AttemptRecord {
+        schema: MAINTAIN_ATTEMPT_SCHEMA,
+        recorded_at: recorded_now(),
+        stage,
+    };
+    write_record(&directories.maintain_attempt(), &record)
+}
+
+/// Records the run that holds the maintenance lock in `maintain-last.json`. The caller holds the lock, so the
+/// records follow the order in which runs took it.
+fn record_run(directories: &Directories, outcome: RunOutcome<'_>) -> Result<(), String> {
+    let record = RunRecord {
+        schema: MAINTAIN_LAST_SCHEMA,
+        recorded_at: recorded_now(),
+        outcome,
+    };
+    write_record(&directories.maintain_last(), &record)
+}
+
+fn write_record(path: &Path, record: &impl Serialize) -> Result<(), String> {
+    let failed =
+        |err: std::io::Error| format!("could not record the run at {}: {err}", path.display());
+    let text = serde_json::to_vec_pretty(record).map_err(|err| failed(err.into()))?;
+    write_staged(path, &text).map_err(failed)
+}
+
+/// Joins a failure to record a run to the run's own failure, so neither hides the other.
+fn with_record_failure(failure: String, recorded: Result<(), String>) -> String {
+    match recorded {
+        Ok(()) => failure,
+        Err(record_failure) => format!("{failure}; {record_failure}"),
+    }
 }
 
 /// What a maintenance run reads beside the settings.
@@ -123,7 +345,35 @@ pub fn maintain_with_budget(
     budget: &Budget,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<MaintenanceReport, String> {
-    maintain_inner(settings, context, budget, clock, false)
+    maintain_inner(
+        settings,
+        context,
+        budget,
+        clock,
+        false,
+        MaintainHooks::default(),
+    )
+}
+
+/// Optional hooks for deterministic tests of the order in which runs record their reports.
+#[derive(Default)]
+pub struct MaintainHooks<'a> {
+    /// Runs while the run still holds the maintenance lock, immediately after it records its report.
+    pub after_record: Option<&'a mut dyn FnMut()>,
+    /// Runs after the run lets the maintenance lock go, immediately before it returns its result.
+    pub after_unlock: Option<&'a mut dyn FnMut()>,
+}
+
+/// Like [`maintain_with_budget`], or [`maintain_observe_with_budget`] when `observe_only` holds, with `hooks`.
+pub fn maintain_with_hooks(
+    settings: &Settings,
+    context: &Context<'_>,
+    budget: &Budget,
+    clock: &mut dyn FnMut() -> i64,
+    observe_only: bool,
+    hooks: MaintainHooks<'_>,
+) -> Result<MaintenanceReport, String> {
+    maintain_inner(settings, context, budget, clock, observe_only, hooks)
 }
 
 /// Measures development storage without reclaiming or modifying durable pause
@@ -149,7 +399,14 @@ pub fn maintain_observe_with_budget(
     budget: &Budget,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<MaintenanceReport, String> {
-    maintain_inner(settings, context, budget, clock, true)
+    maintain_inner(
+        settings,
+        context,
+        budget,
+        clock,
+        true,
+        MaintainHooks::default(),
+    )
 }
 
 fn store_counted_in_completed(
@@ -296,30 +553,208 @@ fn dedup_from_cursor(cursor: &CursorDedup) -> ScanDedup {
     }
 }
 
+/// What a run learns as it goes and its report states at the end.
+struct RunFacts {
+    slice_capped: bool,
+    scan_outcome: ExecutionOutcome,
+    remaining_stores: bool,
+    workspaces_counted: bool,
+    workspaces_unmeasured: usize,
+    earlier_slice_errors: bool,
+    earlier_slice_invalidated: bool,
+    post_scan_incomplete: bool,
+    /// Whether the measurement after the reclamation completed, which supersedes the conditions of the scan slice.
+    post_scan_complete: bool,
+    /// The first phase whose work the budget's stop denied.
+    stopped_in: Option<Phase>,
+}
+
+impl RunFacts {
+    fn end_phase(&mut self, tracker: &BudgetTracker, phase: Phase) {
+        // Only a check that denied the run work notes a cause, so reading it here creates no stop. The scan's slice
+        // cap ends only the scan and has no cause.
+        if self.stopped_in.is_none() && tracker.stop_cause().is_some() {
+            self.stopped_in = Some(phase);
+        }
+    }
+
+    /// Whether the budget denies `phase` before it starts. A denied phase is the phase that the stop first held back,
+    /// although the phase before it finished its work.
+    fn deny(&mut self, tracker: &BudgetTracker, phase: Phase) -> bool {
+        if !tracker.is_stopped() {
+            return false;
+        }
+        if self.stopped_in.is_none() {
+            self.stopped_in = Some(phase);
+        }
+        true
+    }
+}
+
+/// The outcome of a run that a budget's stop cut short.
+fn stopped_outcome(cause: StopCause) -> ExecutionOutcome {
+    match cause {
+        StopCause::Cancelled => ExecutionOutcome::Cancelled,
+        StopCause::EntryLimit | StopCause::Deadline => ExecutionOutcome::Exhausted,
+    }
+}
+
+/// States in `report` the budget's use and every condition that left the run short, from the facts of the run.
+fn conclude(
+    report: &mut MaintenanceReport,
+    facts: &RunFacts,
+    tracker: &BudgetTracker,
+    remaining_checkouts: usize,
+    helpers: HelperUse,
+) {
+    let mut reasons = Vec::new();
+    if let (Some(cause), Some(phase)) = (tracker.stop_cause(), facts.stopped_in) {
+        reasons.push(IncompleteReason::BudgetStopped { cause, phase });
+    }
+    // A complete measurement after the reclamation reads every root again, so the slice's gaps and the cursor's
+    // conditions no longer describe the reading that the run leaves.
+    let slice_stands = !facts.post_scan_complete;
+    if slice_stands && facts.slice_capped {
+        reasons.push(IncompleteReason::ScanSliceCapped);
+    }
+    if slice_stands && !facts.scan_outcome.is_complete() {
+        reasons.push(IncompleteReason::ScanIncomplete {
+            outcome: facts.scan_outcome,
+        });
+    }
+    if remaining_checkouts > 0 {
+        reasons.push(IncompleteReason::CheckoutsRemaining {
+            count: remaining_checkouts,
+        });
+    }
+    if facts.remaining_stores {
+        reasons.push(IncompleteReason::StoresRemaining);
+    }
+    if slice_stands && !facts.workspaces_counted {
+        reasons.push(IncompleteReason::WorkspacesUncounted);
+    }
+    if slice_stands && facts.workspaces_unmeasured > 0 {
+        reasons.push(IncompleteReason::WorkspacesUnmeasured {
+            count: facts.workspaces_unmeasured,
+        });
+    }
+    if report.error_count > 0 {
+        reasons.push(IncompleteReason::TraversalErrors {
+            count: report.error_count,
+        });
+    }
+    if slice_stands && facts.earlier_slice_errors {
+        reasons.push(IncompleteReason::EarlierSliceErrors);
+    }
+    if slice_stands && facts.earlier_slice_invalidated {
+        reasons.push(IncompleteReason::EarlierSliceInvalidated);
+    }
+    let deferred = tracker.directories_deferred();
+    if deferred > 0 {
+        reasons.push(IncompleteReason::DirectoriesDeferred { count: deferred });
+    }
+    let failed_removals = report.failed_removals();
+    if failed_removals > 0 {
+        reasons.push(IncompleteReason::RemovalsFailed {
+            count: failed_removals,
+        });
+    }
+    let failed_trims = report.failed_trims();
+    if failed_trims > 0 {
+        reasons.push(IncompleteReason::TrimsFailed {
+            count: failed_trims,
+        });
+    }
+    if helpers.refused > 0 {
+        reasons.push(IncompleteReason::HelperLimitReached {
+            refused: helpers.refused,
+        });
+    }
+    if facts.post_scan_incomplete {
+        reasons.push(IncompleteReason::PostScanIncomplete);
+    }
+    report.incomplete = reasons;
+    report.budget = BudgetUse::of(tracker, helpers);
+}
+
 fn maintain_inner(
     settings: &Settings,
     context: &Context<'_>,
     budget: &Budget,
     clock: &mut dyn FnMut() -> i64,
     observe_only: bool,
+    mut hooks: MaintainHooks<'_>,
 ) -> Result<MaintenanceReport, String> {
-    let path = context.directories.pressure();
+    let directories = context.directories;
     // An unreadable or malformed pause record fails closed, before any lock or scan.
-    if !observe_only {
-        active_pause(context)?;
+    if !observe_only && let Err(failure) = active_pause(context) {
+        let recorded = record_attempt(directories, AttemptStage::Pause);
+        return Err(with_record_failure(failure, recorded));
     }
-
-    let first = settings
-        .roots
-        .first()
-        .ok_or("the settings name no root, so Suds has no development storage to measure")?;
+    let Some(first) = settings.roots.first() else {
+        let failure =
+            "the settings name no root, so Suds has no development storage to measure".to_owned();
+        let recorded = record_attempt(directories, AttemptStage::Roots);
+        return Err(with_record_failure(failure, recorded));
+    };
     // Coordinate concurrent maintenance callers before scanning the workspace.
-    let _maintain_lock = registry::lock_bounded(
-        &path.with_extension("maintain.lock"),
+    let maintain_lock = match registry::lock_bounded(
+        &directories.pressure().with_extension("maintain.lock"),
         &budget.cancel,
         std::time::Duration::from_secs(5),
         "maintain",
-    )?;
+    ) {
+        Ok(lock) => lock,
+        Err(failure) => {
+            let recorded = record_attempt(directories, AttemptStage::Lock);
+            return Err(with_record_failure(failure, recorded));
+        }
+    };
+    let result = maintain_locked(settings, context, budget, clock, observe_only, first);
+    // The record follows the order of the lock only while this run holds it. A record written after the lock drops
+    // could replace the record of a run that took the lock later.
+    let recorded = match result {
+        Ok(mut report) => {
+            let written = record_run(
+                directories,
+                RunOutcome::Measured {
+                    partial: report.is_partial(),
+                    report: &report,
+                },
+            );
+            report.record_failure = written.err();
+            Ok(report)
+        }
+        Err(failure) => {
+            let written = record_run(
+                directories,
+                RunOutcome::Failed {
+                    stage: "maintenance",
+                },
+            );
+            Err(with_record_failure(failure, written))
+        }
+    };
+    if let Some(after_record) = hooks.after_record.as_mut() {
+        after_record();
+    }
+    drop(maintain_lock);
+    if let Some(after_unlock) = hooks.after_unlock.as_mut() {
+        after_unlock();
+    }
+    recorded
+}
+
+/// The run itself, while it holds the maintenance lock.
+fn maintain_locked(
+    settings: &Settings,
+    context: &Context<'_>,
+    budget: &Budget,
+    clock: &mut dyn FnMut() -> i64,
+    observe_only: bool,
+    first: &Path,
+) -> Result<MaintenanceReport, String> {
+    let path = context.directories.pressure();
     // Read the pause after acquiring the lock, so a pause that arrives during contention holds a queued run too. A
     // pause stops reclamation and never the reading: the paused run takes the bounded observation slice, so a
     // client's wait for the next pressure reading ends while the pause holds recovery.
@@ -412,6 +847,23 @@ fn maintain_inner(
     let slice_incomplete =
         slice.slice_capped || !scan.outcome.is_complete() || has_remaining || remaining_stores;
     let workspaces_ok = prior_workspaces_counted || slice.workspaces_complete;
+    let mut facts = RunFacts {
+        slice_capped: slice.slice_capped,
+        scan_outcome: scan.outcome,
+        remaining_stores,
+        workspaces_counted: workspaces_ok,
+        workspaces_unmeasured: scan
+            .workspaces
+            .iter()
+            .filter(|workspace| !workspace.measured)
+            .count(),
+        earlier_slice_errors: prior_had_errors,
+        earlier_slice_invalidated: prior_invalidated,
+        post_scan_incomplete: false,
+        post_scan_complete: false,
+        stopped_in: None,
+    };
+    facts.end_phase(&tracker, Phase::Scan);
     let full_scan_complete = !slice_incomplete
         && workspaces_ok
         && !had_errors_any
@@ -555,8 +1007,10 @@ fn maintain_inner(
     write_pressure(&path, &reading)?;
     let initial_outcome = if full_scan_complete {
         ExecutionOutcome::Complete
-    } else if tracker.is_stopped() {
-        tracker.outcome(had_errors_any)
+    } else if let (Some(_), Some(cause)) = (facts.stopped_in, tracker.stop_cause()) {
+        // Only a stop that the scan met counts here. A check made only to report would create a stop that denied
+        // no work.
+        stopped_outcome(cause)
     } else if slice.slice_capped {
         ExecutionOutcome::Exhausted
     } else if slice_incomplete {
@@ -582,6 +1036,9 @@ fn maintain_inner(
         filesystem_available_after_bytes: available_before,
         reclaim: None,
         stores: None,
+        incomplete: Vec::new(),
+        budget: BudgetUse::of(&tracker, HelperUse::default()),
+        record_failure: None,
     };
     if observe_only || !settings.standing_approval {
         persist_cursor(
@@ -591,6 +1048,13 @@ fn maintain_inner(
             false,
             slice_incomplete,
         )?;
+        conclude(
+            &mut report,
+            &facts,
+            &tracker,
+            remaining_pending.len(),
+            HelperUse::default(),
+        );
         return Ok(report);
     }
     let completed_set: HashSet<PathBuf> = completed_this_run.iter().cloned().collect();
@@ -613,6 +1077,13 @@ fn maintain_inner(
             false,
             slice_incomplete,
         )?;
+        conclude(
+            &mut report,
+            &facts,
+            &tracker,
+            remaining_pending.len(),
+            HelperUse::default(),
+        );
         return Ok(report);
     }
 
@@ -625,9 +1096,12 @@ fn maintain_inner(
         checkouts: CheckoutScope::DerivedOnly,
         tolerate_unreadable_processes: settings.tolerate_unreadable_processes,
     };
-    let helper_runner = crate::helper::HelperRunner::new(
-        crate::helper::HelperPolicy::for_maintenance(Arc::clone(&budget.cancel), budget.deadline),
-    );
+    // The helpers note in the tracker each stop that refuses their launch, so the report names the stop that held
+    // back the reclamation.
+    let helper_runner = crate::helper::HelperRunner::new(crate::helper::HelperPolicy {
+        tracker: Some(Arc::clone(&tracker)),
+        ..crate::helper::HelperPolicy::for_maintenance(Arc::clone(&budget.cancel), budget.deadline)
+    });
     let bounded_git = context.git.clone().with_runner(Arc::clone(&helper_runner));
     let observed = Observed {
         liveness: &Liveness::observe_with_runner(&helper_runner),
@@ -682,7 +1156,8 @@ fn maintain_inner(
         completed_this_run.retain(|path| !budget_deferred.contains(path));
         remaining_pending.extend(budget_deferred);
     }
-    let run_incomplete = slice_incomplete || !remaining_pending.is_empty() || tracker.is_stopped();
+    let run_incomplete =
+        slice_incomplete || !remaining_pending.is_empty() || tracker.stop_cause().is_some();
     persist_cursor(
         &completed_this_run,
         &remaining_pending,
@@ -691,6 +1166,7 @@ fn maintain_inner(
         run_incomplete,
     )?;
     report.reclaim = Some(reclaim_report);
+    facts.end_phase(&tracker, Phase::Reclaim);
     report.entries_visited = tracker.entries_visited();
     report.directories_deferred = tracker.directories_deferred();
     report.draining_workers = tracker.draining_workers();
@@ -698,7 +1174,7 @@ fn maintain_inner(
     // Automatic maintenance skips unbounded external store adapters (such as
     // `docker system df` and blocking CLI trims) and runs only in-process
     // eviction on a complete initial pass with remaining budget.
-    if single_pass_complete && !tracker.is_stopped() {
+    if single_pass_complete && !facts.deny(&tracker, Phase::Stores) {
         let mut budgets = Budgets::default();
         for (id, bytes) in &settings.budgets {
             budgets.set(id, *bytes);
@@ -727,13 +1203,14 @@ fn maintain_inner(
             )
             .map_err(|err| err.to_string())?,
         );
+        facts.end_phase(&tracker, Phase::Stores);
     }
 
     // Publish a post-maintenance observation sharing the same tracker when the
     // pass finished all checkouts and remaining budget permits. An incomplete
     // post-observation never erases an active `lower_since` window established
     // by a complete initial observation unless its lower bound raises pressure.
-    if !run_incomplete && !tracker.is_stopped() {
+    if !run_incomplete && !facts.deny(&tracker, Phase::PostScan) {
         let empty_checkouts = HashSet::new();
         let empty_stores = HashSet::new();
         let post_slice = development::inspect_with_tracker(
@@ -773,11 +1250,18 @@ fn maintain_inner(
             write_pressure(&path, &post_reading)?;
             report.pressure = post_reading;
         }
+        // A stop that the measurement met cut it short, and otherwise its own gaps left it short. The live cancellation
+        // flag decides nothing here, since it can rise after the measurement finished.
         report.outcome = if post_complete {
             ExecutionOutcome::Complete
+        } else if let Some(cause) = tracker.stop_cause() {
+            stopped_outcome(cause)
         } else {
-            tracker.outcome(post_inspection.error_count > 0 || report.error_count > 0)
+            ExecutionOutcome::Partial
         };
+        facts.post_scan_incomplete = !post_complete;
+        facts.post_scan_complete = post_complete;
+        facts.end_phase(&tracker, Phase::PostScan);
         report.filesystem_available_after_bytes = available_after;
         if post_inspection.error_count > 0 {
             report.error_count = report
@@ -788,13 +1272,23 @@ fn maintain_inner(
     } else {
         let post_audited = arena::audit(first, &others, settings.ceiling_bytes)?;
         report.filesystem_available_after_bytes = Some(post_audited.available_bytes);
-        if tracker.is_stopped() {
-            report.outcome = tracker.outcome(report.error_count > 0);
+        if let (Some(_), Some(cause)) = (facts.stopped_in, tracker.stop_cause()) {
+            report.outcome = stopped_outcome(cause);
         }
     }
     report.entries_visited = tracker.entries_visited();
     report.directories_deferred = tracker.directories_deferred();
     report.draining_workers = tracker.draining_workers();
+    conclude(
+        &mut report,
+        &facts,
+        &tracker,
+        remaining_pending.len(),
+        HelperUse {
+            charged: helper_runner.launches(),
+            refused: helper_runner.refused_launches(),
+        },
+    );
     Ok(report)
 }
 
@@ -809,4 +1303,117 @@ fn write_pressure(path: &Path, reading: &Pressure) -> Result<(), String> {
     let failed = |err: std::io::Error| format!("could not write {}: {err}", path.display());
     let text = serde_json::to_vec_pretty(reading).map_err(|err| failed(err.into()))?;
     write_staged(path, &text).map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The report of a complete run that touched nothing.
+    fn complete_report(tracker: &BudgetTracker) -> MaintenanceReport {
+        MaintenanceReport {
+            schema: MAINTENANCE_SCHEMA.to_owned(),
+            pressure: Pressure {
+                schema: pressure::PRESSURE_SCHEMA.to_owned(),
+                observed_at: timestamp::format_utc(0),
+                level: pressure::Level::Normal,
+                lower_since: None,
+                usage_bytes: 0,
+                ceiling_bytes: 1,
+                enforced: false,
+                filesystem_available_bytes: None,
+                filesystem_capacity_bytes: None,
+                complete: true,
+            },
+            outcome: ExecutionOutcome::Complete,
+            paused: false,
+            pause_reason: None,
+            entries_visited: 0,
+            directories_deferred: 0,
+            draining_workers: 0,
+            error_count: 0,
+            errors: Vec::new(),
+            standing_approval: true,
+            filesystem_available_before_bytes: None,
+            filesystem_available_after_bytes: None,
+            reclaim: None,
+            stores: None,
+            incomplete: Vec::new(),
+            budget: BudgetUse::of(tracker, HelperUse::default()),
+            record_failure: None,
+        }
+    }
+
+    fn complete_facts() -> RunFacts {
+        RunFacts {
+            slice_capped: false,
+            scan_outcome: ExecutionOutcome::Complete,
+            remaining_stores: false,
+            workspaces_counted: true,
+            workspaces_unmeasured: 0,
+            earlier_slice_errors: false,
+            earlier_slice_invalidated: false,
+            post_scan_incomplete: false,
+            post_scan_complete: true,
+            stopped_in: None,
+        }
+    }
+
+    #[test]
+    fn a_stop_that_arrives_between_phases_belongs_to_the_phase_that_it_denies() {
+        let tracker = BudgetTracker::new(Budget::default());
+        let mut facts = complete_facts();
+        facts.end_phase(&tracker, Phase::Reclaim);
+        // A cancellation that arrives once the reclamation finished denies the stores, not the reclamation.
+        tracker
+            .cancel_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        facts.end_phase(&tracker, Phase::Reclaim);
+        assert_eq!(facts.stopped_in, None);
+        assert!(facts.deny(&tracker, Phase::Stores));
+        assert_eq!(facts.stopped_in, Some(Phase::Stores));
+        // A later guard keeps the first denied phase.
+        assert!(facts.deny(&tracker, Phase::PostScan));
+        assert_eq!(facts.stopped_in, Some(Phase::Stores));
+
+        let mut report = complete_report(&tracker);
+        conclude(&mut report, &facts, &tracker, 0, HelperUse::default());
+        assert_eq!(
+            report.incomplete,
+            [IncompleteReason::BudgetStopped {
+                cause: StopCause::Cancelled,
+                phase: Phase::Stores,
+            }]
+        );
+    }
+
+    #[test]
+    fn only_a_refused_helper_launch_marks_the_run_short() {
+        let tracker = BudgetTracker::new(Budget::default());
+        let facts = complete_facts();
+        let mut used = complete_report(&tracker);
+        let all_allowed = HelperUse {
+            charged: crate::helper::MAINTENANCE_MAX_LAUNCHES,
+            refused: 0,
+        };
+        conclude(&mut used, &facts, &tracker, 0, all_allowed);
+        assert_eq!(used.incomplete, []);
+        assert!(!used.is_partial());
+        assert_eq!(used.budget.helper_launches, 256);
+        assert_eq!(used.budget.helper_launches_refused, 0);
+
+        let mut refused = complete_report(&tracker);
+        let one_refused = HelperUse {
+            charged: crate::helper::MAINTENANCE_MAX_LAUNCHES,
+            refused: 1,
+        };
+        conclude(&mut refused, &facts, &tracker, 0, one_refused);
+        assert!(refused.is_partial());
+        let serialized = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            serialized["incomplete"],
+            serde_json::json!([{"reason": "helper_limit_reached", "refused": 1}])
+        );
+        assert_eq!(serialized["budget"]["helper_launches_refused"], 1);
+    }
 }

@@ -9,17 +9,19 @@ on:
   # they build.
   workflow_call:
     inputs:
-      cache:
-        description: Whether the run reads and writes the shared caches
+      # A run that names no input, as a push or a pull request does, keeps its caches.
+      cold:
+        description: Whether the run builds without the shared caches
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  # A calling workflow's name joins the group, so a release's checks never cancel a branch's own CI run.
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # A cold run that a release or a rehearsal calls takes a group of its own run, so its caller alone decides what
+  # cancels it, and it never cancels a branch's own CI run.
+  group: ci-${{ github.event.pull_request.number || github.ref }}${{ inputs.cold && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -54,10 +56,10 @@ jobs:
       - name: 🧰 Mise
         uses: jdx/mise-action@v4
         with:
-          cache: ${{ inputs.cache != false }}
+          cache: ${{ !inputs.cold }}
 
       - name: 📦 Cargo Cache
-        if: inputs.cache != false
+        if: ${{ !inputs.cold }}
         uses: actions/cache@v6
         with:
           path: |

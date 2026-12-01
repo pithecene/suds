@@ -58,8 +58,10 @@ jobs:
       # The release refuses a version below a released one, so the rehearsal does too.
       - name: 🔢 Refuse a Version Below a Release
         run: |-
-          # The remote's tag names, read without a fetch, so the tag that the check recorded stays as it was.
-          newest="$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          # The remote's tag names, read without a fetch, so the tag that the check recorded stays as it was. The listing
+          # runs alone, so a failed read stops the step, and only a whole ref of the form refs/tags/vX.Y.Z counts.
+          refs="$(git ls-remote --tags --refs origin 'v*')"
+          newest="$(printf '%s\n' "$refs" | awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ { print substr($2, 11) }' | sort -V | tail -n 1)"
           if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "v${VERSION}" | sort -V | tail -n 1)" != "v${VERSION}" ]; then
             echo "${VERSION} is lower than the released ${newest}" >&2
             exit 1
@@ -82,7 +84,7 @@ jobs:
     needs: [release_check]
     uses: ./.github/workflows/ci.yml
     with:
-      cache: false
+      cold: true
 
   archives:
     name: 📦 Archive (${{ matrix.platform }})

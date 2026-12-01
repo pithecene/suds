@@ -72,15 +72,14 @@ jobs:
             exit 1
           fi
 
-      # A release that packed the desktop application holds it in each Linux archive, and the tag's own workflow
-      # says whether it did, so an earlier release meets the contract under which it shipped.
+      # Each Linux archive holds the desktop application as bin/suds-desktop (docs/guides/desktop.md), from v0.1.5 on.
+      # The releases v0.1.0 to v0.1.4 packed the command-line program alone.
       - name: 🧪 Run the Archive's Command
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |-
-          git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
           set --
-          if [ "$RUNNER_OS" = Linux ] && git grep -q suds-desktop "$TAG" -- .github/workflows/release.yaml .github/scripts/archive.sh; then
+          if [ "$RUNNER_OS" = Linux ] && [ "$(printf '%s\n%s\n' v0.1.4 "$TAG" | sort -V | tail -n 1)" != v0.1.4 ]; then
             set -- desktop
           fi
           sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-${PLATFORM}.tar.gz" "${TAG#v}" "$@"

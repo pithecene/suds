@@ -25,6 +25,13 @@ home="$scratch/home"
 mkdir "$unpacked" "$home"
 tar -xzf "$archive" -C "$unpacked"
 
+# The archive's root keeps an installation's usual mode, so every account reaches what it unpacks.
+root_mode="$(tar -tvzf "$archive" | awk 'NR == 1 { print $1 }')"
+if [ "$root_mode" != drwxr-xr-x ]; then
+    echo "archive-smoke.sh: $archive packs its root with the mode $root_mode, not drwxr-xr-x" >&2
+    exit 1
+fi
+
 # A file without the execute permission installs a command that no person can run.
 if [ ! -f "$unpacked/bin/suds" ] || [ ! -x "$unpacked/bin/suds" ]; then
     echo "archive-smoke.sh: $archive holds no executable file at bin/suds" >&2

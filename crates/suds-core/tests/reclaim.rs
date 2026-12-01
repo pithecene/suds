@@ -2168,3 +2168,53 @@ fn a_plan_names_a_recent_and_an_uncommitted_change_of_a_landed_checkout() {
     let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Landed, at);
     first_reason_agrees(&first, &every, &fixture.linked);
 }
+
+/// Build output holds a directory that Suds cannot read, so Git's walk of the
+/// output runs over entries that Suds could not read, and the plan states no
+/// fact of that walk.
+#[test]
+fn a_plan_runs_no_walk_of_git_over_an_unread_entry() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let fixture = Fixture::new();
+    let locked = fixture.linked.join("target/locked");
+    fs::create_dir(&locked).unwrap();
+    write(&locked.join("notes.txt"), "notes");
+    // The superuser reads every directory, so the test holds only for an
+    // ordinary user.
+    if fs::symlink_metadata(&locked).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&nobody(), at);
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = fixture.linked.join("target");
+    assert_eq!(listed_reasons(&every, &target), [Kept::Unverified]);
+    let candidate = find(&every, &target);
+    assert!(
+        !candidate
+            .evidence
+            .iter()
+            .any(|fact| fact.starts_with("Git ")),
+        "{:?}",
+        candidate.evidence
+    );
+    first_reason_agrees(&first, &every, &target);
+}
+
+/// No client reported the landed checkout's head, and a tracked file changed,
+/// so both keep the checkout.
+#[test]
+fn a_plan_names_a_change_beside_a_missing_landed_release() {
+    let fixture = Fixture::new();
+    write(&fixture.linked.join("src/lib.rs"), "pub fn g() {}");
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_judged(&nobody(), CheckoutScope::Landed, at, true);
+    assert_eq!(
+        listed_reasons(&every, &fixture.linked),
+        [Kept::NoLandedRelease, Kept::UncommittedChanges]
+    );
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Landed, at);
+    first_reason_agrees(&first, &every, &fixture.linked);
+}

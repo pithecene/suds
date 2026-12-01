@@ -141,6 +141,9 @@ impl Default for HelperPolicy {
     }
 }
 
+/// The most external programs that one unattended maintenance run launches.
+pub const MAINTENANCE_MAX_LAUNCHES: u64 = 256;
+
 impl HelperPolicy {
     /// Bounded helper policy for unattended maintenance runs.
     pub fn for_maintenance(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
@@ -149,7 +152,7 @@ impl HelperPolicy {
             per_call_timeout: DEFAULT_PER_CALL_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             min_launch_interval: Duration::from_millis(25),
-            max_launches: Some(256),
+            max_launches: Some(MAINTENANCE_MAX_LAUNCHES),
             cancel,
             deadline,
             background_priority: true,

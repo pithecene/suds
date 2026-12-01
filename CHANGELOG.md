@@ -11,7 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **The last maintenance run keeps its report**: each `suds maintain` that measures writes its report to `maintain-last.json` in Suds' state directory, with whether the run ended partial, or the stage at which the run failed. A scheduled run prints only a summary, which launchd discards and systemd journals, so before this change nothing kept the reason that a scheduled run ended partial.
+- **The last maintenance run keeps its report**: each `suds maintain` writes its report to `maintain-last.json` in Suds' state directory while it holds the maintenance lock, so the records follow the lock's order. The report names each condition that left the run short, such as a budget's stop with its cause and phase, and the budget that the run used. An attempt that fails before the lock writes only `maintain-attempt.json`. Before this change nothing kept the reason that a scheduled run ended partial.
 
 ## [0.1.11] - 2026-11-30
 

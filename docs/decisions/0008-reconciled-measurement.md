@@ -124,11 +124,14 @@ resolved Suds state.
    immediately, and so does a fresh physical sample of a volume at that
    level. A fresh physical sample at `hard` stays authoritative on its own. A
    fall needs two distinct, qualified reconciliation results separated by the
-   recovery gap. Each result has complete coverage, fresh evidence, and
-   arena evidence that establishes the lower level, and each carries a fresh
-   physical sample below the threshold for every relevant volume. Between the
-   two, the later result must add new reconciliation work: a discovery of
-   the scope's membership and the refresh of the units that the queue chose.
+   recovery gap. Each result has complete coverage and fresh evidence, and
+   its arena evidence lies below the held level's threshold by an exact value
+   or a qualified upper bound. A lower bound never proves a fall. Each result
+   also carries a physical sample below that threshold for every relevant
+   volume, and the later result samples each volume again after the earlier
+   result. Between the two, the later result must add new reconciliation
+   work: a discovery of the scope's membership and the refresh of the units
+   that the queue chose.
    A unit whose observation stays qualified, fresh, and free of any known
    invalidation keeps it, so a fall never waits for Suds to measure every
    unchanged unit again. Republishing a generation, advancing a timestamp, or
@@ -163,9 +166,10 @@ resolved Suds state.
      admission explicitly, with a diagnosed reason, rather than admit work
      unsafely.
    - C7: The floor of a reader after activation is a Bosun release whose
-     tested capabilities read the added fields with this eligibility, and
-     whose binary each consumer on the host runs. Neither a
-     specification's text nor a merged pull request establishes the floor. A downgrade below that floor is
+     tested capabilities read the added fields with this eligibility. Each
+     binary that a consumer on the host runs must meet that tested floor,
+     whatever its release. Neither a specification's text nor a merged pull
+     request establishes the floor. A downgrade below that floor is
      unsupported, so a host leaves activation before any reader below the
      floor runs there, as C5 requires in reverse. The guarantees of a
      rollback hold only for readers that enforce STORAGE §5.1. An older
@@ -229,15 +233,17 @@ measurements stay outside the repository.
   `storage.max_age`.
 - **Recovery gap: 300 seconds**, the current transition period and the
   default `storage.max_age` of Bosun's reader.
-- **Allocation certainty** follows decision 7. A provider whose method can
-  overcount, such as one that charges a partly diverged clone group in full,
-  yields an upper bound, and one whose method can undercount yields a lower
-  bound. Neither raises nor lowers a level beyond what its bound
+- **Allocation certainty** follows decision 7. A provider yields an upper
+  bound only with proof that its method cannot undercount, and a lower bound
+  only with proof that it cannot overcount. A method without such proof, and
+  a total that combines bounds of both directions, yields an unbounded
+  estimate. Neither bound raises nor lowers a level beyond what it
   establishes.
 - **The store's form: one staged file for each generation**, written through
   the existing staged-file pattern and renamed into place, as the initial
-  choice. A generation commits by that rename, and its durability includes
-  the directory entry, so Suds syncs the parent directory as well. The task
+  choice. The rename replaces the previous generation atomically, and the
+  generation commits only once the parent directory's sync also succeeds.
+  Suds publishes and acknowledges a generation only after that sync. The task
   **inventory** qualifies the choice by the inventory's size and the cost of
   its persistence.
 - **Resource envelope: 300 seconds, 5,000,000 entries, and 256 helper
@@ -267,15 +273,18 @@ Bosun's released reader ignores fields that it does not know.
   holds null when no evidence qualifies. `evidence_max_age` states the
   evidence's limit. `coverage`, `certainty`, `generation`, and `identity`
   state decision 7's coverage and allocation certainty, the generation, and a
-  fingerprint of decision 1's identity. `eligible` states the reading's
+  fingerprint of decision 1's identity. `physical_oldest_at` states when Suds
+  took the oldest physical sample that a relevant volume needs. `eligible` states the reading's
   eligibility, and `reasons` names each condition that makes it ineligible.
 - **Eligibility.** A reading marked `reconciled` is eligible only when each
   of these holds. Its identity matches the reader's own, and its coverage is
   complete. `published_at` lies within the reader's `storage.max_age`, 300
   seconds by default, and `evidence_oldest_at` lies within
   `evidence_max_age`, 2,100 seconds initially. Neither limit replaces the
-  other. A discovery of the scope's membership lies within the evidence's
-  limit, and every relevant volume carries a fresh physical sample. The
+  other. The scope's latest discovery of membership
+  stays within the evidence's limit. `physical_oldest_at` stays within the
+  reader's `storage.max_age`, which lets the reader check each physical
+  sample's age at admission. The
   arena's evidence establishes which side of the `hard` threshold it lies
   on. A reading marked `reconciled` with a missing or foreign identity is
   ineligible, never read as legacy. An ineligible reading starts no governed

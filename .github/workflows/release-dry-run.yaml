@@ -1,0 +1,130 @@
+# Rehearses a release of Suds without a tag. A person starts the run on a
+# branch with a version and the release notes. The run holds the manifest, the
+# version's order, the changelog, and the notes to the release's gates. It runs
+# the checks of CI on each platform, and it builds and runs each platform's
+# archive with the release's own scripts. The run's token reads the repository
+# and writes nothing, so the run publishes no archive and no release.
+
+name: 🧪 Release Dry Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to rehearse, such as 0.1.12
+        required: true
+        type: string
+      notes:
+        description: The release notes' text, as `gh workflow run -f notes="$(cat notes.md)"` passes it
+        required: true
+        type: string
+
+env:
+  VERSION: ${{ inputs.version }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dry-run-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: true
+
+jobs:
+  release_check:
+    name: 🧾 Release Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The release check's own image, so the rehearsal holds the notes to the same gate.
+    container:
+      image: ghcr.io/pithecene/bosun:0.35.0
+      credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 🔎 Match the Version and the Manifest
+        run: |-
+          if ! expr "X${VERSION}" : 'X[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' > /dev/null; then
+            echo "${VERSION} is not a version of the form X.Y.Z" >&2
+            exit 1
+          fi
+          if ! grep -Fqx "version = \"${VERSION}\"" Cargo.toml; then
+            echo "Cargo.toml states no version ${VERSION}" >&2
+            exit 1
+          fi
+
+      # The release refuses a version below a released one, so the rehearsal does too.
+      - name: 🔢 Refuse a Version Below a Release
+        run: |-
+          # The remote's tag names, read without a fetch, so the tag that the check recorded stays as it was. The listing
+          # runs alone, so a failed read stops the step, and only a whole ref of the form refs/tags/vX.Y.Z counts.
+          refs="$(git ls-remote --tags --refs origin 'v*')"
+          newest="$(printf '%s\n' "$refs" | awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ { print substr($2, 11) }' | sort -V | tail -n 1)"
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "v${VERSION}" | sort -V | tail -n 1)" != "v${VERSION}" ]; then
+            echo "${VERSION} is lower than the released ${newest}" >&2
+            exit 1
+          fi
+
+      - name: 🧾 Check the Changelog
+        run: release-gate check CHANGELOG.md
+
+      # The notes arrive as text, so the gate reads no path of the runner.
+      - name: 🧾 Check the Release Notes
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |-
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/release-notes.md"
+          release-gate notes --changelog CHANGELOG.md --version "${VERSION}" "$RUNNER_TEMP/release-notes.md"
+
+  # CI's own checks run at the release's commit, every platform's included, without the shared caches.
+  verify:
+    name: ✅ Verify
+    needs: [release_check]
+    uses: ./.github/workflows/ci.yml
+    with:
+      cold: true
+
+  archives:
+    name: 📦 Archive (${{ matrix.platform }})
+    needs: [release_check, verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 🧰 Mise
+        uses: jdx/mise-action@v4
+        with:
+          cache: false
+
+      - name: 🧱 Install the Desktop Application's Libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
+
+      - name: 🔨 Build the Archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: sh .github/scripts/archive.sh "$VERSION" "$PLATFORM" "$RUNNER_TEMP/archives"
+
+      - name: 🧪 Run the Archive's Command
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |-
+          # A Linux archive holds the desktop application too.
+          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set --; fi
+          sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-$VERSION-$PLATFORM.tar.gz" "$VERSION" "$@"

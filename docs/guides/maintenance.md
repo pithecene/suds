@@ -50,15 +50,31 @@ build state, and each store. Docker keeps its own storage, which the usage
 leaves out. The `pressure` command prints the last reading and measures
 nothing, so a client can read it before each start.
 
-Each run that measures also writes its report to `maintain-last.json` in
-the state directory. Its `partial` field states the run's result before
-its output: an incomplete measurement, a traversal error, a removal that
-failed, or a trim that failed. That result sets status 1 once the run
-prints its report. A run that fails names only the stage that failed,
-`settings` or `maintenance`, since a failure's message can quote a value
-from a file. A scheduled run prints only a summary, so this record keeps
-the reason that a scheduled run ended partial, such as a traversal error or
-an exhausted budget. A failure to write the record changes no run's status.
+Each run that holds the maintenance lock writes its report to
+`maintain-last.json` in the state directory before it lets the lock go. The
+records keep the lock's order. The options
+`--status`, `--pause`, and `--resume` take no maintenance lock and write
+neither `maintain-last.json` nor `maintain-attempt.json`, although `--pause`
+writes `pause.json` and `--resume` removes it. The record's `partial` field states the run's result before its
+output: an incomplete reading or outcome, a traversal error, a removal that
+failed, a trim that failed, or any condition in the report's `incomplete`
+list. That result sets status 1 once the run prints its report. The
+`incomplete` list names each condition that left the run short. A budget's
+stop appears with its cause and the first phase whose work it denied, which
+may be a phase that it kept from starting. The list also gives
+the number of checkouts that the cursor keeps for a later run, the errors of
+an earlier slice, and helper launches that the limit refused. The report's
+`budget` states the entries, the time, and the helper launches that the run
+charged, beside their limits. A charged launch can still fail to start. A scheduled run prints only a
+summary, so this record keeps the reason that a scheduled run ended partial.
+
+A run that fails under the lock records only its stage, `maintenance`,
+since a failure's message can quote a value from a file. An attempt that
+fails before it holds the lock writes `maintain-attempt.json` instead, with
+its stage: `settings`, `pause`, `roots`, or `lock`. Such an attempt never
+replaces the record of a run, which may be newer. A failure to write either
+record changes no run's status. The printed report names such a failure in
+`record_failure`, and the message of a failed run names it.
 
 | Level | Usage | A client's response |
 | :--- | :--- | :--- |

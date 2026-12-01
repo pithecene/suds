@@ -124,6 +124,10 @@ pub struct HelperPolicy {
     pub deadline: Option<Instant>,
     /// Apply OS background priority to helper worker threads.
     pub background_priority: bool,
+    /// The tracker of the enclosing operation. Each check that refuses or stops a helper on the operation's cancellation
+    /// or deadline notes that cause there, so the operation's report names the stop that denied the helper. A runner
+    /// with a tracker takes its cancellation flag and its deadline from the tracker's budget.
+    pub tracker: Option<Arc<budget::BudgetTracker>>,
 }
 
 impl Default for HelperPolicy {
@@ -137,9 +141,13 @@ impl Default for HelperPolicy {
             cancel: Arc::new(AtomicBool::new(false)),
             deadline: None,
             background_priority: false,
+            tracker: None,
         }
     }
 }
+
+/// The most external programs that one unattended maintenance run launches.
+pub const MAINTENANCE_MAX_LAUNCHES: u64 = 256;
 
 impl HelperPolicy {
     /// Bounded helper policy for unattended maintenance runs.
@@ -149,10 +157,11 @@ impl HelperPolicy {
             per_call_timeout: DEFAULT_PER_CALL_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             min_launch_interval: Duration::from_millis(25),
-            max_launches: Some(256),
+            max_launches: Some(MAINTENANCE_MAX_LAUNCHES),
             cancel,
             deadline,
             background_priority: true,
+            tracker: None,
         }
     }
 }
@@ -246,6 +255,8 @@ pub struct HelperRunner {
     in_flight: Arc<AtomicUsize>,
     draining: Arc<AtomicUsize>,
     launches: AtomicU64,
+    /// Launches that the launch limit refused.
+    refused_launches: AtomicU64,
     last_launch: Mutex<Option<Instant>>,
 }
 
@@ -264,15 +275,65 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Where a helper notes the stop of its operation that refused or ended it.
+#[derive(Clone)]
+struct StopNotes {
+    tracker: Option<Arc<budget::BudgetTracker>>,
+    /// The operation's own deadline, which a call's deadline equals only when the operation's deadline bounds it.
+    operation_deadline: Option<Instant>,
+}
+
+impl StopNotes {
+    fn cancelled(&self) {
+        if let Some(tracker) = &self.tracker {
+            tracker.note_stop(budget::StopCause::Cancelled);
+        }
+    }
+
+    /// Notes the operation's deadline once it has passed and bounded the call, so a call's own timeout notes nothing.
+    fn deadline_reached(&self, call_deadline: Instant) {
+        if let Some(tracker) = &self.tracker
+            && self.operation_deadline == Some(call_deadline)
+            && Instant::now() >= call_deadline
+        {
+            tracker.note_stop(budget::StopCause::Deadline);
+        }
+    }
+}
+
+/// Notes a cancellation of the operation that stops this worker. A slot that the runner already stopped, on a call's
+/// own timeout or on a stop that it noted itself, owes the operation no cause, although the operation's flag may rise
+/// while the worker drains.
+fn note_operation_cancel(slot_cancel: &AtomicBool, shared_cancel: &AtomicBool, notes: &StopNotes) {
+    if slot_cancel.load(Ordering::Acquire) {
+        return;
+    }
+    if shared_cancel.load(Ordering::Acquire) || is_globally_cancelled() {
+        notes.cancelled();
+    }
+}
+
 impl HelperRunner {
-    pub fn new(policy: HelperPolicy) -> Arc<Self> {
+    pub fn new(mut policy: HelperPolicy) -> Arc<Self> {
+        if let Some(tracker) = &policy.tracker {
+            policy.cancel = Arc::clone(&tracker.budget().cancel);
+            policy.deadline = tracker.budget().deadline;
+        }
         Arc::new(HelperRunner {
             policy,
             in_flight: Arc::new(AtomicUsize::new(0)),
             draining: Arc::new(AtomicUsize::new(0)),
             launches: AtomicU64::new(0),
+            refused_launches: AtomicU64::new(0),
             last_launch: Mutex::new(None),
         })
+    }
+
+    fn stop_notes(&self) -> StopNotes {
+        StopNotes {
+            tracker: self.policy.tracker.clone(),
+            operation_deadline: self.policy.deadline,
+        }
     }
 
     pub fn in_flight(&self) -> usize {
@@ -283,8 +344,15 @@ impl HelperRunner {
         self.draining.load(Ordering::Acquire)
     }
 
+    /// The launches that the runner charged against its allowance. A charged launch can still fail to start, through a
+    /// missing program or a cancellation while it waits its turn.
     pub fn launches(&self) -> u64 {
         self.launches.load(Ordering::Acquire)
+    }
+
+    /// The launches that the launch limit refused.
+    pub fn refused_launches(&self) -> u64 {
+        self.refused_launches.load(Ordering::Acquire)
     }
 
     fn effective_deadline(&self) -> Instant {
@@ -304,11 +372,13 @@ impl HelperRunner {
         let cap = self.policy.max_concurrent.max(1);
         loop {
             if self.policy.cancel.load(Ordering::Acquire) || is_globally_cancelled() {
+                self.stop_notes().cancelled();
                 return Err(HelperError::Cancelled {
                     operation: operation.to_owned(),
                 });
             }
             if Instant::now() >= deadline {
+                self.stop_notes().deadline_reached(deadline);
                 return Err(HelperError::TimedOut {
                     operation: operation.to_owned(),
                     program: program.to_path_buf(),
@@ -343,6 +413,7 @@ impl HelperRunner {
         }
         loop {
             if self.policy.cancel.load(Ordering::Acquire) || is_globally_cancelled() {
+                self.stop_notes().cancelled();
                 return Err(HelperError::Cancelled {
                     operation: operation.to_owned(),
                 });
@@ -362,6 +433,7 @@ impl HelperRunner {
                 break;
             };
             if Instant::now() >= deadline {
+                self.stop_notes().deadline_reached(deadline);
                 return Err(HelperError::TimedOut {
                     operation: operation.to_owned(),
                     program: program.to_path_buf(),
@@ -401,7 +473,9 @@ impl HelperRunner {
         guard: G,
         wait_for_reap_on_stop: bool,
     ) -> Result<(HelperOutput, G), HelperError> {
+        let notes = self.stop_notes();
         if self.policy.cancel.load(Ordering::Acquire) || is_globally_cancelled() {
+            notes.cancelled();
             return Err(HelperError::Cancelled {
                 operation: spec.operation,
             });
@@ -409,6 +483,7 @@ impl HelperRunner {
         if let Some(overall) = self.policy.deadline
             && Instant::now() >= overall
         {
+            notes.deadline_reached(overall);
             return Err(HelperError::BudgetExhausted {
                 operation: spec.operation,
                 reason: "operation deadline elapsed".to_owned(),
@@ -420,6 +495,7 @@ impl HelperRunner {
             let next = self.launches.fetch_add(1, Ordering::AcqRel) + 1;
             if next > limit {
                 self.launches.fetch_sub(1, Ordering::AcqRel);
+                self.refused_launches.fetch_add(1, Ordering::AcqRel);
                 return Err(HelperError::BudgetExhausted {
                     operation: spec.operation,
                     reason: format!("launch limit of {limit} reached"),
@@ -442,6 +518,7 @@ impl HelperRunner {
         let operation = spec.operation.clone();
         let program = spec.program.clone();
         let (tx, rx) = mpsc::channel();
+        let worker_notes = notes.clone();
 
         let handle = std::thread::Builder::new()
             .name("suds-helper".to_owned())
@@ -457,6 +534,7 @@ impl HelperRunner {
                     &worker_cancel,
                     &shared_cancel,
                     &worker_pgid,
+                    &worker_notes,
                 );
                 let _ = tx.send(result.map(|output| (output, guard)));
             })
@@ -487,10 +565,12 @@ impl HelperRunner {
         loop {
             let now = Instant::now();
             if self.policy.cancel.load(Ordering::Acquire) || is_globally_cancelled() {
+                notes.cancelled();
                 stop_and_settle(handle);
                 return Err(HelperError::Cancelled { operation });
             }
             if now >= deadline {
+                notes.deadline_reached(deadline);
                 stop_and_settle(handle);
                 return Err(HelperError::TimedOut {
                     operation,
@@ -542,6 +622,7 @@ fn run_worker(
     slot_cancel: &AtomicBool,
     shared_cancel: &AtomicBool,
     child_pgid: &AtomicI32,
+    notes: &StopNotes,
 ) -> Result<HelperOutput, HelperError> {
     let mut command = Command::new(&spec.program);
     command.args(&spec.args);
@@ -578,6 +659,7 @@ fn run_worker(
         || shared_cancel.load(Ordering::Acquire)
         || is_globally_cancelled()
     {
+        note_operation_cancel(slot_cancel, shared_cancel, notes);
         terminate_group(&mut child);
         return Err(HelperError::Cancelled {
             operation: spec.operation,
@@ -630,6 +712,7 @@ fn run_worker(
             || shared_cancel.load(Ordering::Acquire)
             || is_globally_cancelled()
         {
+            note_operation_cancel(slot_cancel, shared_cancel, notes);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::Cancelled {
@@ -637,6 +720,7 @@ fn run_worker(
             });
         }
         if Instant::now() >= deadline {
+            notes.deadline_reached(deadline);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::TimedOut {
@@ -669,13 +753,24 @@ fn run_worker(
             program: spec.program.clone(),
             reason: err.to_string(),
         })?,
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            notes.deadline_reached(deadline);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::TimedOut {
                 operation: spec.operation,
                 program: spec.program,
                 draining: 0,
+            });
+        }
+        // A reader that exits without a result failed, and its time had not run out.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            terminate_group(&mut child);
+            join_readers(out_handle, err_handle);
+            return Err(HelperError::SpawnFailed {
+                operation: spec.operation,
+                program: spec.program,
+                reason: "the helper's output reader exited without a result".to_owned(),
             });
         }
     };
@@ -685,13 +780,24 @@ fn run_worker(
             program: spec.program.clone(),
             reason: err.to_string(),
         })?,
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            notes.deadline_reached(deadline);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::TimedOut {
                 operation: spec.operation,
                 program: spec.program,
                 draining: 0,
+            });
+        }
+        // A reader that exits without a result failed, and its time had not run out.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            terminate_group(&mut child);
+            join_readers(out_handle, err_handle);
+            return Err(HelperError::SpawnFailed {
+                operation: spec.operation,
+                program: spec.program,
+                reason: "the helper's output reader exited without a result".to_owned(),
             });
         }
     };
@@ -709,4 +815,34 @@ fn run_worker(
         stdout,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notes_for(tracker: &Arc<budget::BudgetTracker>) -> StopNotes {
+        StopNotes {
+            tracker: Some(Arc::clone(tracker)),
+            operation_deadline: None,
+        }
+    }
+
+    #[test]
+    fn a_cancellation_after_the_runner_stopped_the_slot_is_no_stop_of_the_helper() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        let slot_cancel = AtomicBool::new(true);
+        let shared_cancel = AtomicBool::new(true);
+        note_operation_cancel(&slot_cancel, &shared_cancel, &notes_for(&tracker));
+        assert_eq!(tracker.stop_cause(), None);
+    }
+
+    #[test]
+    fn a_cancellation_that_stops_a_running_slot_is_noted() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        let slot_cancel = AtomicBool::new(false);
+        let shared_cancel = AtomicBool::new(true);
+        note_operation_cancel(&slot_cancel, &shared_cancel, &notes_for(&tracker));
+        assert_eq!(tracker.stop_cause(), Some(budget::StopCause::Cancelled));
+    }
 }

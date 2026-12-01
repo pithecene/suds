@@ -174,14 +174,36 @@ pub fn unreleased_holder<'a>(
 ) -> Option<(&'a Path, &'a Standing, Result<(), String>)> {
     covering(standings, checkout)
         .into_iter()
-        .find_map(|(path, standing)| match revision(path) {
-            Err(reason) => Some((path, standing, Err(reason))),
-            Ok(current) => (!build_state_released(standing, Some(&current))).then_some((
-                path,
-                standing,
-                Ok(()),
-            )),
-        })
+        .find_map(|(path, standing)| unreleased(path, standing, &revision))
+}
+
+/// Every registration covering `checkout` that [`unreleased_holder`] would
+/// name, in the order of [`covering`], so a reader names each one that holds
+/// the build state.
+pub fn unreleased_holders<'a>(
+    standings: &'a Standings,
+    checkout: &Path,
+    revision: impl Fn(&Path) -> Result<EntryRevision, String>,
+) -> Vec<(&'a Path, &'a Standing, Result<(), String>)> {
+    covering(standings, checkout)
+        .into_iter()
+        .filter_map(|(path, standing)| unreleased(path, standing, &revision))
+        .collect()
+}
+
+/// The registration of `path` when its claims have not each released the
+/// build state, or when `revision` cannot read the checkout's `.git` entry.
+fn unreleased<'a>(
+    path: &'a Path,
+    standing: &'a Standing,
+    revision: &impl Fn(&Path) -> Result<EntryRevision, String>,
+) -> Option<(&'a Path, &'a Standing, Result<(), String>)> {
+    match revision(path) {
+        Err(reason) => Some((path, standing, Err(reason))),
+        Ok(current) => {
+            (!build_state_released(standing, Some(&current))).then_some((path, standing, Ok(())))
+        }
+    }
 }
 
 /// Every registration that covers `checkout`, its own or one above it, in a

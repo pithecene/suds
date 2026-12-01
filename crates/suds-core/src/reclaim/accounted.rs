@@ -14,11 +14,15 @@ pub(super) struct Accounted {
     pub(super) go_caches: Vec<PathBuf>,
 }
 
-pub(super) fn survey(
-    git: &Git,
-    checkout: &Path,
-    commit: &str,
-) -> Result<Accounted, (Kept, String)> {
+/// One condition that keeps a checkout, with the fact that establishes it.
+pub(super) type Problem = (Kept, String);
+
+/// Accounts for every entry of `checkout` against the tree of `commit`. A
+/// failure names each condition that the traversal found, in a fixed order,
+/// so a judgment of the first reason reads the first of them. The account of
+/// each entry runs only after a traversal that found none, since such a
+/// traversal may have missed entries.
+pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Accounted, Vec<Problem>> {
     let unreadable = |path: &Path, reason: &str| {
         (
             Kept::Unverified,
@@ -31,8 +35,10 @@ pub(super) fn survey(
             format!("a mount point stands at {}", path.display()),
         )
     };
-    if scan::mount_at(checkout).map_err(|err| unreadable(checkout, &err.to_string()))? {
-        return Err(mount(checkout));
+    match scan::mount_at(checkout) {
+        Ok(false) => {}
+        Ok(true) => return Err(vec![mount(checkout)]),
+        Err(err) => return Err(vec![unreadable(checkout, &err.to_string())]),
     }
     let mut scan = SharedScan::for_removal();
     let mut entries = Vec::new();
@@ -40,28 +46,32 @@ pub(super) fn survey(
         development::survey_tree_with(checkout, &mut scan, &mut |path, kind| {
             entries.push((path.to_path_buf(), kind));
         });
+    let mut problems = Vec::new();
     if let Some(error) = scan.errors().first() {
-        return Err(unreadable(&error.path, &error.message));
+        problems.push(unreadable(&error.path, &error.message));
     }
     if let Some(path) = scan.first_mount() {
-        return Err(mount(path));
+        problems.push(mount(path));
     }
     if let Some(path) = scan.first_foreign_directory() {
-        return Err((
+        problems.push((
             Kept::OwnedByAnotherUser,
             format!("another user owns {}", path.display()),
         ));
     }
     if let Some(nested) = repositories.first() {
-        return Err((
+        problems.push((
             Kept::HoldsCheckout,
             format!("the checkout {} lies beneath it", nested.display()),
         ));
     }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
 
     let tracked = git
         .tracked_at(checkout, commit)
-        .map_err(|reason| (Kept::Unverified, reason))?;
+        .map_err(|reason| vec![(Kept::Unverified, reason)])?;
     let mut derived = HashSet::new();
     let mut go_caches = Vec::new();
     let git_pointer = checkout.join(".git");
@@ -82,7 +92,7 @@ pub(super) fn survey(
             && let Some(ecosystem) = development::build_state_at(&path)
             && git
                 .ignores_all_entries(checkout, &path)
-                .map_err(|reason| (Kept::Unverified, reason))?
+                .map_err(|reason| vec![(Kept::Unverified, reason)])?
         {
             if ecosystem == Ecosystem::Go {
                 go_caches.push(path.clone());
@@ -90,10 +100,10 @@ pub(super) fn survey(
             derived.insert(path);
             continue;
         }
-        return Err((
+        return Err(vec![(
             Kept::UnaccountedContent,
             format!("Suds could not account for {}", path.display()),
-        ));
+        )]);
     }
     Ok(Accounted { measure, go_caches })
 }

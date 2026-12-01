@@ -2035,6 +2035,10 @@ fn first_reason_agrees(first: &ReclaimPlan, every: &ReclaimPlan, path: &Path) {
     assert_eq!(first.reasons, None);
     let listed = every.reasons.as_ref().unwrap();
     assert_eq!(listed.first().map(|listed| listed.reason), every.kept);
+    // The executor refuses with the last fact of a judgment of the first reason.
+    if let Some(first_listed) = listed.first() {
+        assert_eq!(first.evidence.last(), Some(&first_listed.fact));
+    }
 }
 
 /// No release followed the checkout's registration, so a claim alone keeps
@@ -2102,4 +2106,65 @@ fn a_plan_of_every_reason_removes_what_a_plan_of_the_first_removes() {
         assert_eq!(candidate.reasons.as_deref(), Some(&[][..]));
         first_reason_agrees(&first, &every, candidate.path.as_path());
     }
+}
+
+/// A process works in the checkout and the system hides another, so both keep
+/// its build state, and ending the visible process would not free it.
+#[test]
+fn a_plan_names_a_hidden_process_beside_a_working_one() {
+    let fixture = Fixture::new();
+    let busy = Ok(Liveness::of(vec![fixture.linked.join("src")])
+        .with_unreadable(vec!["4242 (cargo)".to_owned()]));
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&busy, at);
+    let target = fixture.linked.join("target");
+    assert_eq!(
+        listed_reasons(&every, &target),
+        [Kept::InUse, Kept::Unverified]
+    );
+    let first = fixture.plan_with_scope(&busy, CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+}
+
+/// A client registered the main checkout, and no release ended the claim on
+/// the linked checkout beneath it, so both keep the linked checkout's build
+/// state. Ending the registration above leaves the linked checkout's claim.
+#[test]
+fn a_plan_names_a_checkout_claim_beside_a_registration_above_it() {
+    use registry::Event::Registered;
+    let fixture = Fixture::new();
+    let path = fixture.registry();
+    fs::remove_file(&path).unwrap();
+    registry::append(&path, &fixture.repo, "bosun", Some("wf-1"), Registered, 0).unwrap();
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&nobody(), at);
+    let target = fixture.linked.join("target");
+    assert_eq!(
+        listed_reasons(&every, &target),
+        [Kept::Registered, Kept::Claimed]
+    );
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+    // The registration of the main checkout names its own claim alone.
+    assert_eq!(
+        listed_reasons(&every, &fixture.repo.join("target")),
+        [Kept::Registered]
+    );
+}
+
+/// A landed checkout's tracked file changed within the idle time, so the
+/// recent change and the uncommitted change both keep it.
+#[test]
+fn a_plan_names_a_recent_and_an_uncommitted_change_of_a_landed_checkout() {
+    let fixture = Fixture::new();
+    fixture.release_landed();
+    write(&fixture.linked.join("src/lib.rs"), "pub fn g() {}");
+    let at = now();
+    let every = fixture.plan_judged(&nobody(), CheckoutScope::Landed, at, true);
+    assert_eq!(
+        listed_reasons(&every, &fixture.linked),
+        [Kept::RecentlyModified, Kept::UncommittedChanges]
+    );
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Landed, at);
+    first_reason_agrees(&first, &every, &fixture.linked);
 }

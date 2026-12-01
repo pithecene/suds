@@ -562,9 +562,9 @@ fn judged(
             );
             if reasons.first().is_none() {
                 // The entries may have changed since the plan.
-                let go_caches = judge
-                    .unaccounted(path, &mut evidence)
-                    .map_err(|_| evidence.last().cloned().unwrap_or_default())?;
+                let Some(go_caches) = judge.unaccounted(path, &mut reasons, &mut evidence) else {
+                    return Err(evidence.last().cloned().unwrap_or_default());
+                };
                 return Ok(CheckedRemoval {
                     evidence,
                     go_caches,

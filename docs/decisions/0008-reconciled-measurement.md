@@ -125,10 +125,11 @@ resolved Suds state.
    breaks continuity. Unknown never maps to normal, and it implies nothing
    about safety.
 9. **Compatibility invariants.** Every rollout and rollback between a writer
-   under this decision and an older Suds writer or Bosun reader keeps six
+   under this decision and an older Suds writer or Bosun reader keeps seven
    invariants, through a crash and a power loss as well.
    - C1: No reader admits governed work on a reading that is stale,
-     invalid, foreign, or ineligible by Pressure Compatibility.
+     invalid, foreign, or ineligible by the rule that applies to that reading
+     under Pressure Compatibility.
    - C2: Every reader recognizes a durable state as ineligible, and that
      state precedes each commit that makes the published reading unsafe. Such
      a commit invalidates evidence or changes an input of the policy, such as
@@ -144,6 +145,11 @@ resolved Suds state.
      version can act on safely.
    - C6: No step of the rollout stops governed work on a healthy host whose
      evidence is fresh.
+   - C7: The floor of a reader after activation is a Bosun release that reads
+     the added fields with this eligibility. A downgrade below that floor is
+     unsupported, since no publication can hold a release such as Bosun
+     0.33.0 under `storage.hard: proceed`. A host therefore leaves activation
+     before any reader below the floor runs there, as C5 requires in reverse.
    The plan's task **consumers** designs the protocol that keeps them: the
    paths, the activation gate, the handoff at a rollback, the states on the
    wire, and the durability of each file. It proves each invariant against a
@@ -231,7 +237,7 @@ Bosun's released reader ignores fields that it does not know.
   decision's maximum age, and `quality`, `generation`, and `identity` state
   decision 7's quality, the generation, and a fingerprint of decision 1's
   identity.
-- **Eligibility.** A reader treats a reading as eligible only when its
+- **Eligibility.** A reading marked `reconciled` is eligible only when its
   identity matches the reader's own, its quality is complete, and
   `evidence_oldest_at` lies within the smaller of `evidence_max_age` and the
   reader's own maximum age. A reading marked `reconciled` with a missing or
@@ -240,6 +246,10 @@ Bosun's released reader ignores fields that it does not know.
   STORAGE §5.1 grants every partial reading today. What a reader does with an
   eligible reading at `hard` stays Bosun's choice, such as its setting
   `storage.hard`.
+- **An unmarked reading.** A reading without `semantics`, which every writer
+  publishes before activation and an older writer publishes after a
+  rollback, follows the rule of Bosun's STORAGE §5.1 as it stands today,
+  partial readings included.
 - **Rollout.** Decision 9's invariants bind the rollout, and the task
   **consumers** sets its steps and its protocol. Until a host activates the
   new meaning, every publication keeps today's meaning and today's limits,

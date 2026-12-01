@@ -226,12 +226,12 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
     let settings = match load_settings(&directories.settings()) {
         Ok(settings) => settings,
         Err(failure) => {
-            if let Err(record_failure) =
-                maintain::record_attempt(&directories, AttemptStage::Settings)
-            {
-                warn_unrecorded(&record_failure);
-            }
-            return Err(failure);
+            // The failure keeps its own message, and a failure to record the attempt joins it, so neither hides the
+            // other.
+            return match maintain::record_attempt(&directories, AttemptStage::Settings) {
+                Ok(()) => Err(failure),
+                Err(record_failure) => Err(format!("{failure}; {record_failure}")),
+            };
         }
     };
     let context = Context {

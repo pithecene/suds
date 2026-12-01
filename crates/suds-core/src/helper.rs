@@ -249,6 +249,8 @@ pub struct HelperRunner {
     in_flight: Arc<AtomicUsize>,
     draining: Arc<AtomicUsize>,
     launches: AtomicU64,
+    /// Launches that the launch limit refused.
+    refused_launches: AtomicU64,
     last_launch: Mutex<Option<Instant>>,
 }
 
@@ -274,6 +276,7 @@ impl HelperRunner {
             in_flight: Arc::new(AtomicUsize::new(0)),
             draining: Arc::new(AtomicUsize::new(0)),
             launches: AtomicU64::new(0),
+            refused_launches: AtomicU64::new(0),
             last_launch: Mutex::new(None),
         })
     }
@@ -286,8 +289,15 @@ impl HelperRunner {
         self.draining.load(Ordering::Acquire)
     }
 
+    /// The launches that the runner charged against its allowance. A charged launch can still fail to start, through a
+    /// missing program or a cancellation while it waits its turn.
     pub fn launches(&self) -> u64 {
         self.launches.load(Ordering::Acquire)
+    }
+
+    /// The launches that the launch limit refused.
+    pub fn refused_launches(&self) -> u64 {
+        self.refused_launches.load(Ordering::Acquire)
     }
 
     fn effective_deadline(&self) -> Instant {
@@ -423,6 +433,7 @@ impl HelperRunner {
             let next = self.launches.fetch_add(1, Ordering::AcqRel) + 1;
             if next > limit {
                 self.launches.fetch_sub(1, Ordering::AcqRel);
+                self.refused_launches.fetch_add(1, Ordering::AcqRel);
                 return Err(HelperError::BudgetExhausted {
                     operation: spec.operation,
                     reason: format!("launch limit of {limit} reached"),

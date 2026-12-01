@@ -11,7 +11,11 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **The last maintenance run keeps its report**: each `suds maintain` writes its report to `maintain-last.json` in Suds' state directory while it holds the maintenance lock, so the records follow the lock's order. The report names each condition that left the run short, such as a budget's stop with its cause and phase, and the budget that the run used. An attempt that fails before the lock writes only `maintain-attempt.json`. Before this change nothing kept the reason that a scheduled run ended partial.
+- **The last maintenance run keeps its report**: each run of `suds maintain` that takes the maintenance lock records its report in `maintain-last.json` under the lock. A run that fails there records its stage alone. The report names each condition that left the run short, such as a budget's stop with its cause and phase, and the budget that the run used. An attempt that fails before the lock writes only `maintain-attempt.json`. Before this change nothing kept the reason that a scheduled run ended partial.
+
+### Fixed
+
+- **An incomplete reading ends partial**: a `suds maintain` whose reading stays incomplete ends with status 1. Before this change a run that resumed a cursor after an earlier slice's reclamation could leave an incomplete reading and still end with status 0.
 
 ## [0.1.11] - 2026-11-30
 

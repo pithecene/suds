@@ -219,9 +219,9 @@ impl BudgetTracker {
 
     /// Requests cancellation of this operation.
     pub fn cancel(&self) {
+        self.note_stop(StopCause::Cancelled);
         self.budget.cancel.store(true, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
-        self.note_stop(StopCause::Cancelled);
     }
 
     /// Returns why the operation stopped, or `None` while work may continue.
@@ -230,8 +230,8 @@ impl BudgetTracker {
             || self.cancelled.load(Ordering::Acquire)
             || crate::helper::is_globally_cancelled()
         {
-            self.cancelled.store(true, Ordering::Release);
             self.note_stop(StopCause::Cancelled);
+            self.cancelled.store(true, Ordering::Release);
             return Some(ExecutionOutcome::Cancelled);
         }
         if self.exhausted.load(Ordering::Acquire) || self.phase_capped.load(Ordering::Acquire) {
@@ -242,14 +242,16 @@ impl BudgetTracker {
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            self.exhausted.store(true, Ordering::Release);
             self.note_stop(StopCause::Deadline);
+            self.exhausted.store(true, Ordering::Release);
             return Some(ExecutionOutcome::Exhausted);
         }
         None
     }
 
-    /// Keeps the first cause alone, since a later check sees the flags that the first stop set.
+    /// Keeps the first cause alone. Each limit that this tracker enforces notes its cause before it sets the flag that
+    /// stops work, so no reader sees a stop without its cause. A caller's cancellation sets its flag first, and the
+    /// first check that denies work notes it.
     fn note_stop(&self, cause: StopCause) {
         let _ =
             self.first_stop
@@ -289,8 +291,8 @@ impl BudgetTracker {
             && next > limit
         {
             self.entries_visited.fetch_sub(1, Ordering::AcqRel);
-            self.exhausted.store(true, Ordering::Release);
             self.note_stop(StopCause::EntryLimit);
+            self.exhausted.store(true, Ordering::Release);
             return false;
         }
         let phase_cap = self.phase_entry_cap.load(Ordering::Acquire);

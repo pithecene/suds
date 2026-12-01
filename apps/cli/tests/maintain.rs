@@ -213,3 +213,25 @@ fn an_unwritable_record_and_a_closed_stderr_leave_the_result_as_it_is() {
     // The printed report states the failure that the closed stderr could not.
     assert!(report["record_failure"].is_string(), "{report}");
 }
+
+#[test]
+fn a_run_that_fails_under_the_lock_records_only_its_stage() {
+    let fixture = Fixture::new();
+    // A first root that does not exist fails the run's audit while it holds the lock.
+    fixture.name_roots(&[fixture.root.join("absent")]);
+    let failed = fixture.maintain(&[]);
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    let record = fixture.last_record();
+    assert_eq!(record["schema"], "suds.maintain-last/v1");
+    assert_eq!(record["stage"], "maintenance");
+    assert!(record.get("report").is_none(), "{record}");
+
+    // When Suds cannot write the record either, the message names both failures and the status stays 2.
+    fs::remove_file(fixture.state.join("maintain-last.json")).unwrap();
+    fs::create_dir_all(fixture.state.join("maintain-last.json")).unwrap();
+    let unrecorded = fixture.maintain(&[]);
+    assert_eq!(unrecorded.status.code(), Some(2), "{unrecorded:?}");
+    let stderr = String::from_utf8_lossy(&unrecorded.stderr);
+    assert!(stderr.contains("could not record the run"), "{stderr}");
+    assert!(stderr.contains("absent"), "{stderr}");
+}

@@ -83,10 +83,12 @@ pub struct MaintenanceReport {
 }
 
 impl MaintenanceReport {
-    /// Whether the run ended short: an incomplete measurement, a traversal error, a removal that failed, or a trim
-    /// that failed. A partial run ends with status 1.
+    /// Whether the run ended short: a condition in `incomplete`, an outcome or a reading that is not complete, a
+    /// traversal error, a removal that failed, or a trim that failed. A partial run ends with status 1.
     pub fn is_partial(&self) -> bool {
-        !self.outcome.is_complete()
+        !self.incomplete.is_empty()
+            || !self.outcome.is_complete()
+            || !self.pressure.complete
             || self.error_count > 0
             || self.failed_removals() > 0
             || self.failed_trims() > 0
@@ -154,6 +156,8 @@ pub enum IncompleteReason {
     RemovalsFailed { count: usize },
     /// Trims that failed. The journal records each one's reason.
     TrimsFailed { count: usize },
+    /// The launch limit refused helpers, so the reclamation kept the checkouts that it could not verify.
+    HelperLimitReached { refused: u64 },
     /// The measurement after the reclamation ended short.
     PostScanIncomplete,
 }
@@ -168,19 +172,30 @@ pub struct BudgetUse {
     /// The time that the deadline left the run when it began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_allowed_ms: Option<u64>,
-    /// The external programs that the run launched, such as Git and `lsof`.
+    /// The launches of external programs, such as Git and `lsof`, that the run charged against its allowance. A
+    /// charged launch can still fail to start.
     pub helper_launches: u64,
+    /// The launches that the allowance refused.
+    pub helper_launches_refused: u64,
     pub max_helper_launches: u64,
 }
 
+/// The helpers that a run charged and the launches that its limit refused.
+#[derive(Debug, Clone, Copy, Default)]
+struct HelperUse {
+    charged: u64,
+    refused: u64,
+}
+
 impl BudgetUse {
-    fn of(tracker: &BudgetTracker, helper_launches: u64) -> BudgetUse {
+    fn of(tracker: &BudgetTracker, helpers: HelperUse) -> BudgetUse {
         BudgetUse {
             entries_visited: tracker.entries_visited(),
             max_entries: tracker.budget().max_entries,
             elapsed_ms: duration_ms(tracker.elapsed()),
             time_allowed_ms: tracker.time_allowed().map(duration_ms),
-            helper_launches,
+            helper_launches: helpers.charged,
+            helper_launches_refused: helpers.refused,
             max_helper_launches: crate::helper::MAINTENANCE_MAX_LAUNCHES,
         }
     }
@@ -329,7 +344,35 @@ pub fn maintain_with_budget(
     budget: &Budget,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<MaintenanceReport, String> {
-    maintain_inner(settings, context, budget, clock, false)
+    maintain_inner(
+        settings,
+        context,
+        budget,
+        clock,
+        false,
+        MaintainHooks::default(),
+    )
+}
+
+/// Optional hooks for deterministic tests of the order in which runs record their reports.
+#[derive(Default)]
+pub struct MaintainHooks<'a> {
+    /// Runs while the run holds the maintenance lock, immediately before it records its report.
+    pub before_record: Option<&'a mut dyn FnMut()>,
+    /// Runs after the run lets the maintenance lock go, immediately before it returns its result.
+    pub after_unlock: Option<&'a mut dyn FnMut()>,
+}
+
+/// Like [`maintain_with_budget`], or [`maintain_observe_with_budget`] when `observe_only` holds, with `hooks`.
+pub fn maintain_with_hooks(
+    settings: &Settings,
+    context: &Context<'_>,
+    budget: &Budget,
+    clock: &mut dyn FnMut() -> i64,
+    observe_only: bool,
+    hooks: MaintainHooks<'_>,
+) -> Result<MaintenanceReport, String> {
+    maintain_inner(settings, context, budget, clock, observe_only, hooks)
 }
 
 /// Measures development storage without reclaiming or modifying durable pause
@@ -355,7 +398,14 @@ pub fn maintain_observe_with_budget(
     budget: &Budget,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<MaintenanceReport, String> {
-    maintain_inner(settings, context, budget, clock, true)
+    maintain_inner(
+        settings,
+        context,
+        budget,
+        clock,
+        true,
+        MaintainHooks::default(),
+    )
 }
 
 fn store_counted_in_completed(
@@ -512,6 +562,8 @@ struct RunFacts {
     earlier_slice_errors: bool,
     earlier_slice_invalidated: bool,
     post_scan_incomplete: bool,
+    /// Whether the measurement after the reclamation completed, which supersedes the conditions of the scan slice.
+    post_scan_complete: bool,
     /// The last phase that the run reached.
     phase: Phase,
     /// The phase at whose end the run first saw its budget stopped.
@@ -521,10 +573,9 @@ struct RunFacts {
 impl RunFacts {
     fn end_phase(&mut self, tracker: &BudgetTracker, phase: Phase) {
         self.phase = phase;
-        // The scan's slice cap also stops the tracker, but only for the scan, so only a stop of the whole run counts.
-        // The check itself notes a cancellation or a deadline that no claim has met yet.
-        let stopped = tracker.is_stopped();
-        if self.stopped_in.is_none() && stopped && tracker.stop_cause().is_some() {
+        // Only a check that denied the run work notes a cause, so reading it here creates no stop. The scan's slice
+        // cap ends only the scan and has no cause.
+        if self.stopped_in.is_none() && tracker.stop_cause().is_some() {
             self.stopped_in = Some(phase);
         }
     }
@@ -536,7 +587,7 @@ fn conclude(
     facts: &mut RunFacts,
     tracker: &BudgetTracker,
     remaining_checkouts: usize,
-    helper_launches: u64,
+    helpers: HelperUse,
 ) {
     // A stop between the last phase's end and this point still belongs to the phase that the run reached.
     let phase = facts.phase;
@@ -545,10 +596,13 @@ fn conclude(
     if let (Some(cause), Some(phase)) = (tracker.stop_cause(), facts.stopped_in) {
         reasons.push(IncompleteReason::BudgetStopped { cause, phase });
     }
-    if facts.slice_capped {
+    // A complete measurement after the reclamation reads every root again, so the slice's gaps and the cursor's
+    // conditions no longer describe the reading that the run leaves.
+    let slice_stands = !facts.post_scan_complete;
+    if slice_stands && facts.slice_capped {
         reasons.push(IncompleteReason::ScanSliceCapped);
     }
-    if !facts.scan_outcome.is_complete() {
+    if slice_stands && !facts.scan_outcome.is_complete() {
         reasons.push(IncompleteReason::ScanIncomplete {
             outcome: facts.scan_outcome,
         });
@@ -561,10 +615,10 @@ fn conclude(
     if facts.remaining_stores {
         reasons.push(IncompleteReason::StoresRemaining);
     }
-    if !facts.workspaces_counted {
+    if slice_stands && !facts.workspaces_counted {
         reasons.push(IncompleteReason::WorkspacesUncounted);
     }
-    if facts.workspaces_unmeasured > 0 {
+    if slice_stands && facts.workspaces_unmeasured > 0 {
         reasons.push(IncompleteReason::WorkspacesUnmeasured {
             count: facts.workspaces_unmeasured,
         });
@@ -574,10 +628,10 @@ fn conclude(
             count: report.error_count,
         });
     }
-    if facts.earlier_slice_errors {
+    if slice_stands && facts.earlier_slice_errors {
         reasons.push(IncompleteReason::EarlierSliceErrors);
     }
-    if facts.earlier_slice_invalidated {
+    if slice_stands && facts.earlier_slice_invalidated {
         reasons.push(IncompleteReason::EarlierSliceInvalidated);
     }
     let deferred = tracker.directories_deferred();
@@ -596,11 +650,16 @@ fn conclude(
             count: failed_trims,
         });
     }
+    if helpers.refused > 0 {
+        reasons.push(IncompleteReason::HelperLimitReached {
+            refused: helpers.refused,
+        });
+    }
     if facts.post_scan_incomplete {
         reasons.push(IncompleteReason::PostScanIncomplete);
     }
     report.incomplete = reasons;
-    report.budget = BudgetUse::of(tracker, helper_launches);
+    report.budget = BudgetUse::of(tracker, helpers);
 }
 
 fn maintain_inner(
@@ -609,6 +668,7 @@ fn maintain_inner(
     budget: &Budget,
     clock: &mut dyn FnMut() -> i64,
     observe_only: bool,
+    mut hooks: MaintainHooks<'_>,
 ) -> Result<MaintenanceReport, String> {
     let directories = context.directories;
     // An unreadable or malformed pause record fails closed, before any lock or scan.
@@ -636,6 +696,9 @@ fn maintain_inner(
         }
     };
     let result = maintain_locked(settings, context, budget, clock, observe_only, first);
+    if let Some(before_record) = hooks.before_record.as_mut() {
+        before_record();
+    }
     // The record follows the order of the lock only while this run holds it. A record written after the lock drops
     // could replace the record of a run that took the lock later.
     let recorded = match result {
@@ -661,6 +724,9 @@ fn maintain_inner(
         }
     };
     drop(maintain_lock);
+    if let Some(after_unlock) = hooks.after_unlock.as_mut() {
+        after_unlock();
+    }
     recorded
 }
 
@@ -779,6 +845,7 @@ fn maintain_locked(
         earlier_slice_errors: prior_had_errors,
         earlier_slice_invalidated: prior_invalidated,
         post_scan_incomplete: false,
+        post_scan_complete: false,
         phase: Phase::Scan,
         stopped_in: None,
     };
@@ -954,7 +1021,7 @@ fn maintain_locked(
         reclaim: None,
         stores: None,
         incomplete: Vec::new(),
-        budget: BudgetUse::of(&tracker, 0),
+        budget: BudgetUse::of(&tracker, HelperUse::default()),
         record_failure: None,
     };
     if observe_only || !settings.standing_approval {
@@ -970,7 +1037,7 @@ fn maintain_locked(
             &mut facts,
             &tracker,
             remaining_pending.len(),
-            0,
+            HelperUse::default(),
         );
         return Ok(report);
     }
@@ -999,7 +1066,7 @@ fn maintain_locked(
             &mut facts,
             &tracker,
             remaining_pending.len(),
-            0,
+            HelperUse::default(),
         );
         return Ok(report);
     }
@@ -1169,6 +1236,7 @@ fn maintain_locked(
             tracker.outcome(post_inspection.error_count > 0 || report.error_count > 0)
         };
         facts.post_scan_incomplete = !post_complete;
+        facts.post_scan_complete = post_complete;
         facts.end_phase(&tracker, Phase::PostScan);
         report.filesystem_available_after_bytes = available_after;
         if post_inspection.error_count > 0 {
@@ -1192,7 +1260,10 @@ fn maintain_locked(
         &mut facts,
         &tracker,
         remaining_pending.len(),
-        helper_runner.launches(),
+        HelperUse {
+            charged: helper_runner.launches(),
+            refused: helper_runner.refused_launches(),
+        },
     );
     Ok(report)
 }

@@ -51,16 +51,19 @@ leaves out. The `pressure` command prints the last reading and measures
 nothing, so a client can read it before each start.
 
 Each run that holds the maintenance lock writes its report to
-`maintain-last.json` in the state directory before it lets the lock go, so
-the records follow the order in which runs took the lock. Its `partial`
-field states the run's result before its output: an incomplete measurement,
-a traversal error, a removal that failed, or a trim that failed. That result
-sets status 1 once the run prints its report. The report's `incomplete` list
-names each condition that left the run short. A budget's stop appears with
-its cause and the phase that saw it, and the list also names the checkouts
-that the cursor keeps for a later run and the errors of an earlier slice.
-The report's `budget` states the entries, the time, and the helper launches
-that the run used, beside their limits. A scheduled run prints only a
+`maintain-last.json` in the state directory before it lets the lock go. The
+records keep the lock's order. The options
+`--status`, `--pause`, and `--resume` take no lock and record nothing. The record's `partial` field states the run's result before its
+output: an incomplete reading or outcome, a traversal error, a removal that
+failed, a trim that failed, or any condition in the report's `incomplete`
+list. That result sets status 1 once the run prints its report. The
+`incomplete` list names each condition that left the run short. A budget's
+stop appears with its cause and the phase at whose end the run first saw
+the stop. The list also gives
+the number of checkouts that the cursor keeps for a later run, the errors of
+an earlier slice, and helper launches that the limit refused. The report's
+`budget` states the entries, the time, and the helper launches that the run
+charged, beside their limits. A charged launch can still fail to start. A scheduled run prints only a
 summary, so this record keeps the reason that a scheduled run ended partial.
 
 A run that fails under the lock records only its stage, `maintenance`,

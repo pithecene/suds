@@ -35,6 +35,7 @@ for it.
   - Scope: The planner's report and its JSON. A kept candidate still records its first reason in `kept`, and a new list names every reason that holds. No rule of removal changes.
   - Acceptance: Tests cover a candidate that a claim alone keeps, one that a claim and a running process both keep, and one that a claim and recent changes both keep. Each lists exactly the reasons that hold.
   - Rationale: A registered claim stops the plan's checks at the claim, so no report tells idle build output from build output in use.
+  - PR: #198
 - [ ] **kept-reasons-completeness**: Reasons beside a failed survey or Git query
   - After: kept-reasons
   - Outcome: A plan that names every reason also names what Git's walk of a tree, a checkout's accounting, its recency, and its head establish beside an earlier reason or a failed query.

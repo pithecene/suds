@@ -104,6 +104,24 @@ the review, and the record names the new commit.
   - Scope: Documentation alone. The decision sets the maximum age of a measurement, the recovery gap, the admission of an unknown or stale reading, whether an estimated provider can raise `hard`, and the projection for an older consumer. It chooses the unit partitioning, the storage and its transactions, and the resource envelope from the baseline, and states the upgrade and the rollback.
   - Acceptance: The owner approves the decision and records an independent review of this design or a waiver of one. The decision invents no numeric default, reviews each invariant against the code and against Bosun's consumer contract, and names its open questions with their owners. It rejects a restart on churn, a scalar subtraction, a silent clone overcount, and a single-pass recovery as the default.
   - Rationale: Each later task changes what a reading means to Bosun, and the owner sets that meaning.
+- [ ] **observation-contract**: Ownership of a requested observation (F01)
+  - After: contract
+  - Outcome: The contract states that Suds owns each observation that a client requests: the identity of the measurement state, its lock, the coalescing of requests, and their durable backoff. It separates the freshness of a publication, when Suds produced the reading, from the freshness of its measurement, the age of the reading's evidence.
+  - Scope: Documentation alone, amended together with Bosun's STORAGE §5.1 and CONFIG, which state that a client only asks for an observation and reads the result. The decision states the period in which an older Bosun keeps its own lock, the order of the two releases, and how an older Suds answers a request.
+  - Acceptance: The owner approves the amendment in both repositories. It names the tests of the observation task and of its qualification.
+  - Rationale: A client that rebuilds Suds' resolution of its state directory and its own lock has split the lock in every place it tried, so the coordination belongs with the state it guards.
+- [ ] **observation-coordination**: One authoritative measurement state per host (F02)
+  - After: observation-contract
+  - Outcome: Scheduled and requested observations pass through one mechanism of Suds, which keeps one measurement state for each host, account, and measurement scope.
+  - Scope: The state directory's identity, the maintenance lock, and `suds maintain --observe`. Concurrent requests coalesce rather than queue full scans. A failed request shares a durable backoff, and a slice that made progress stays distinct from a failure. Environments that differ, and hosts that share a home directory on a network mount, never share a reading or a cursor. An observation never authorizes a reclamation.
+  - Acceptance: Tests cover concurrent scheduled and requested observations, two hosts that share one home directory, and a cancellation during an observation. They also cover the persistence of a failed backoff and an environment that differs from the one that wrote the state.
+  - Rationale: Each client then reads one coordinated state, and no client needs to know how Suds keeps it.
+- [ ] **observation-qualification**: Qualification of requested observations (F04)
+  - After: observation-coordination
+  - Outcome: Requested observations stay coordinated on macOS and on Linux under concurrency, interruption, and an unavailable or older Suds.
+  - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task passes.
+  - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites.
+  - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
 - [ ] **oracle**: Pure reversible accounting oracle (S02a)
   - After: contract
   - Outcome: A pure model inserts, replaces, and removes normalized unit contributions and recomputes the aggregate from them.

@@ -14,14 +14,12 @@ pub(super) struct Accounted {
     pub(super) go_caches: Vec<PathBuf>,
 }
 
-/// One condition that keeps a checkout, with the fact that establishes it.
+/// One condition that keeps a checkout, and the fact that establishes the condition.
 pub(super) type Problem = (Kept, String);
 
-/// Accounts for every entry of `checkout` against the tree of `commit`. A
-/// failure names each condition that the traversal found, in a fixed order,
-/// so a judgment of the first reason reads the first of them. The account of
-/// each entry runs only after a traversal that found none, since such a
-/// traversal may have missed entries.
+/// Accounts for every entry of `checkout` against the tree of `commit`. A failure names each condition that the
+/// traversal found, in a fixed order, so a first-reason judgment reads the first. Accounting waits for a traversal
+/// that found no condition, because such a traversal may have missed entries.
 pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Accounted, Vec<Problem>> {
     let unreadable = |path: &Path, reason: &str| {
         (

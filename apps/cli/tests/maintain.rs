@@ -49,6 +49,16 @@ impl Fixture {
         fs::write(config.join("settings.json"), settings.to_string()).unwrap();
     }
 
+    /// Replaces the settings with `text`.
+    fn write_settings(&self, text: &str) {
+        let config = if cfg!(target_os = "macos") {
+            self.root.join("home/Library/Application Support/Suds")
+        } else {
+            self.root.join("home/.config/suds")
+        };
+        fs::write(config.join("settings.json"), text).unwrap();
+    }
+
     /// The record of the last maintenance run in the home directory's Suds state.
     fn last_record(&self) -> serde_json::Value {
         let state = if cfg!(target_os = "macos") {
@@ -139,4 +149,31 @@ fn each_run_records_its_report_where_a_scheduler_cannot_discard_it() {
             .any(|error| error["path"] == absent.to_str().unwrap()),
         "{record}"
     );
+}
+
+#[test]
+fn a_failed_run_records_its_stage_and_no_value_from_its_files() {
+    let fixture = Fixture::new();
+    let complete = fixture.maintain(&[]);
+    assert_eq!(complete.status.code(), Some(0), "{complete:?}");
+
+    // A setting of the wrong type fails the run at its settings, and the record keeps no part of the rejected value.
+    fixture.write_settings(r#"{"roots": [], "idle_minutes": "SENTINEL-VALUE-42"}"#);
+    let rejected = fixture.maintain(&[]);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    let record = fixture.last_record();
+    assert_eq!(record["stage"], "settings");
+    assert!(record.get("report").is_none(), "{record}");
+    assert!(
+        !record.to_string().contains("SENTINEL-VALUE-42"),
+        "{record}"
+    );
+
+    // Settings that name no root fail the run at its maintenance, and that record replaces the previous one.
+    fixture.write_settings(r#"{"roots": [], "tolerate_unreadable_processes": true}"#);
+    let rootless = fixture.maintain(&["--observe"]);
+    assert_eq!(rootless.status.code(), Some(2), "{rootless:?}");
+    let record = fixture.last_record();
+    assert_eq!(record["stage"], "maintenance");
+    assert!(record.get("report").is_none(), "{record}");
 }

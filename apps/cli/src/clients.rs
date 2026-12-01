@@ -229,7 +229,12 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
     let settings = match load_settings(&directories.settings()) {
         Ok(settings) => settings,
         Err(failure) => {
-            record_last_maintenance(&directories, &Outcome::Failed { stage: "settings" });
+            record_last_maintenance(
+                &directories,
+                &Outcome::Failed {
+                    stage: Stage::Settings,
+                },
+            );
             return Err(failure);
         }
     };
@@ -252,7 +257,7 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
             record_last_maintenance(
                 &directories,
                 &Outcome::Failed {
-                    stage: "maintenance",
+                    stage: Stage::Maintenance,
                 },
             );
             return Err(failure);
@@ -285,13 +290,22 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Outcome<'a> {
-    /// `partial` states the measurement's result, whatever becomes of its output.
+    /// `partial` states the maintenance result before its output: an incomplete measurement, a traversal
+    /// error, a removal that failed, or a trim that failed.
     Measured {
         partial: bool,
         report: &'a MaintenanceReport,
     },
     /// A failure's message can quote a value from a file, so the record names its stage alone.
-    Failed { stage: &'static str },
+    Failed { stage: Stage },
+}
+
+/// The stage at which a maintenance run failed.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Settings,
+    Maintenance,
 }
 
 #[derive(Serialize)]
@@ -317,7 +331,9 @@ fn record_last_maintenance(directories: &Directories, outcome: &Outcome) {
         .map_err(|err| err.to_string())
         .and_then(|text| state::write_staged(&path, &text).map_err(|err| err.to_string()));
     if let Err(err) = written {
-        eprintln!(
+        // eprintln! panics on a closed stderr, and the warning must never replace the run's result.
+        let _ = writeln!(
+            io::stderr(),
             "suds: could not record the maintenance run at {}: {err}",
             path.display()
         );

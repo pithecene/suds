@@ -51,9 +51,10 @@ leaves out. The `pressure` command prints the last reading and measures
 nothing, so a client can read it before each start.
 
 Each run that measures also writes its report to `maintain-last.json` in
-the state directory. Its `partial` field states whether the measurement
-was partial, which is what sets status 1, whatever becomes of the run's
-output. A run that fails names only the stage that failed, `settings` or
+the state directory. Its `partial` field states the run's result before
+its output: an incomplete measurement, a traversal error, a removal that
+failed, or a trim that failed. That result sets status 1 once the report
+is printed. A run that fails names only the stage that failed, `settings` or
 `maintenance`, since a failure's message can quote a value from a file. A
 scheduled run prints only a summary, so this record keeps the reason that
 a scheduled run ended partial, such as a traversal error or an exhausted

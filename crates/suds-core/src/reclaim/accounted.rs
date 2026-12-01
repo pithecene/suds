@@ -47,7 +47,8 @@ pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Account
             entries.push((path.to_path_buf(), kind));
         });
     let mut problems = Vec::new();
-    if let Some(error) = scan.errors().first() {
+    // Each entry that the traversal could not read stays in the result.
+    for error in scan.errors() {
         problems.push(unreadable(&error.path, &error.message));
     }
     if let Some(path) = scan.first_mount() {
@@ -106,4 +107,52 @@ pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Account
         )]);
     }
     Ok(Accounted { measure, go_caches })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use super::survey;
+    use crate::reclaim::git::Git;
+    use crate::reclaim::plan::Kept;
+
+    /// A checkout that holds two unreadable directories and a repository of
+    /// its own: the survey names each unreadable directory and the
+    /// repository, in that order, before it accounts for any entry.
+    #[test]
+    fn the_survey_names_each_condition_that_its_traversal_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let checkout = fs::canonicalize(dir.path()).unwrap();
+        let initialized = Command::new("git")
+            .args(["init", "-q", "--template="])
+            .arg(checkout.join("nested"))
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        let locked = [checkout.join("locked-a"), checkout.join("locked-b")];
+        for directory in &locked {
+            fs::create_dir(directory).unwrap();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let problems = survey(&Git::default(), &checkout, "HEAD").err();
+        for directory in &locked {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let problems = problems.expect("the survey finds each condition");
+        let reasons: Vec<Kept> = problems.iter().map(|(kept, _)| *kept).collect();
+        assert_eq!(
+            reasons,
+            [Kept::Unverified, Kept::Unverified, Kept::HoldsCheckout],
+            "{problems:?}"
+        );
+        for directory in &locked {
+            let named = problems
+                .iter()
+                .any(|(_, fact)| fact.contains(&*directory.to_string_lossy()));
+            assert!(named, "{} in {problems:?}", directory.display());
+        }
+    }
 }

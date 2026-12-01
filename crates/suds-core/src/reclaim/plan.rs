@@ -176,13 +176,16 @@ impl Reasons {
         let Some(reason) = reason else {
             return;
         };
+        self.note_fact(reason, evidence.last().cloned().unwrap_or_default());
+    }
+
+    /// Records `reason` with `fact`, for a fact that an earlier line of the
+    /// evidence states.
+    fn note_fact(&mut self, reason: Kept, fact: String) {
         if self.found.iter().any(|found| found.reason == reason) {
             return;
         }
-        self.found.push(KeptReason {
-            reason,
-            fact: evidence.last().cloned().unwrap_or_default(),
-        });
+        self.found.push(KeptReason { reason, fact });
     }
 
     /// The first reason found, which decides that the candidate stays.
@@ -466,6 +469,9 @@ fn judge_linked(
         ));
         Some(Kept::HoldsCheckout)
     });
+    if reasons.settled() {
+        return;
+    }
     let newest = checkout
         .build_state
         .iter()
@@ -572,17 +578,20 @@ impl Judge<'_> {
             "the layout of {} proves that the checkout's build fetches the directory",
             ecosystem.label()
         )];
-        surveyed(survey, &mut reasons, &mut evidence);
         // No layout proves that the toolchain fetched a repository beneath
-        // it, so such a repository may hold work.
-        reasons.check(&mut evidence, |evidence| {
-            let nested = repositories.first()?;
-            evidence.push(format!(
-                "the repository {} lies beneath it",
-                nested.display()
-            ));
-            Some(Kept::HoldsCheckout)
+        // it, so such a repository may hold work. Its fact precedes the
+        // survey's, while the survey's reason comes first.
+        let nested = repositories.first().map(|nested| {
+            let fact = format!("the repository {} lies beneath it", nested.display());
+            evidence.push(fact.clone());
+            fact
         });
+        surveyed(survey, &mut reasons, &mut evidence);
+        if let Some(fact) = nested
+            && !reasons.settled()
+        {
+            reasons.note_fact(Kept::HoldsCheckout, fact);
+        }
         reasons.check(&mut evidence, |evidence| self.held_beneath(path, evidence));
         self.in_use(checkout, &mut reasons, &mut evidence);
         reasons.check(&mut evidence, |evidence| self.recent(newest, evidence));
@@ -611,7 +620,7 @@ impl Judge<'_> {
         reasons.check(evidence, |evidence| self.recent(newest, evidence));
         self.fetched(repositories, reasons, evidence);
         reasons.check(evidence, |evidence| self.uncommitted(path, evidence));
-        reasons.check(evidence, |evidence| self.unpushed(path, evidence));
+        self.unpushed(path, reasons, evidence);
     }
 
     /// Judges a linked checkout under standing approval. Each check from the
@@ -639,7 +648,9 @@ impl Judge<'_> {
         reasons: &mut Reasons,
         evidence: &mut Vec<String>,
     ) {
-        if reasons.settled() {
+        // A registry that Suds could not read states no release, and the
+        // check of the checkout's use recorded that already.
+        if reasons.settled() || self.registry.is_err() {
             return;
         }
         let Some(commit) = self.landed(path) else {
@@ -680,6 +691,9 @@ impl Judge<'_> {
             Ok(contents) => contents,
             Err(problems) => {
                 note_problems(problems, reasons, evidence);
+                // Git's report of changes needs no survey. A failed survey
+                // dates no entry, so the recency stays unjudged.
+                reasons.check(evidence, |evidence| self.clean_for_removal(path, evidence));
                 return;
             }
         };
@@ -769,32 +783,45 @@ impl Judge<'_> {
         }
     }
 
-    /// Keeps a checkout whose head holds a commit that no remote holds.
-    fn unpushed(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
+    /// Keeps a checkout whose head holds a commit that no remote holds. For
+    /// a head that its client reported as landed, the worktree's private
+    /// references and the remote-tracking references answer apart.
+    fn unpushed(&self, checkout: &Path, reasons: &mut Reasons, evidence: &mut Vec<String>) {
+        if reasons.settled() {
+            return;
+        }
         if let Some(commit) = self.landed(checkout)
             && self.git.head(checkout).is_ok_and(|head| head == commit)
         {
-            match self.git.unpushed_private(checkout) {
-                Ok(0) => {}
+            let private = match self.git.unpushed_private(checkout) {
+                Ok(0) => None,
                 Ok(count) => {
                     evidence.push(format!(
                         "its worktree-private references hold {count} commits that no remote holds"
                     ));
-                    return Some(Kept::UnpushedCommits);
+                    Some(Kept::UnpushedCommits)
                 }
                 Err(reason) => {
                     evidence.push(reason);
-                    return Some(Kept::Unverified);
+                    Some(Kept::Unverified)
                 }
-            }
-            if self.record_tracking_ref(checkout, commit, evidence) {
-                return None;
+            };
+            reasons.note(private, evidence);
+            if reasons.settled() || self.record_tracking_ref(checkout, commit, evidence) {
+                return;
             }
             evidence.push(format!(
                 "its client reported the head {commit} as landed, but no remote-tracking reference holds it"
             ));
-            return Some(Kept::UnpushedCommits);
+            reasons.note(Some(Kept::UnpushedCommits), evidence);
+            return;
         }
+        reasons.check(evidence, |evidence| self.unpushed_head(checkout, evidence));
+    }
+
+    /// Keeps a checkout whose head holds a commit that no remote-tracking
+    /// branch holds.
+    fn unpushed_head(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
         match self.git.unpushed(checkout) {
             Ok(0) => {
                 evidence.push("a remote-tracking branch holds every commit of its head".to_owned());
@@ -903,22 +930,31 @@ impl Judge<'_> {
         reasons: &mut Reasons,
         evidence: &mut Vec<String>,
     ) -> bool {
-        let holders: Vec<(&Path, &registry::Standing, Result<(), String>)> = if !reasons.every {
-            let holder = if build_state {
-                registry::unreleased_holder(standings, checkout, git_revision)
-            } else {
-                registry::holder(standings, checkout)
-                    .map(|(held, standing)| (held, standing, Ok(())))
-            };
-            holder.into_iter().collect()
-        } else if build_state {
-            registry::unreleased_holders(standings, checkout, git_revision)
+        // The registration that a judgment of the first reason names comes
+        // first in both judgments, so both state the same first fact.
+        let first = if build_state {
+            registry::unreleased_holder(standings, checkout, git_revision)
         } else {
-            registry::covering(standings, checkout)
-                .into_iter()
-                .map(|(held, standing)| (held, standing, Ok(())))
-                .collect()
+            registry::holder(standings, checkout).map(|(held, standing)| (held, standing, Ok(())))
         };
+        let first_held = first.as_ref().map(|(held, _, _)| *held);
+        let mut holders: Vec<(&Path, &registry::Standing, Result<(), String>)> =
+            first.into_iter().collect();
+        if reasons.every {
+            let others = if build_state {
+                registry::unreleased_holders(standings, checkout, git_revision)
+            } else {
+                registry::covering(standings, checkout)
+                    .into_iter()
+                    .map(|(held, standing)| (held, standing, Ok(())))
+                    .collect()
+            };
+            holders.extend(
+                others
+                    .into_iter()
+                    .filter(|(held, _, _)| Some(*held) != first_held),
+            );
+        }
         let mut registered_itself = false;
         for (held, standing, read) in &holders {
             if reasons.settled() {

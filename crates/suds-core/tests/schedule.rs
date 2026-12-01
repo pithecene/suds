@@ -316,49 +316,85 @@ fn a_link_and_an_unreadable_file_fail_the_reading_and_follow_nowhere() {
     assert_ne!(standing, Standing::Absent);
 }
 
+/// The state of the maintenance agent in a fake launchd, which refuses to
+/// bootstrap a disabled agent as `launchctl` does.
+#[derive(Debug, Default)]
+struct FakeLaunchd {
+    enabled: bool,
+    loaded: bool,
+    calls: Vec<String>,
+}
+
+impl FakeLaunchd {
+    fn run(&mut self, step: &Step, service: &str) -> Result<(), String> {
+        self.calls.push(step.command[1].clone());
+        match step.command[1].as_str() {
+            "bootout" if self.loaded => {
+                self.loaded = false;
+                Ok(())
+            }
+            "bootout" => Err("Boot-out failed: 3: No such process".to_owned()),
+            "enable" => {
+                assert_eq!(step.command[2], service);
+                self.enabled = true;
+                Ok(())
+            }
+            "bootstrap" if self.enabled => {
+                self.loaded = true;
+                Ok(())
+            }
+            "bootstrap" => Err("Bootstrap failed: 5: Input/output error".to_owned()),
+            other => panic!("the plan names no launchctl command {other}"),
+        }
+    }
+}
+
 /// `launchctl bootstrap` refuses a disabled agent, so the installation enables
-/// the agent first. The preview runs no command, the run enables the agent
-/// before its bootstrap, and the journal records the step.
+/// the current user's agent first. Each run of the installation leaves the
+/// agent enabled and loaded, and the journal records the step.
 #[test]
 fn a_launchd_installation_enables_the_agent_before_its_bootstrap() {
     let (_temp, environment, program) = home();
     let scheduler = Scheduler::Launchd;
-    let mut ran: Vec<Vec<String>> = Vec::new();
+    let service = format!(
+        "gui/{}/sh.pithecene.suds.maintain",
+        rustix::process::getuid().as_raw()
+    );
     let plan = plan_install(scheduler, &unit(&program), &environment).unwrap();
-    assert!(ran.is_empty());
-    assert_eq!(standing(scheduler, &environment, None), Standing::Absent);
-    let commands: Vec<&str> = plan
-        .steps
-        .iter()
-        .map(|step| step.command[1].as_str())
-        .collect();
-    assert_eq!(commands, ["bootout", "enable", "bootstrap"]);
-    let service = &plan.steps[1].command[2];
-    assert!(service.starts_with("gui/"), "{service}");
+    let enable = ["launchctl", "enable", service.as_str()];
+    assert_eq!(plan.steps[1].command, enable);
+    assert!(plan.steps[1].required);
+    // Without the enable step, the bootstrap of a disabled agent fails.
     assert!(
-        service.ends_with("/sh.pithecene.suds.maintain"),
-        "{service}"
+        FakeLaunchd::default()
+            .run(&plan.steps[2], &service)
+            .is_err()
     );
 
     let mut journal = journal(&environment);
-    let mut stub = |step: &Step| {
-        ran.push(step.command.clone());
-        Ok(())
-    };
-    let report = install(&mut journal, &plan, &mut stub).unwrap();
+    let mut launchd = FakeLaunchd::default();
+    let report = install(&mut journal, &plan, &mut |step| launchd.run(step, &service)).unwrap();
     assert_eq!(report.status, RunStatus::Complete);
-    let order: Vec<&str> = ran.iter().map(|command| command[1].as_str()).collect();
-    assert_eq!(order, ["bootout", "enable", "bootstrap"]);
+    assert_eq!(launchd.calls, ["bootout", "enable", "bootstrap"]);
+    assert!(launchd.enabled && launchd.loaded);
     let summaries = JournalState::from_records(journal.records()).summaries();
-    let enabled = format!("launchctl enable {service}");
+    let enabled = enable.join(" ");
     assert!(
         summaries[0].units.iter().any(|unit| unit.step == enabled),
         "{:?}",
         summaries[0].units
     );
 
-    // A second installation enables the enabled agent again, which changes nothing.
+    // A second installation keeps the agent's file, unloads the agent, enables it
+    // again, which changes nothing, and loads it.
     let again = plan_install(scheduler, &unit(&program), &environment).unwrap();
-    let report = install(&mut journal, &again, &mut |_| Ok(())).unwrap();
+    assert!(again.files.iter().all(|file| file.change == Change::Keep));
+    launchd.calls.clear();
+    let report = install(&mut journal, &again, &mut |step| {
+        launchd.run(step, &service)
+    })
+    .unwrap();
     assert_eq!(report.status, RunStatus::Complete);
+    assert_eq!(launchd.calls, ["bootout", "enable", "bootstrap"]);
+    assert!(launchd.enabled && launchd.loaded);
 }

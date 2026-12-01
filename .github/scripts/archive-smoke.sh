@@ -26,7 +26,7 @@ mkdir "$unpacked" "$home"
 tar -xzf "$archive" -C "$unpacked"
 
 # The archive's root keeps an installation's usual mode, so every account reaches what it unpacks.
-root_mode="$(tar -tvzf "$archive" | awk 'NR == 1 { print $1 }')"
+root_mode="$(tar -tvzf "$archive" | awk '$NF == "." || $NF == "./" { print $1; exit }')"
 if [ "$root_mode" != drwxr-xr-x ]; then
     echo "archive-smoke.sh: $archive packs its root with the mode $root_mode, not drwxr-xr-x" >&2
     exit 1

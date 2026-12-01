@@ -21,7 +21,7 @@ permissions:
 concurrency:
   # A cold run that a release or a rehearsal calls takes a group of its own run, so its caller alone decides what
   # cancels it, and it never cancels a branch's own CI run.
-  group: ci-${{ github.event.pull_request.number || github.ref }}${{ inputs.cold && format('-{0}', github.run_id) || '' }}
+  group: ${{ inputs.cold && format('ci-cold-{0}', github.run_id) || format('ci-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: true
 
 jobs:

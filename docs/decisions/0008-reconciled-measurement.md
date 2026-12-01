@@ -108,33 +108,39 @@ resolved Suds state.
    empty scope. A reading whose measurement exceeds the maximum age is stale
    whatever its quality.
 8. **Transitions.** The thresholds stay at 80 and 95 percent. Fresh qualified
-   arena evidence, or a fresh physical reading of a volume, raises the level
-   immediately. A fall needs both signals at each of its readings: complete
-   and fresh arena evidence below the held level, and a valid, fresh physical
-   sample below it for every relevant volume. A missing or expired physical
+   arena evidence, or a fresh physical sample of a volume, raises the level
+   immediately, and a lower bound suffices to raise it. A fall needs both
+   signals at each of its readings. The arena's evidence must be complete and
+   fresh, and its value exact or a qualified upper bound below the held
+   level's threshold, since a lower bound proves a rise and never a fall.
+   Every relevant volume needs a valid physical sample below that threshold,
+   taken after the previous reading's publication. A missing or old physical
    sample blocks a fall and raises no level. The fall needs two distinct
-   readings across the recovery gap: two generations,
-   where the later one's newest observation follows the earlier one's
-   publication. Republishing one generation therefore counts once. A
-   disqualifying gap, a regression, a change of scope or ceiling, or contrary
-   evidence between them restarts the recovery, and so does a boot, a sleep,
-   or a clock change that breaks continuity. Unknown never maps to normal,
-   and it implies nothing about safety.
-9. **Older readers.** Suds keeps writing `suds.pressure/v1` at its current
-   path for older readers, under the maintenance lock. Its `observed_at` then
-   states the time of the reading's oldest qualified evidence, not its
-   publication, so an older reader's check of age judges the measurement's
-   freshness. When evidence turns stale, dirty, or unknown, Suds replaces that
-   reading immediately, before the previous one could expire. A fresh physical
-   sample at `hard` becomes a partial reading at `hard`, and otherwise Suds
-   removes the reading, so an older reader finds it missing. The new writer
-   needs readers that start no work on a stale or missing reading, which
-   Bosun's STORAGE §5.1 requires and Bosun #1092 implements. An earlier Bosun
-   admits work on a stale reading below `hard`, so the new writer stays
-   disabled on a host until every consumer there runs a compatible reader,
-   as the plan's task **consumers** requires. Hosts that share a home share
-   that path, so an older reader on such a host has no safe reading, and the
-   writer refuses to enable there until each reader uses the new fields.
+   readings across the recovery gap: two generations, where the later one's
+   arena evidence and physical samples both follow the earlier one's
+   publication. Republishing one generation therefore counts once, and so
+   does refreshing the arena alone. A disqualifying gap, a regression, a
+   change of scope or ceiling, or contrary evidence between the readings
+   restarts the recovery, and so does a boot, a sleep, or a clock change that
+   breaks continuity. Unknown never maps to normal, and it implies nothing
+   about safety.
+9. **The shared projection.** Readers that know only the base fields of
+   `suds.pressure/v1` keep their file: Suds writes it at its current path
+   while it holds the maintenance lock. Once the new writer is active, those base fields state an
+   admission projection: the most restrictive level on which a reader may
+   act. The projection is the reading's own level when the reading is
+   eligible by Pressure Compatibility. Otherwise it is `hard` with `complete`
+   false. Its evidence time then comes from the newest physical sample, or
+   from the publication when Suds holds no sample. Those cases are a stale, dirty, or
+   unknown reading, a first discovery at a physical `hard` before any unit
+   qualifies, another identity's writer at the same path, and an unavailable
+   identity of the host. Suds writes the restrictive projection before it
+   commits the generation that invalidates the previous evidence, so a crash
+   between the two leaves a projection that holds work. Each reader then fails
+   closed. A reader that applies STORAGE §5.1 holds work, and an older Suds
+   after a rollback starts from a held `hard`, which it leaves only through its
+   own recovery. Suds never removes the file, so no rollback starts from a
+   missing level.
 10. **Suds' own readers.** `suds pressure` prints the last publication with its
     quality and both freshnesses. Both windows draw the shared model of
     decision 0005, which states unknown, partial, stale, and missing evidence
@@ -143,9 +149,9 @@ resolved Suds state.
     with its level and its time as written.
 11. **Migration.** A new state never imports the cursor's scalar total. An
     upgrade migrates by a fresh discovery and keeps the held level, marked
-    stale, until evidence qualifies. The new writer keeps the reading at the
-    current path true by decision 9, so a rollback hands the older release a
-    reading that the new contract allows, or none. The older release ignores
+    stale, until evidence qualifies. The new writer keeps the projection at
+    the current path by decision 9, so a rollback hands the older release a
+    level that the new contract allows, or a held `hard`. The older release ignores
     the inventory.
 12. **Authority.** No inventory, estimate, or notification authorizes a
     removal, and each removal keeps its verification at execution.
@@ -195,39 +201,55 @@ measurements stay outside the repository.
   commits by one rename. The task **inventory** measures its size and sets
   its limit.
 - **Resource envelope: 300 seconds, 5,000,000 entries, and 256 helper
-  launches per run**, the current budget. The baseline's pass of a real
-  workspace completed within it, and the inventory's refresh keeps each run
-  inside it.
-- **The host's identity: the platform's machine identifier**, `/etc/machine-id`
-  on Linux and the hardware UUID on macOS, never the host's name, which two
-  hosts can share. The task **observation-coordination** verifies that each
-  platform offers it through a safe interface.
+  launches per run**, the current budget, as a limit that the new
+  implementation must meet. The tasks **refresh** and **inventory** each
+  measure a run against it, the persistence of a generation included, and the
+  baseline measured only the current cursor.
+- **The host's identity: the platform's machine identifier**, never the
+  host's name, which two hosts can share. On macOS Suds reads the hardware UUID
+  through an interface that needs no `unsafe` code, which the task
+  **observation-coordination** establishes. On Linux it reads `/etc/machine-id`, and this
+  decision is the explicit capability that authorizes that one read of a
+  file's contents. When Suds cannot obtain the identifier, it shares no state
+  and writes the restrictive projection of decision 9.
 
 ### Pressure Compatibility
 
 On the owner's direction, Suds extends `suds.pressure/v1` additively, and
 Bosun's released reader ignores fields that it does not know.
 
-- **Two timestamps.** `observed_at` states the time of the reading's oldest
-  qualified evidence, which is the measurement's freshness. The added field
-  `published_at` states when Suds produced the reading. The added fields
-  `quality` and `generation` state decision 7's quality and the generation.
-- **Admission.** A reading admits governed work only when its quality is
-  complete and its evidence is fresh. A partial, unknown, or stale reading
-  admits none, and a `hard` reading holds work whatever its quality. This
-  replaces the eligibility that Bosun's STORAGE §5.1 grants every partial
-  reading today.
-- **Invalidation.** Decision 9 replaces the previous reading as soon as its
-  evidence turns invalid, so no reading within its age outlives its
-  evidence. Withholding a new publication alone never suffices.
+- **The added fields.** `semantics` names the contract that the other added
+  fields follow, and a writer under this decision sets it to `reconciled`.
+  `published_at` states when Suds produced the reading. `observed_at` then
+  states the time of the reading's oldest qualified evidence, which is the
+  measurement's freshness. `quality` states decision 7's quality,
+  `generation` the generation, and `host` and `scope` the identity of
+  decision 1. A reader applies the meanings of this section only when
+  `semantics` holds `reconciled` and the identity matches its own, and it
+  reads every other document as today.
+- **Eligibility.** A reading is eligible when its quality is complete, its
+  evidence is fresh, and its identity matches the reader's. A partial,
+  unknown, stale, or foreign reading is ineligible, and an ineligible reading
+  starts no governed work. This replaces the eligibility that Bosun's
+  STORAGE §5.1 grants every partial reading today. What a reader does with an
+  eligible reading at `hard` stays Bosun's choice, such as its setting
+  `storage.hard`.
 - **Upgrade sequence.** First, a Bosun release whose reader applies this
-  admission rule reaches every consumer on the host. Second, a Suds release
-  writes the added fields while it keeps the current meaning of
-  `observed_at`. Third, the task **consumers** verifies each consumer's
-  release on the host. Only then does Suds enable the new meaning of
-  `observed_at` and the invalidation of decision 9. A fixture runs this
-  sequence with the pinned Bosun release, a compatible one, and a rollback
-  at each step.
+  eligibility reaches every consumer on the host. Second, a Suds release
+  writes the added fields without `semantics`, while it keeps today's
+  meaning of each base field. Third, the task **consumers** verifies each
+  consumer's release on the host. Only then does Suds set `semantics` and
+  write the admission projection of decision 9. A fixture runs the sequence
+  with the pinned Bosun release, a compatible one, and a rollback at each
+  step. The fixture also covers a pass whose first slice is old at the
+  second step.
+- **A reader older than STORAGE §5.1.** Such a reader, like Bosun 0.33.0,
+  admits work on a stale reading below `hard` whatever the writer does, today
+  as after this decision. The projection of decision 9 holds it while Suds
+  runs, and the task **consumers** makes a reader that applies §5.1 the
+  floor for each consumer. Once Suds stops writing, a reading that was
+  eligible ages, and such a reader can still admit work on it. This decision
+  leaves that limit as it stands today.
 
 ## Alternatives
 

@@ -1150,10 +1150,8 @@ fn a_cancellation_after_the_final_measurement_stops_nothing() {
     )
     .unwrap();
     assert_eq!(readings, 2, "the run measured again after its reclamation");
-    assert_ne!(
-        report.outcome,
-        suds_core::budget::ExecutionOutcome::Cancelled
-    );
+    // The removed root, not the cancellation, left the measurement short.
+    assert_eq!(report.outcome, suds_core::budget::ExecutionOutcome::Partial);
     assert!(
         report
             .incomplete

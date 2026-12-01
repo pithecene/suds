@@ -1411,51 +1411,86 @@ fn a_helper_notes_the_operation_stop_that_refused_it_and_no_other_refusal() {
         env_remove: Vec::new(),
         stdin: None,
     };
-    let runner_with = |tracker: &Arc<BudgetTracker>, policy: HelperPolicy| {
-        HelperRunner::new(HelperPolicy {
-            tracker: Some(Arc::clone(tracker)),
+    let sleep = HelperSpec {
+        operation: "sleep".to_owned(),
+        program: PathBuf::from("/bin/sleep"),
+        args: vec![OsString::from("5")],
+        ..echo.clone()
+    };
+    // A runner with a tracker takes its cancellation flag and its deadline from the tracker's budget.
+    let tracked = |budget: Budget, policy: HelperPolicy| {
+        let tracker = BudgetTracker::new(budget);
+        let runner = HelperRunner::new(HelperPolicy {
+            tracker: Some(Arc::clone(&tracker)),
             ..policy
-        })
+        });
+        (tracker, runner)
     };
 
-    // A cancellation of the operation refuses the launch and notes itself.
-    let cancelled = BudgetTracker::new(Budget::default());
-    cancelled.cancel_flag().store(true, Ordering::Release);
-    let runner = runner_with(
-        &cancelled,
-        HelperPolicy {
-            cancel: Arc::clone(&cancelled.budget().cancel),
-            ..HelperPolicy::default()
-        },
-    );
+    // A cancellation before admission refuses the launch and notes itself.
+    let (tracker, runner) = tracked(Budget::default(), HelperPolicy::default());
+    tracker.cancel_flag().store(true, Ordering::Release);
     assert!(matches!(
         runner.run(echo.clone()),
         Err(HelperError::Cancelled { .. })
     ));
     assert_eq!(
-        cancelled.stop_cause(),
+        tracker.stop_cause(),
         Some(suds_core::budget::StopCause::Cancelled)
     );
 
-    // The operation's deadline refuses the launch and notes itself.
-    let elapsed = BudgetTracker::new(Budget::default());
-    let runner = runner_with(
-        &elapsed,
-        HelperPolicy {
+    // A cancellation that arrives once the helper runs stops it and notes itself.
+    let (tracker, runner) = tracked(Budget::default(), HelperPolicy::default());
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| runner.run(sleep.clone()));
+        while runner.in_flight() == 0 {
+            std::thread::yield_now();
+        }
+        tracker.cancel_flag().store(true, Ordering::Release);
+        assert!(matches!(
+            running.join().unwrap(),
+            Err(HelperError::Cancelled { .. })
+        ));
+    });
+    assert_eq!(
+        tracker.stop_cause(),
+        Some(suds_core::budget::StopCause::Cancelled)
+    );
+
+    // The operation's deadline refuses a launch after it passes and notes itself.
+    let (tracker, runner) = tracked(
+        Budget {
             deadline: Some(Instant::now()),
-            ..HelperPolicy::default()
+            ..Budget::default()
         },
+        HelperPolicy::default(),
     );
     assert!(runner.run(echo.clone()).is_err());
     assert_eq!(
-        elapsed.stop_cause(),
+        tracker.stop_cause(),
+        Some(suds_core::budget::StopCause::Deadline)
+    );
+
+    // The operation's deadline that passes while the helper runs stops it and notes itself.
+    let (tracker, runner) = tracked(
+        Budget {
+            deadline: Some(Instant::now() + Duration::from_millis(300)),
+            ..Budget::default()
+        },
+        HelperPolicy::default(),
+    );
+    assert!(matches!(
+        runner.run(sleep.clone()),
+        Err(HelperError::TimedOut { .. })
+    ));
+    assert_eq!(
+        tracker.stop_cause(),
         Some(suds_core::budget::StopCause::Deadline)
     );
 
     // The launch limit and a call's own timeout stop no operation.
-    let limited = BudgetTracker::new(Budget::default());
-    let runner = runner_with(
-        &limited,
+    let (tracker, runner) = tracked(
+        Budget::default(),
         HelperPolicy {
             max_launches: Some(0),
             ..HelperPolicy::default()
@@ -1465,19 +1500,17 @@ fn a_helper_notes_the_operation_stop_that_refused_it_and_no_other_refusal() {
         runner.run(echo.clone()),
         Err(HelperError::BudgetExhausted { .. })
     ));
-    let slow = runner_with(
-        &limited,
+    assert_eq!(tracker.stop_cause(), None);
+    let (tracker, runner) = tracked(
+        Budget::default(),
         HelperPolicy {
             per_call_timeout: Duration::from_millis(50),
             ..HelperPolicy::default()
         },
     );
-    let sleep = HelperSpec {
-        operation: "sleep".to_owned(),
-        program: PathBuf::from("/bin/sleep"),
-        args: vec![OsString::from("5")],
-        ..echo
-    };
-    assert!(matches!(slow.run(sleep), Err(HelperError::TimedOut { .. })));
-    assert_eq!(limited.stop_cause(), None);
+    assert!(matches!(
+        runner.run(sleep),
+        Err(HelperError::TimedOut { .. })
+    ));
+    assert_eq!(tracker.stop_cause(), None);
 }

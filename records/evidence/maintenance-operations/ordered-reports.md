@@ -9,7 +9,7 @@ depends on this one.
 ## Commits
 
 - Base: c59c6d6, the merge of #185.
-- Checked: 2355ec3, which holds every code change of the task.
+- Checked: f206f2f, which holds every code change of the task.
 
 ## Scope
 
@@ -47,7 +47,8 @@ Each command ran in the worktree of the task on 1 December 2026.
 
 | Command | Exit status |
 | :--- | :--- |
-| `cargo test --locked -p suds-core --test maintain -p suds --test maintain` | 0, with 21 and 5 tests passing |
+| `cargo test --locked -p suds-core --lib maintain::tests` | 0, with 2 tests passing |
+| `cargo test --locked -p suds-core --test maintain --test bounded_helpers -p suds --test maintain` | 0, with 22, 19, and 6 tests passing |
 | `task check`, through `bosun load admit` | 0, with 33 test binaries passing |
 | `bosun check` | 0 |
 
@@ -58,14 +59,25 @@ tests. No capability-gated test applies to this change.
 
 ## Cost
 
-No measurement. The run writes one more staged file under the lock, and the
-report gains a few counters.
+The base, c59c6d6, already wrote `maintain-last.json` after the lock, and the
+change moves that write under the lock and adds fields. Release builds of both ran `suds maintain --observe` three times each. The
+synthetic tree held three repositories with twelve 4096-byte objects apiece,
+and an isolated home directory kept the state apart. The script lives outside the repository, and its results follow.
+
+| Build | `maintain-last.json` | Peak resident memory | Wall time |
+| :--- | :--- | :--- | :--- |
+| c59c6d6 | 882 bytes | 8.40 to 8.44 MB | 0.05 to 0.31 s |
+| This change | 1141 bytes | 8.39 to 8.44 MB | 0.10 to 0.44 s |
+
+The record grows by 259 bytes. The load average stood between 9 and 15
+during the runs, so the wall times support no comparison.
 
 ## Review
 
 The first `codex review`, on df5f40e, reported one P1, eight P2, and two P3
-findings, and 2355ec3 fixes each one. A second review covers 2355ec3 and this
-record, and the pull request's readiness report lists its result.
+findings, and 2355ec3 fixes each one. The second, on 6902a38, reported five P2
+and two P3 findings, and f206f2f fixes each one. A third review covers
+that commit and this record.
 
 ## Rollback
 

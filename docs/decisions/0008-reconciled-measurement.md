@@ -190,7 +190,7 @@ variable `CI`, as a future change of Bosun.
 | The store's form within the atomic generation | Staged files for each unit and generation, or one staged file for each generation | The owner, in the task **inventory** |
 | The resource envelope | Keep 300 seconds, 5,000,000 entries, and 256 helper launches per run, or set new bounds from the baseline | The owner |
 | The host's identity in a shared home | The host's name, or an identifier that Suds records once for each host | The owner |
-| How Bosun reads the quality and the measurement's freshness | Added fields in `suds.pressure/v1`, which Bosun's released reader ignores, or a new version, which makes every released Bosun wait until its pin moves | The owner, with Bosun's session |
+| How Bosun reads the quality and the measurement's freshness | Added fields in `suds.pressure/v1`, which Bosun's released reader ignores, or a new version, which makes every released Bosun wait until its pin moves. Suds recommends the added fields | The owner |
 
 ## Alternatives
 

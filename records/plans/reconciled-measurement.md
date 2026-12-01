@@ -120,7 +120,7 @@ the review, and the record names the new commit.
   - After: observation-coordination
   - Outcome: Requested observations stay coordinated on macOS and on Linux under concurrency, interruption, and an unavailable or older Suds.
   - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task passes.
-  - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites.
+  - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites. At least one run uses independent requesters that take no lock of a client, beside the installed scheduler, so the coalescing and the shared retry deadline come from Suds alone.
   - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
 - [ ] **oracle**: Pure reversible accounting oracle (S02a)
   - After: contract

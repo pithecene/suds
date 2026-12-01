@@ -5,6 +5,8 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use serde::Serialize;
+
 use suds_core::arena::{self, Arena};
 use suds_core::development::{self, Environment};
 use suds_core::maintain::{self, Context, MaintenanceReport};
@@ -224,7 +226,13 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
         }));
     }
 
-    let settings = load_settings(&directories.settings())?;
+    let settings = match load_settings(&directories.settings()) {
+        Ok(settings) => settings,
+        Err(failure) => {
+            record_last_maintenance(&directories, &Outcome::Failed { stage: "settings" });
+            return Err(failure);
+        }
+    };
     let context = Context {
         directories: &directories,
         environment: &Environment::of_process(),
@@ -241,7 +249,12 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
     let report = match result {
         Ok(report) => report,
         Err(failure) => {
-            record_last_maintenance(&directories, &serde_json::json!({ "failure": failure }))?;
+            record_last_maintenance(
+                &directories,
+                &Outcome::Failed {
+                    stage: "maintenance",
+                },
+            );
             return Err(failure);
         }
     };
@@ -260,29 +273,55 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
             .any(|trim| trim.failure.is_some());
     record_last_maintenance(
         &directories,
-        &serde_json::json!({ "partial": partial, "report": report }),
-    )?;
+        &Outcome::Measured {
+            partial,
+            report: &report,
+        },
+    );
     ran(emit(args.format, &report, write_maintenance), partial)
 }
 
-/// Records the outcome of one maintenance run in Suds' state. launchd and
-/// systemd discard what a scheduled run prints, so without this record a
-/// partial run's reason is lost.
-fn record_last_maintenance(
-    directories: &Directories,
-    outcome: &serde_json::Value,
-) -> Result<(), String> {
-    let mut record = serde_json::json!({
-        "schema": MAINTAIN_LAST_SCHEMA,
-        "recorded_at": timestamp::format_utc(now_seconds()),
-    });
-    if let (Some(record), Some(outcome)) = (record.as_object_mut(), outcome.as_object()) {
-        record.extend(outcome.clone());
-    }
+/// The outcome of one maintenance run, as its record states it.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Outcome<'a> {
+    /// `partial` states the measurement's result, whatever becomes of its output.
+    Measured {
+        partial: bool,
+        report: &'a MaintenanceReport,
+    },
+    /// A failure's message can quote a value from a file, so the record names its stage alone.
+    Failed { stage: &'static str },
+}
+
+#[derive(Serialize)]
+struct LastMaintenance<'a> {
+    schema: &'static str,
+    recorded_at: String,
+    #[serde(flatten)]
+    outcome: &'a Outcome<'a>,
+}
+
+/// Records the outcome of one maintenance run in Suds' state. A scheduled run
+/// prints a summary that no one reads, so without this record the reason
+/// that a run ended partial is lost. A failure to record it leaves the run's
+/// own result and status as they are.
+fn record_last_maintenance(directories: &Directories, outcome: &Outcome) {
+    let record = LastMaintenance {
+        schema: MAINTAIN_LAST_SCHEMA,
+        recorded_at: timestamp::format_utc(now_seconds()),
+        outcome,
+    };
     let path = directories.maintain_last();
-    let text = serde_json::to_vec_pretty(&record).map_err(|err| err.to_string())?;
-    state::write_staged(&path, &text)
-        .map_err(|err| format!("writing the maintenance record {}: {err}", path.display()))
+    let written = serde_json::to_vec_pretty(&record)
+        .map_err(|err| err.to_string())
+        .and_then(|text| state::write_staged(&path, &text).map_err(|err| err.to_string()));
+    if let Err(err) = written {
+        eprintln!(
+            "suds: could not record the maintenance run at {}: {err}",
+            path.display()
+        );
+    }
 }
 
 fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Result<()> {

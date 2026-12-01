@@ -35,6 +35,20 @@ impl Fixture {
         Fixture { _dir: dir, root }
     }
 
+    /// Replaces the settings so that they name `roots`.
+    fn name_roots(&self, roots: &[PathBuf]) {
+        let config = if cfg!(target_os = "macos") {
+            self.root.join("home/Library/Application Support/Suds")
+        } else {
+            self.root.join("home/.config/suds")
+        };
+        let settings = serde_json::json!({
+            "roots": roots,
+            "tolerate_unreadable_processes": true,
+        });
+        fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+    }
+
     /// The record of the last maintenance run in the home directory's Suds state.
     fn last_record(&self) -> serde_json::Value {
         let state = if cfg!(target_os = "macos") {
@@ -108,19 +122,21 @@ fn each_run_records_its_report_where_a_scheduler_cannot_discard_it() {
     assert_eq!(record["report"]["outcome"], "complete");
     assert!(record["recorded_at"].is_string(), "{record}");
 
-    // A directory that the run cannot read makes the run partial, and the record keeps the error that caused it.
-    let closed = fixture.root.join("workspace/project/closed");
-    fs::create_dir(&closed).unwrap();
-    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
-    // A privileged user reads the directory whatever its mode, and then nothing is partial to compare.
-    let unreadable = fs::read_dir(&closed).is_err();
-    let partial = fixture.maintain(&[]);
-    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
-    if !unreadable {
-        return;
-    }
-    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    // A root that does not exist makes the run partial whatever the user's privileges, and the observation
+    // replaces the scheduled run's record with its own report and the error that made it partial.
+    let absent = fixture.root.join("absent");
+    fixture.name_roots(&[fixture.root.join("workspace"), absent.clone()]);
+    let observed = fixture.maintain(&["--observe", "--format", "json"]);
+    assert_eq!(observed.status.code(), Some(1), "{observed:?}");
+    let printed: serde_json::Value = serde_json::from_slice(&observed.stdout).unwrap();
     let record = fixture.last_record();
     assert_eq!(record["partial"], true);
-    assert!(record["report"]["error_count"].as_u64().unwrap() > 0, "{record}");
+    assert_eq!(record["report"], printed);
+    let errors = record["report"]["errors"].as_array().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error["path"] == absent.to_str().unwrap()),
+        "{record}"
+    );
 }

@@ -76,8 +76,8 @@ impl Directories {
         self.state.join("maintain-cursor.json")
     }
 
-    /// The report of the last maintenance run. A scheduler discards what a
-    /// run prints, so the reason for a partial run survives only here.
+    /// The report of the last maintenance run. A scheduled run prints only a
+    /// summary, so the reason for a partial run survives only here.
     pub fn maintain_last(&self) -> PathBuf {
         self.state.join("maintain-last.json")
     }

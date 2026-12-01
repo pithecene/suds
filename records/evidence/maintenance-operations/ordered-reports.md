@@ -9,7 +9,7 @@ depends on this one.
 ## Commits
 
 - Base: c59c6d6, the merge of #185.
-- Checked: f206f2f, which holds every code change of the task.
+- Checked: d461a62, which holds every code change of the task.
 
 ## Scope
 
@@ -48,7 +48,7 @@ Each command ran in the worktree of the task on 1 December 2026.
 | Command | Exit status |
 | :--- | :--- |
 | `cargo test --locked -p suds-core --lib maintain::tests` | 0, with 2 tests passing |
-| `cargo test --locked -p suds-core --test maintain --test bounded_helpers -p suds --test maintain` | 0, with 22, 19, and 6 tests passing |
+| `cargo test --locked -p suds-core --test maintain --test bounded_helpers -p suds --test maintain` | 0, with 23, 20, and 6 tests passing |
 | `task check`, through `bosun load admit` | 0, with 33 test binaries passing |
 | `bosun check` | 0 |
 
@@ -76,8 +76,10 @@ during the runs, so the wall times support no comparison.
 
 The first `codex review`, on df5f40e, reported one P1, eight P2, and two P3
 findings, and 2355ec3 fixes each one. The second, on 6902a38, reported five P2
-and two P3 findings, and f206f2f fixes each one. A third review covers
-that commit and this record.
+and two P3 findings, and f206f2f fixes each one. The third, on b7f5dec, reported three P2 findings
+with one cause, the helper runner's stops that the tracker never saw, and one
+P3 finding. d461a62 fixes them by giving the helpers the tracker. A fourth review
+covers that commit and this record.
 
 ## Rollback
 

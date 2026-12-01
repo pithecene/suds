@@ -245,6 +245,7 @@ pub fn propose(environment: &Environment, tolerate: bool, now: i64) -> Result<Pr
         idle_seconds: IDLE_SECONDS,
         checkouts: plan::CheckoutScope::Released,
         tolerate_unreadable_processes: tolerate,
+        every_reason: true,
     };
     let plan = plan::plan_reclaim(&scan, &observed, &Git::default(), policy, now);
     // An unread entry may hold a checkout, so the proposal states what the inspection missed.

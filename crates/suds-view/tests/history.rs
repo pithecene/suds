@@ -49,6 +49,7 @@ fn candidate(path: &Path) -> Candidate {
         logical_bytes: 3 * GIB,
         decision: Decision::Remove,
         kept: None,
+        reasons: None,
         evidence: Vec::new(),
     }
 }

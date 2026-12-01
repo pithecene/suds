@@ -122,6 +122,7 @@ fn plan_linked_candidate(
         idle_seconds: 60,
         checkouts: CheckoutScope::AllLinked,
         tolerate_unreadable_processes: false,
+        every_reason: false,
     };
     let plan = plan_reclaim(&scan, &observed, git, policy, FUTURE_NOW);
     plan.candidates
@@ -285,6 +286,7 @@ fn bounded_removal_defers_oversized_candidate_and_stops_on_cancellation() {
         idle_seconds: 60,
         checkouts: CheckoutScope::DerivedOnly,
         tolerate_unreadable_processes: false,
+        every_reason: false,
     };
     let plan = plan_reclaim(&scan, &observed, &Git::default(), policy, FUTURE_NOW);
     assert!(

@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A reclaim plan names every reason that keeps a candidate**: a plan of `suds reclaim` runs each check of a kept candidate and lists every reason that holds, each with its fact, in the REASON column and in a new `reasons` list of the JSON. The field `kept` still names the first reason, and no rule of removal changes. A plan of `suds maintain` stops at the first reason and names no list, because each further check can launch Git within the run's budget. Before this change the checks stopped at a claim, so no plan told build state that only a claim keeps from build state in use.
+
 ## [0.1.12] - 2026-12-01
 
 ### Added

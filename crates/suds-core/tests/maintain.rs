@@ -194,6 +194,7 @@ impl Fixture {
             idle_seconds: 3600,
             checkouts: CheckoutScope::Landed,
             tolerate_unreadable_processes: true,
+            every_reason: false,
         };
         let plan = plan_reclaim(&scan, &observed, &Git::default(), policy, LATER);
         self.reclaim_plan();

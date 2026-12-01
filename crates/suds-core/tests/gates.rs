@@ -203,6 +203,7 @@ fn reclaim_planning_bounds_git_subprocesses_by_scope() {
             idle_seconds: 60,
             checkouts: CheckoutScope::DerivedOnly,
             tolerate_unreadable_processes: true,
+            every_reason: false,
         },
         GATE_NOW,
     );
@@ -217,14 +218,31 @@ fn reclaim_planning_bounds_git_subprocesses_by_scope() {
             idle_seconds: 60,
             checkouts: CheckoutScope::Released,
             tolerate_unreadable_processes: true,
+            every_reason: false,
         },
         GATE_NOW,
     );
     let released_launches = released_git.runner().launches();
+
+    // The plan of `suds reclaim` runs every check of a kept candidate.
+    let every_git = Git::default();
+    plan_reclaim(
+        &scan,
+        &observed,
+        &every_git,
+        Policy {
+            idle_seconds: 60,
+            checkouts: CheckoutScope::Released,
+            tolerate_unreadable_processes: true,
+            every_reason: true,
+        },
+        GATE_NOW,
+    );
+    let every_launches = every_git.runner().launches();
     let checkout_count = scan.checkouts.len() as u64;
 
     println!(
-        "measured ceilings: reclaim_plan checkouts={checkout_count} derived_git={derived_launches} released_git={released_launches} candidates={}",
+        "measured ceilings: reclaim_plan checkouts={checkout_count} derived_git={derived_launches} released_git={released_launches} every_reason_git={every_launches} candidates={}",
         released_plan.candidates.len()
     );
     assert!(

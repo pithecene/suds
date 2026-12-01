@@ -42,6 +42,9 @@ fn run(args: &ReclaimArgs) -> Result<ExitCode, String> {
             CheckoutScope::Released
         },
         tolerate_unreadable_processes: args.tolerate_unreadable_processes,
+        // A person reads the plan, and every reason tells build state that only
+        // a claim keeps from build state in use.
+        every_reason: true,
     };
     let observed = Observed {
         liveness: &Liveness::observe(),
@@ -130,10 +133,22 @@ fn write_plan(out: &mut impl Write, plan: &ReclaimPlan, saved: bool) -> io::Resu
     }
 }
 
-/// Why the plan decided as it did: the last fact of its evidence, behind
-/// the reason's name for a kept candidate. A kept candidate's last fact is
-/// the keeping one.
+/// Why the plan decided as it did. A plan that names every reason states
+/// each reason's name with its fact. Otherwise the reason is the last fact
+/// of the evidence, behind the reason's name for a kept candidate, since a
+/// judgment of the first reason ends with the keeping fact.
 fn reason(candidate: &Candidate) -> String {
+    if let Some(reasons) = candidate
+        .reasons
+        .as_ref()
+        .filter(|reasons| !reasons.is_empty())
+    {
+        let stated: Vec<String> = reasons
+            .iter()
+            .map(|kept| format!("{}: {}", kept.reason.label(), kept.fact))
+            .collect();
+        return stated.join("; ");
+    }
     let fact = candidate.evidence.last().map_or("", String::as_str);
     match candidate.kept {
         Some(kept) => format!("{}: {fact}", kept.label()),

@@ -219,3 +219,45 @@ fn prints_the_claim_on_each_candidate() {
     assert!(plan.contains("held since"), "{plan}");
     assert!(plan.contains("as \"session one\""), "{plan}");
 }
+
+/// A registered claim and a recent build both keep the build output, and the
+/// plan names both, in its table and in its JSON.
+#[test]
+fn names_every_reason_that_keeps_a_candidate() {
+    let fixture = Fixture::new();
+    let target = fixture.project("named");
+    let claimed = Command::new(env!("CARGO_BIN_EXE_suds"))
+        .args(["register", "--checkout", "workspace/named", "--client"])
+        .args(["bosun", "--claim", "session one"])
+        .current_dir(&fixture.root)
+        .env("HOME", fixture.root.join("home"))
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .status();
+    assert!(claimed.unwrap().success());
+    // A build writes its output again.
+    fs::write(target.join("app"), "rebuilt").unwrap();
+    let arguments = [
+        "--root",
+        "workspace",
+        "--idle-minutes",
+        "60",
+        "--tolerate-unreadable-processes",
+    ];
+    let table = text(&fixture.suds(&arguments).stdout);
+    assert!(table.contains("registered: "), "{table}");
+    assert!(table.contains("; recently_modified: "), "{table}");
+
+    let json = fixture.suds(&[&arguments[..], &["--format", "json"]].concat());
+    assert!(json.status.success(), "{}", text(&json.stderr));
+    let plan: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let candidate = &plan["candidates"][0];
+    assert_eq!(candidate["kept"], "registered");
+    let reasons: Vec<&str> = candidate["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|listed| listed["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons, ["registered", "recently_modified"]);
+}

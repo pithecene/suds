@@ -21,7 +21,7 @@ use crate::organize::plan::new_id;
 use crate::reclaim::accounted;
 use crate::reclaim::git::Git;
 use crate::reclaim::liveness::Liveness;
-use crate::registry::{self, Claim, Reading};
+use crate::registry::{self, Claim, Reading, Standings};
 use crate::timestamp;
 
 /// The schema tag of every reclaim plan.
@@ -39,6 +39,11 @@ pub struct Policy {
     /// Whether a removal may proceed while the system hides the working
     /// directory of one of this user's processes.
     pub tolerate_unreadable_processes: bool,
+    /// Whether the plan runs every check of a kept candidate and names each
+    /// reason that holds. A person reads such a plan to tell build state that
+    /// only a claim keeps from build state in use. A further check can launch
+    /// Git, so a plan within a budget of launches stops at the first reason.
+    pub every_reason: bool,
 }
 
 /// Which linked checkouts a reclaim plan can include.
@@ -108,9 +113,87 @@ pub struct Candidate {
     pub logical_bytes: u64,
     pub decision: Decision,
     /// The reason for a kept candidate, in a form that automation matches.
+    /// It is the first reason that the plan found.
     pub kept: Option<Kept>,
+    /// Each reason that keeps the candidate, in the order that the plan
+    /// found them, when the plan ran every check. A plan that stopped at the
+    /// first reason, such as a plan of maintenance or of an earlier release,
+    /// names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasons: Option<Vec<KeptReason>>,
     /// Each fact that supports the decision.
     pub evidence: Vec<String>,
+}
+
+/// One reason that keeps a candidate, with the fact that establishes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptReason {
+    pub reason: Kept,
+    /// The line of the candidate's evidence that establishes the reason.
+    pub fact: String,
+}
+
+/// The reasons that keep one candidate, as its judgment finds them. A
+/// judgment of the first reason stops at it, and the executor and
+/// maintenance judge so. A judgment of every reason runs each check whose
+/// facts it can read.
+pub(crate) struct Reasons {
+    every: bool,
+    found: Vec<KeptReason>,
+}
+
+impl Reasons {
+    pub(crate) fn new(every: bool) -> Self {
+        Reasons {
+            every,
+            found: Vec::new(),
+        }
+    }
+
+    /// Whether the judgment needs no further check: it holds a reason, and
+    /// it judges the first reason alone.
+    pub(crate) fn settled(&self) -> bool {
+        !self.every && !self.found.is_empty()
+    }
+
+    /// Runs `check` unless the judgment is settled. A check that keeps the
+    /// candidate pushes the fact that establishes its reason last.
+    fn check(
+        &mut self,
+        evidence: &mut Vec<String>,
+        check: impl FnOnce(&mut Vec<String>) -> Option<Kept>,
+    ) {
+        if self.settled() {
+            return;
+        }
+        let reason = check(evidence);
+        self.note(reason, evidence);
+    }
+
+    /// Records `reason`, whose fact is the last line of `evidence`. Two
+    /// checks can find one reason, and the list names it once.
+    fn note(&mut self, reason: Option<Kept>, evidence: &[String]) {
+        let Some(reason) = reason else {
+            return;
+        };
+        if self.found.iter().any(|found| found.reason == reason) {
+            return;
+        }
+        self.found.push(KeptReason {
+            reason,
+            fact: evidence.last().cloned().unwrap_or_default(),
+        });
+    }
+
+    /// The first reason found, which decides that the candidate stays.
+    pub(crate) fn first(&self) -> Option<Kept> {
+        self.found.first().map(|found| found.reason)
+    }
+
+    /// Every reason found, when the judgment ran every check.
+    fn listed(self) -> Option<Vec<KeptReason>> {
+        self.every.then_some(self.found)
+    }
 }
 
 impl Candidate {
@@ -239,6 +322,7 @@ pub fn plan_reclaim(
         git,
         idle_since: idle_since(now, policy.idle_seconds),
         tolerate_unreadable_processes: policy.tolerate_unreadable_processes,
+        every_reason: policy.every_reason,
     };
     let released = |checkout: &Checkout| {
         observed.registry.as_ref().is_ok_and(|standings| {
@@ -261,7 +345,7 @@ pub fn plan_reclaim(
             let subject = Subject::BuildState {
                 ecosystem: build.ecosystem,
             };
-            let (kept, evidence) = judge.build_state(
+            let (reasons, evidence) = judge.build_state(
                 &checkout.path,
                 &build.path,
                 build.ecosystem,
@@ -275,7 +359,7 @@ pub fn plan_reclaim(
                 subject,
                 checkout,
                 &build.measure,
-                kept,
+                reasons,
                 evidence,
             ));
         }
@@ -286,19 +370,18 @@ pub fn plan_reclaim(
                 CheckoutScope::AllLinked | CheckoutScope::Landed => true,
             };
         if linked && named.insert(checkout.path.clone()) {
-            let (kept, evidence) = if policy.checkouts == CheckoutScope::Landed {
-                let mut evidence = Vec::new();
-                let kept = judge
-                    .landed_checkout(
-                        &checkout.path,
-                        checkout.repository.as_deref(),
-                        &mut evidence,
-                    )
-                    .err();
-                (kept, evidence)
+            let mut reasons = judge.reasons();
+            let mut evidence = Vec::new();
+            if policy.checkouts == CheckoutScope::Landed {
+                judge.landed_checkout(
+                    &checkout.path,
+                    checkout.repository.as_deref(),
+                    &mut reasons,
+                    &mut evidence,
+                );
             } else {
-                judge_linked(&judge, checkout, scan)
-            };
+                judge_linked(&judge, checkout, scan, &mut reasons, &mut evidence);
+            }
             let subject = Subject::LinkedCheckout;
             candidates.extend(candidate(
                 &judge,
@@ -306,7 +389,7 @@ pub fn plan_reclaim(
                 subject,
                 checkout,
                 &checkout.own,
-                kept,
+                reasons,
                 evidence,
             ));
         }
@@ -327,7 +410,7 @@ pub fn plan_reclaim(
             ecosystem: store.ecosystem,
         };
         let (_, survey, repositories) = development::survey_tree(&store.path);
-        let (kept, evidence) = judge.fetched_toolchain(
+        let (reasons, evidence) = judge.fetched_toolchain(
             &owner.path,
             &store.path,
             store.ecosystem,
@@ -341,7 +424,7 @@ pub fn plan_reclaim(
             subject,
             owner,
             &store.measure,
-            kept,
+            reasons,
             evidence,
         ));
     }
@@ -368,18 +451,21 @@ fn judge_linked(
     judge: &Judge<'_>,
     checkout: &Checkout,
     scan: &DevelopmentScan,
-) -> (Option<Kept>, Vec<String>) {
+    reasons: &mut Reasons,
+    evidence: &mut Vec<String>,
+) {
     let nested = scan
         .checkouts
         .iter()
         .find(|other| other.path != checkout.path && other.path.starts_with(&checkout.path));
-    if let Some(nested) = nested {
-        let evidence = vec![format!(
+    reasons.check(evidence, |evidence| {
+        let nested = nested?;
+        evidence.push(format!(
             "the checkout {} lies beneath it",
             nested.path.display()
-        )];
-        return (Some(Kept::HoldsCheckout), evidence);
-    }
+        ));
+        Some(Kept::HoldsCheckout)
+    });
     let newest = checkout
         .build_state
         .iter()
@@ -394,10 +480,17 @@ fn judge_linked(
         .iter()
         .flat_map(|build| build.repositories.iter().cloned())
         .collect();
-    let (kept, mut evidence) =
-        judge.checkout(&checkout.path, newest, &Survey::default(), &repositories);
-    let kept = kept.or_else(|| judge.unaccounted(&checkout.path, &mut evidence).err());
-    (kept, evidence)
+    judge.checkout(
+        &checkout.path,
+        newest,
+        &Survey::default(),
+        &repositories,
+        reasons,
+        evidence,
+    );
+    reasons.check(evidence, |evidence| {
+        judge.unaccounted(&checkout.path, evidence).err()
+    });
 }
 
 /// The facts that every judgment shares. The planner and the executor judge
@@ -408,9 +501,17 @@ pub(crate) struct Judge<'a> {
     pub(crate) git: &'a Git,
     pub(crate) idle_since: String,
     pub(crate) tolerate_unreadable_processes: bool,
+    /// Whether each judgment runs every check, as [`Policy::every_reason`]
+    /// states.
+    pub(crate) every_reason: bool,
 }
 
 impl Judge<'_> {
+    /// The reasons of one judgment, with none found yet.
+    pub(crate) fn reasons(&self) -> Reasons {
+        Reasons::new(self.every_reason)
+    }
+
     /// Judges one directory of build state from its measure and its survey.
     pub(crate) fn build_state(
         &self,
@@ -420,18 +521,23 @@ impl Judge<'_> {
         measure: &Measure,
         survey: &Survey,
         repositories: &[PathBuf],
-    ) -> (Option<Kept>, Vec<String>) {
+    ) -> (Reasons, Vec<String>) {
+        let mut reasons = self.reasons();
         let mut evidence = vec![format!(
             "the layout of {} proves that a build regenerates the directory",
             ecosystem.label()
         )];
-        let kept = surveyed(survey, &mut evidence)
-            .or_else(|| self.held_beneath(path, &mut evidence))
-            .or_else(|| self.fetched(repositories, &mut evidence))
-            .or_else(|| self.in_use_for(checkout, true, &mut evidence))
-            .or_else(|| self.recent(measure.newest_modified.as_deref(), &mut evidence))
-            .or_else(|| self.tracked(checkout, path, &mut evidence));
-        (kept, evidence)
+        surveyed(survey, &mut reasons, &mut evidence);
+        reasons.check(&mut evidence, |evidence| self.held_beneath(path, evidence));
+        self.fetched(repositories, &mut reasons, &mut evidence);
+        self.in_use_for(checkout, true, &mut reasons, &mut evidence);
+        reasons.check(&mut evidence, |evidence| {
+            self.recent(measure.newest_modified.as_deref(), evidence)
+        });
+        reasons.check(&mut evidence, |evidence| {
+            self.tracked(checkout, path, evidence)
+        });
+        (reasons, evidence)
     }
 
     /// Judges a toolchain that a checkout fetched into its own tree. The
@@ -446,28 +552,31 @@ impl Judge<'_> {
         newest: Option<&str>,
         survey: &Survey,
         repositories: &[PathBuf],
-    ) -> (Option<Kept>, Vec<String>) {
+    ) -> (Reasons, Vec<String>) {
+        let mut reasons = self.reasons();
         let mut evidence = vec![format!(
             "the layout of {} proves that the checkout's build fetches the directory",
             ecosystem.label()
         )];
+        surveyed(survey, &mut reasons, &mut evidence);
         // No layout proves that the toolchain fetched a repository beneath
         // it, so such a repository may hold work.
-        let nested = repositories.first().map(|nested| {
+        reasons.check(&mut evidence, |evidence| {
+            let nested = repositories.first()?;
             evidence.push(format!(
                 "the repository {} lies beneath it",
                 nested.display()
             ));
-            Kept::HoldsCheckout
+            Some(Kept::HoldsCheckout)
         });
-        let kept = surveyed(survey, &mut evidence)
-            .or(nested)
-            .or_else(|| self.held_beneath(path, &mut evidence))
-            .or_else(|| self.in_use(checkout, &mut evidence))
-            .or_else(|| self.recent(newest, &mut evidence))
-            .or_else(|| self.fetched(&[path.to_path_buf()], &mut evidence))
-            .or_else(|| self.tracked(checkout, path, &mut evidence));
-        (kept, evidence)
+        reasons.check(&mut evidence, |evidence| self.held_beneath(path, evidence));
+        self.in_use(checkout, &mut reasons, &mut evidence);
+        reasons.check(&mut evidence, |evidence| self.recent(newest, evidence));
+        self.fetched(&[path.to_path_buf()], &mut reasons, &mut evidence);
+        reasons.check(&mut evidence, |evidence| {
+            self.tracked(checkout, path, evidence)
+        });
+        (reasons, evidence)
     }
 
     /// Judges a linked checkout: no process works in it, nothing in it
@@ -479,31 +588,43 @@ impl Judge<'_> {
         newest: Option<&str>,
         survey: &Survey,
         repositories: &[PathBuf],
-    ) -> (Option<Kept>, Vec<String>) {
-        let mut evidence = Vec::new();
-        let kept = surveyed(survey, &mut evidence)
-            .or_else(|| self.held_beneath(path, &mut evidence))
-            .or_else(|| self.in_use(path, &mut evidence))
-            .or_else(|| self.recent(newest, &mut evidence))
-            .or_else(|| self.fetched(repositories, &mut evidence))
-            .or_else(|| self.unsaved_work(path, &mut evidence));
-        (kept, evidence)
+        reasons: &mut Reasons,
+        evidence: &mut Vec<String>,
+    ) {
+        surveyed(survey, reasons, evidence);
+        reasons.check(evidence, |evidence| self.held_beneath(path, evidence));
+        self.in_use(path, reasons, evidence);
+        reasons.check(evidence, |evidence| self.recent(newest, evidence));
+        self.fetched(repositories, reasons, evidence);
+        reasons.check(evidence, |evidence| self.uncommitted(path, evidence));
+        reasons.check(evidence, |evidence| self.unpushed(path, evidence));
     }
 
-    /// Judges a linked checkout under standing approval and names the Go
-    /// caches whose permissions Git needs changed for removal.
+    /// Judges a linked checkout under standing approval. Each check after
+    /// the client's landed release reads a fact that the check before it
+    /// established, so that sequence stops at its first reason.
     pub(super) fn landed_checkout(
         &self,
         path: &Path,
         repository: Option<&Path>,
+        reasons: &mut Reasons,
         evidence: &mut Vec<String>,
-    ) -> Result<Vec<PathBuf>, Kept> {
-        if let Some(kept) = self
-            .held_beneath(path, evidence)
-            .or_else(|| self.in_use(path, evidence))
-        {
-            return Err(kept);
-        }
+    ) {
+        reasons.check(evidence, |evidence| self.held_beneath(path, evidence));
+        self.in_use(path, reasons, evidence);
+        reasons.check(evidence, |evidence| {
+            self.landed_release(path, repository, evidence).err()
+        });
+    }
+
+    /// The checks of a landed checkout that follow from the client's
+    /// release of it.
+    fn landed_release(
+        &self,
+        path: &Path,
+        repository: Option<&Path>,
+        evidence: &mut Vec<String>,
+    ) -> Result<(), Kept> {
         let Some(commit) = self.landed(path) else {
             evidence.push(format!("no client reported {} as landed", path.display()));
             return Err(Kept::NoLandedRelease);
@@ -541,7 +662,7 @@ impl Judge<'_> {
         match self.git.is_clean_for_removal(path) {
             Ok(true) => {
                 evidence.push("Git reports no changed, staged, or untracked file".to_owned());
-                Ok(contents.go_caches)
+                Ok(())
             }
             Ok(false) => {
                 evidence.push("Git reports a changed, staged, or untracked file".to_owned());
@@ -584,20 +705,26 @@ impl Judge<'_> {
         Ok(contents.go_caches)
     }
 
-    fn unsaved_work(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
+    /// Keeps a checkout that holds a changed, staged, or untracked file.
+    fn uncommitted(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
         match self.git.is_clean(checkout) {
             Ok(true) => {
-                evidence.push("Git reports no changed, staged, or untracked file".to_owned())
+                evidence.push("Git reports no changed, staged, or untracked file".to_owned());
+                None
             }
             Ok(false) => {
                 evidence.push("Git reports a changed, staged, or untracked file".to_owned());
-                return Some(Kept::UncommittedChanges);
+                Some(Kept::UncommittedChanges)
             }
             Err(reason) => {
                 evidence.push(reason);
-                return Some(Kept::Unverified);
+                Some(Kept::Unverified)
             }
         }
+    }
+
+    /// Keeps a checkout whose head holds a commit that no remote holds.
+    fn unpushed(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
         if let Some(commit) = self.landed(checkout)
             && self.git.head(checkout).is_ok_and(|head| head == commit)
         {
@@ -675,28 +802,56 @@ impl Judge<'_> {
 
     /// Keeps a candidate when a process works in its checkout, or when Suds
     /// cannot tell where each of this user's processes works.
-    fn in_use(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
-        self.in_use_for(checkout, false, evidence)
+    fn in_use(&self, checkout: &Path, reasons: &mut Reasons, evidence: &mut Vec<String>) {
+        self.in_use_for(checkout, false, reasons, evidence);
     }
 
     /// [`Judge::in_use`] for a candidate that is the build state beneath
     /// `checkout` when `build_state` holds. A claim then keeps it only until
     /// each claimant releases its build state, and no later record renews it.
+    /// The registry and the processes answer apart, so a judgment of every
+    /// reason reads both. A registration that no release followed already
+    /// names the claim, so the end of a claim matters only without one.
     fn in_use_for(
         &self,
         checkout: &Path,
         build_state: bool,
+        reasons: &mut Reasons,
         evidence: &mut Vec<String>,
-    ) -> Option<Kept> {
+    ) {
+        if reasons.settled() {
+            return;
+        }
         let standings = match self.registry {
             Ok(standings) => standings,
             Err(reason) => {
                 evidence.push(format!(
                     "Suds could not read the registry, so a client may hold the checkout: {reason}"
                 ));
-                return Some(Kept::Unverified);
+                reasons.note(Some(Kept::Unverified), evidence);
+                reasons.check(evidence, |evidence| self.processes(checkout, evidence));
+                return;
             }
         };
+        let registration = self.registration(standings, checkout, build_state, evidence);
+        reasons.note(registration, evidence);
+        reasons.check(evidence, |evidence| self.processes(checkout, evidence));
+        if registration.is_none() {
+            reasons.check(evidence, |evidence| {
+                self.claim_end(standings, checkout, build_state, evidence)
+            });
+        }
+    }
+
+    /// Keeps a candidate whose checkout a client registered and has not
+    /// released, and states each release that leaves it.
+    fn registration(
+        &self,
+        standings: &Standings,
+        checkout: &Path,
+        build_state: bool,
+        evidence: &mut Vec<String>,
+    ) -> Option<Kept> {
         let holder = if build_state {
             registry::unreleased_holder(standings, checkout, git_revision)
         } else {
@@ -738,6 +893,12 @@ impl Judge<'_> {
                 standing.client, standing.at
             ));
         }
+        None
+    }
+
+    /// Keeps a candidate when a process works in its checkout, or when Suds
+    /// cannot tell where each of this user's processes works.
+    fn processes(&self, checkout: &Path, evidence: &mut Vec<String>) -> Option<Kept> {
         let liveness = match self.liveness {
             Ok(liveness) => liveness,
             Err(reason) => {
@@ -765,6 +926,18 @@ impl Judge<'_> {
             ));
         }
         evidence.push(format!("no process works in {}", checkout.display()));
+        None
+    }
+
+    /// Keeps a candidate until a release states that each claim on its
+    /// checkout ended, or for build state, that each claimant released it.
+    fn claim_end(
+        &self,
+        standings: &Standings,
+        checkout: &Path,
+        build_state: bool,
+        evidence: &mut Vec<String>,
+    ) -> Option<Kept> {
         // The checkout of a session outlives its processes, its merge, and its
         // idle time, so only a stated end frees it and its build output.
         let pointer = checkout.join(".git");
@@ -836,30 +1009,35 @@ impl Judge<'_> {
     /// Keeps build state that holds a repository with work of its own. A
     /// build fetches some dependencies as repositories, and such a
     /// repository holds only what a remote holds.
-    fn fetched(&self, repositories: &[PathBuf], evidence: &mut Vec<String>) -> Option<Kept> {
+    fn fetched(&self, repositories: &[PathBuf], reasons: &mut Reasons, evidence: &mut Vec<String>) {
+        let mut held = false;
         for repository in repositories {
-            match self.git.holds_only_fetched(repository) {
-                Ok(true) => {}
+            if reasons.settled() {
+                return;
+            }
+            let reason = match self.git.holds_only_fetched(repository) {
+                Ok(true) => None,
                 Ok(false) => {
                     evidence.push(format!(
                         "the repository {} holds a change, a commit that no remote holds, or a second worktree",
                         repository.display()
                     ));
-                    return Some(Kept::HoldsCheckout);
+                    Some(Kept::HoldsCheckout)
                 }
                 Err(reason) => {
                     evidence.push(reason);
-                    return Some(Kept::Unverified);
+                    Some(Kept::Unverified)
                 }
-            }
+            };
+            held |= reason.is_some();
+            reasons.note(reason, evidence);
         }
-        if !repositories.is_empty() {
+        if !held && !repositories.is_empty() {
             evidence.push(format!(
                 "each of the {} repositories beneath it holds only what a remote holds",
                 repositories.len()
             ));
         }
-        None
     }
 
     /// Keeps build state in which Git tracks a file or would track one. Such
@@ -896,36 +1074,43 @@ pub(crate) fn git_revision(checkout: &Path) -> Result<EntryRevision, String> {
         .map_err(|err| format!("Suds could not read {}: {err}", git.display()))
 }
 
-fn surveyed(survey: &Survey, evidence: &mut Vec<String>) -> Option<Kept> {
-    if survey.checkouts_beneath > 0 {
-        evidence.push(format!(
-            "{} repositories lie beneath it, and no build's layout proves them fetched",
-            survey.checkouts_beneath
-        ));
-        return Some(Kept::HoldsCheckout);
-    }
-    if survey.skipped_mount_count > 0 {
-        evidence.push(format!(
-            "{} mount points lie beneath it, and Suds measured nothing behind them",
-            survey.skipped_mount_count
-        ));
-        return Some(Kept::HoldsMountPoint);
-    }
-    if survey.foreign_directory_count > 0 {
-        evidence.push(format!(
-            "another user owns {} directories in it, and Suds removes nothing with an administrator's rights",
-            survey.foreign_directory_count
-        ));
-        return Some(Kept::OwnedByAnotherUser);
-    }
-    if survey.error_count > 0 {
-        evidence.push(format!(
-            "Suds could not read {} entries beneath it",
-            survey.error_count
-        ));
-        return Some(Kept::Unverified);
-    }
-    None
+fn surveyed(survey: &Survey, reasons: &mut Reasons, evidence: &mut Vec<String>) {
+    reasons.check(evidence, |evidence| {
+        (survey.checkouts_beneath > 0).then(|| {
+            evidence.push(format!(
+                "{} repositories lie beneath it, and no build's layout proves them fetched",
+                survey.checkouts_beneath
+            ));
+            Kept::HoldsCheckout
+        })
+    });
+    reasons.check(evidence, |evidence| {
+        (survey.skipped_mount_count > 0).then(|| {
+            evidence.push(format!(
+                "{} mount points lie beneath it, and Suds measured nothing behind them",
+                survey.skipped_mount_count
+            ));
+            Kept::HoldsMountPoint
+        })
+    });
+    reasons.check(evidence, |evidence| {
+        (survey.foreign_directory_count > 0).then(|| {
+            evidence.push(format!(
+                "another user owns {} directories in it, and Suds removes nothing with an administrator's rights",
+                survey.foreign_directory_count
+            ));
+            Kept::OwnedByAnotherUser
+        })
+    });
+    reasons.check(evidence, |evidence| {
+        (survey.error_count > 0).then(|| {
+            evidence.push(format!(
+                "Suds could not read {} entries beneath it",
+                survey.error_count
+            ));
+            Kept::Unverified
+        })
+    });
 }
 
 /// Builds one candidate, or none when the directory vanished after the
@@ -936,9 +1121,10 @@ fn candidate(
     subject: Subject,
     checkout: &Checkout,
     measure: &Measure,
-    kept: Option<Kept>,
+    reasons: Reasons,
     evidence: Vec<String>,
 ) -> Option<Candidate> {
+    let kept = reasons.first();
     let meta = fs::symlink_metadata(path).ok()?;
     let owner = fs::symlink_metadata(checkout.path.join(".git")).ok();
     Some(Candidate {
@@ -960,13 +1146,14 @@ fn candidate(
             Decision::Remove
         },
         kept,
+        reasons: reasons.listed(),
         evidence,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, surveyed};
+    use super::{Kept, Reasons, surveyed};
     use crate::development::Survey;
 
     #[test]
@@ -975,12 +1162,38 @@ mod tests {
             foreign_directory_count: 2,
             ..Survey::default()
         };
+        let mut reasons = Reasons::new(false);
         let mut evidence = Vec::new();
-        assert_eq!(
-            surveyed(&survey, &mut evidence),
-            Some(Kept::OwnedByAnotherUser)
-        );
+        surveyed(&survey, &mut reasons, &mut evidence);
+        assert_eq!(reasons.first(), Some(Kept::OwnedByAnotherUser));
         assert!(evidence[0].contains("another user owns 2 directories"));
-        assert_eq!(surveyed(&Survey::default(), &mut Vec::new()), None);
+        let mut none = Reasons::new(false);
+        surveyed(&Survey::default(), &mut none, &mut Vec::new());
+        assert_eq!(none.first(), None);
+    }
+
+    /// A judgment of the first reason stops at it, and a judgment of every
+    /// reason names each condition of the survey with its fact.
+    #[test]
+    fn a_survey_names_every_condition_that_holds() {
+        let survey = Survey {
+            skipped_mount_count: 1,
+            error_count: 3,
+            ..Survey::default()
+        };
+        let mut first = Reasons::new(false);
+        let mut evidence = Vec::new();
+        surveyed(&survey, &mut first, &mut evidence);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(first.listed(), None);
+
+        let mut every = Reasons::new(true);
+        let mut evidence = Vec::new();
+        surveyed(&survey, &mut every, &mut evidence);
+        let listed = every.listed().unwrap();
+        let reasons: Vec<Kept> = listed.iter().map(|listed| listed.reason).collect();
+        assert_eq!(reasons, [Kept::HoldsMountPoint, Kept::Unverified]);
+        assert_eq!(listed[0].fact, evidence[0]);
+        assert_eq!(listed[1].fact, evidence[1]);
     }
 }

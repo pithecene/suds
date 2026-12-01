@@ -174,8 +174,8 @@ impl Reasons {
         self.note(reason, evidence);
     }
 
-    /// Runs `check`, which walks the candidate's tree through Git, unless the judgment is settled or a survey found a
-    /// condition that such a walk must not cross.
+    /// Runs `check`, which walks the candidate's tree through Git, unless the judgment holds its answer already or a
+    /// survey found a condition that such a walk must not cross.
     fn check_walk(
         &mut self,
         evidence: &mut Vec<String>,
@@ -717,8 +717,8 @@ impl Judge<'_> {
         if let Some(commit) = commit {
             self.landed_contents(path, commit, reasons, evidence);
         }
-        // Git's report of changes needs only the checkout's identity, so it
-        // answers beside a missing release and each failure of the checks above.
+        // Git's report of changes needs only the checkout's identity. It answers beside a missing release, and beside
+        // each failed check of the head, the remote, or the survey.
         reasons.check_walk(evidence, |evidence| self.clean_for_removal(path, evidence));
     }
 

@@ -1,10 +1,10 @@
-# Releases a version of Suds. An annotated tag vX.Y.Z holds the release notes,
-# which `bosun release X.Y.Z --notes notes.md` checks and writes. The release
-# gate checks the changelog and the tag's notes again, and the checks of CI run
-# at the tag. Each platform's job then builds the command-line program at the
-# tag and packs it, and a Linux job packs the desktop application beside it.
-# A maintainer approves the release in the `release` environment, and the
-# release job then publishes the archives under the tag's notes.
+# Releases a version of Suds from an annotated tag vX.Y.Z, whose notes `bosun
+# release` checks and writes. The gates check the changelog and the notes again
+# and refuse a version below a released one, and CI's checks run at the tag.
+# Each platform's job builds and packs the program, and a Linux job adds the
+# desktop application. The jobs then run the command from each archive. A
+# maintainer approves the release in the `release` environment, and the release
+# job then publishes the archives under the tag's notes.
 
 name: 🚀 Release
 
@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 10
     # Use the same Bosun version as mise.toml, whose image holds the release gate.
     container:
-      image: ghcr.io/pithecene/bosun:0.33.0
+      image: ghcr.io/pithecene/bosun:0.35.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
     # Every job checks out the run's commit, which this job matches with the
     # tag, and the release job refuses a tag that names another object when it
@@ -86,6 +86,17 @@ jobs:
           version="${TAG#v}"
           if ! grep -Fqx "version = \"${version}\"" Cargo.toml; then
             echo "Cargo.toml states no version ${version}, which the tag ${TAG} names" >&2
+            exit 1
+          fi
+
+      # A version below a released one would claim changes that a later release already shipped, so the release refuses
+      # it, as `bosun release` does before it tags. The remote's tags decide, since this checkout fetched none.
+      - name: 🔢 Refuse a Version Below a Release
+        run: |-
+          git fetch --quiet --force --tags origin
+          newest="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            echo "${TAG} is lower than the released ${newest}" >&2
             exit 1
           fi
 
@@ -167,36 +178,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
 
       - name: 🔨 Build the Archive
-        shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: |-
-          version="${TAG#v}"
-          cargo build --release --locked --package suds
-          # The program states the version of its manifest, which the tag must match.
-          stated="$(target/release/suds -V)"
-          if [ "$stated" != "suds $version" ]; then
-            echo "the program states '$stated', and the tag names $version" >&2
-            exit 1
-          fi
-          root="$RUNNER_TEMP/suds"
-          mkdir -p "$root/bin" "$RUNNER_TEMP/archives"
-          cp target/release/suds "$root/bin/suds"
-          cp LICENSE README.md "$root/"
-          # The desktop application runs on Linux. The archive holds its
-          # installer with the desktop entry and the icon that it places.
-          if [ "$RUNNER_OS" = Linux ]; then
-            cargo build --release --locked --package suds-desktop
-            cp target/release/suds-desktop "$root/bin/suds-desktop"
-            mkdir -p "$root/share/suds/desktop/assets"
-            cp apps/desktop/install.sh "$root/share/suds/desktop/"
-            cp apps/desktop/assets/suds.desktop apps/desktop/assets/suds.svg "$root/share/suds/desktop/assets/"
-          fi
-          name="suds-$version-$PLATFORM.tar.gz"
-          tar -czf "$RUNNER_TEMP/archives/$name" -C "$root" .
-          # GNU systems ship sha256sum, and macOS ships shasum.
-          cd "$RUNNER_TEMP/archives"
-          if command -v sha256sum > /dev/null; then sha256sum "$name"; else shasum -a 256 "$name"; fi > "$name.sha256"
+        run: sh .github/scripts/archive.sh "${TAG#v}" "$PLATFORM" "$RUNNER_TEMP/archives"
+
+      # The job's runner is the archive's own platform, so it runs the command from the archive that it uploads.
+      - name: 🧪 Run the Archive's Command
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-$PLATFORM.tar.gz" "${TAG#v}"
 
       - name: 📤 Upload the Archive
         uses: actions/upload-artifact@v7

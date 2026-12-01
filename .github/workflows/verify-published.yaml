@@ -1,0 +1,109 @@
+# Verifies a published release of Suds against its tag. A person starts the
+# run with a published tag. Each platform's job runs on that platform, checks
+# the archive against its published checksum, and runs the archive's command.
+# The notes job compares the release's body on GitHub with the notes that the
+# tag holds, as the release published them. The run's token writes nothing, so
+# the run changes no release.
+
+name: 🩺 Verify Published
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The published tag to verify, such as v0.1.11
+        required: true
+        type: string
+
+env:
+  TAG: ${{ inputs.tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: 🩺 Archive (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      # The workflow's own revision, whose script runs the archive.
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 🔎 Match the Tag's Name
+        run: |-
+          if ! expr "X${TAG}" : 'Xv[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' > /dev/null; then
+            echo "${TAG} is not a release tag of the form vX.Y.Z" >&2
+            exit 1
+          fi
+
+      - name: 📥 Download the Archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |-
+          mkdir "$RUNNER_TEMP/archives"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/archives" --pattern "suds-${TAG#v}-${PLATFORM}.tar.gz*"
+
+      # The step hashes the archive that it runs and compares the whole record, digest and name, with the published one.
+      - name: 🔐 Match the Published Checksum
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |-
+          name="suds-${TAG#v}-${PLATFORM}.tar.gz"
+          cd "$RUNNER_TEMP/archives"
+          if command -v sha256sum > /dev/null; then sha256sum "$name"; else shasum -a 256 "$name"; fi > computed.sha256
+          if ! cmp computed.sha256 "$name.sha256"; then
+            echo "the published record of $name differs from the record of the archive itself" >&2
+            exit 1
+          fi
+
+      - name: 🧪 Run the Archive's Command
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-${PLATFORM}.tar.gz" "${TAG#v}"
+
+  notes:
+    name: 🩺 Release Notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The release published the notes that release-notes.sh extracts from the tag, so the body must match them.
+      - name: 🔎 Compare the Published Body with the Tag's Notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |-
+          git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          sh .github/scripts/release-notes.sh "${TAG}" "$RUNNER_TEMP/expected.md"
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/body.md"
+          # GitHub keeps no trailing newline of a body, so both sides lose theirs before the comparison.
+          expected="$(cat "$RUNNER_TEMP/expected.md")"
+          published="$(cat "$RUNNER_TEMP/body.md")"
+          if [ "$expected" != "$published" ]; then
+            printf '%s\n' "$expected" > "$RUNNER_TEMP/expected.trimmed.md"
+            printf '%s\n' "$published" > "$RUNNER_TEMP/published.trimmed.md"
+            diff "$RUNNER_TEMP/expected.trimmed.md" "$RUNNER_TEMP/published.trimmed.md" || true
+            echo "the published body of ${TAG} differs from the notes that the tag holds" >&2
+            exit 1
+          fi
+          echo "the published body of ${TAG} matches the tag's notes"

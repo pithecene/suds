@@ -93,7 +93,7 @@ the review, and the record names the new commit.
 
 ## Tasks
 
-- [ ] **baseline**: Regression and baseline of a multi-slice run (S01)
+- [x] **baseline**: Regression and baseline of a multi-slice run (S01)
   - Outcome: An ignored test reproduces the stale total with its instructions to run, and a report measures a run's costs on small and large synthetic trees and on a real host.
   - Scope: Tests and diagnostics alone, with no runtime fix. The test interrupts a run after a known completed unit through a control that no Git template's size can shift, and default CI stays green.
   - Acceptance: Tests cover a deletion, a path replacement, and two successive partial runs on macOS, and on Linux where a host exists. They check the exact bytes removed on a simple fixture. The report records each partial run's reason, the helper launches, the entries, and the extent pages. It also records the processor and wall time, the peak resident memory, and the persisted bytes, with the commands, the raw artifacts, and the commit. It skips no capability without a record.

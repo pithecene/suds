@@ -25,8 +25,10 @@ home="$scratch/home"
 mkdir "$unpacked" "$home"
 tar -xzf "$archive" -C "$unpacked"
 
-# The archive's root keeps an installation's usual mode, so every account reaches what it unpacks.
-root_mode="$(tar -tvzf "$archive" | awk '$NF == "." || $NF == "./" { print $1; exit }')"
+# The archive's root keeps an installation's usual mode, so every account reaches what it unpacks. The name-only
+# listing finds the root member by its exact name, and the verbose listing, in the same order, gives its mode.
+root_line="$(tar -tzf "$archive" | awk '$0 == "." || $0 == "./" { print NR; exit }')"
+root_mode="$(tar -tvzf "$archive" | awk -v line="${root_line:-0}" 'NR == line { print $1; exit }')"
 if [ "$root_mode" != drwxr-xr-x ]; then
     echo "archive-smoke.sh: $archive packs its root with the mode $root_mode, not drwxr-xr-x" >&2
     exit 1

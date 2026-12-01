@@ -8,8 +8,8 @@ cursor. A later slice adds its own bytes to that total and never measures
 again a checkout that an earlier slice completed, so a checkout that leaves
 the disk between two slices stays charged
 (`crates/suds-core/src/maintain.rs`, `accumulated_usage_bytes`). A
-regression test on a fixture of twelve repositories reads 540,672 bytes
-where 360,448 remain. During the incident of 30 November 2026 maintenance
+regression test on a fixture of three repositories, with twelve files in each
+build directory, reads 540,672 bytes where 360,448 remain. During the incident of 30 November 2026 maintenance
 runs reported complete readings of 625.3 and 530.2 GiB, and a later fresh
 inspection reported about 392.5 GiB. Those readings came at different times,
 so they corroborate the defect without measuring its share of the incident.

@@ -20,9 +20,9 @@ and it keeps Bosun's rule that a merge ends no session's claim
 (pithecene/bosun, `records/specs/REMOVAL_SAFETY.md`).
 
 The tasks follow the owner's review of 1 December 2026, and its ticket names
-appear in parentheses. Bosun's own tasks belong to a plan in pithecene/bosun:
-ending claims, releasing build state, reconciling abandoned claims, and
-recording integration. Each pull request keeps its
+appear in parentheses. Bosun's own tasks belong to its plan `storage-lifecycle` in
+pithecene/bosun: ending claims, releasing build state, reconciling abandoned
+claims, and recording integration. Each pull request keeps its
 checkpoint record as
 [reconciled-measurement](reconciled-measurement.md) states, under
 `records/evidence/storage-lifecycle/`.
@@ -44,7 +44,7 @@ for it.
   - After: kept-reasons
   - Outcome: A decision in `docs/decisions/` states three separate conditions: whether an execution still owns a checkout, whether a claimant still needs its build state, and whether the checkout's work landed.
   - Scope: Documentation alone, beside Bosun's own record of its side. The decision maps each Suds release operation to the condition that it changes, and it amends each conflicting statement in Suds' guides explicitly. It changes no operation's meaning.
-  - Acceptance: The owner approves the decision, and Bosun's plan names it. The decision lists the tests of each crossing of the two repositories, including a merge while an agent works and a crash before a release.
+  - Acceptance: The owner approves the decision, and Bosun's plan `storage-lifecycle` names it. The decision lists the tests of each crossing of the two repositories, including a merge while an agent works and a crash before a release.
   - Rationale: A single claim protects a checkout, its build state, and its execution together, so none of them leaves before all three end.
 - [ ] **integration-evidence**: Integration evidence from a client (SL-06)
   - After: lifecycle-contract
@@ -62,5 +62,5 @@ for it.
   - After: preservation
   - Outcome: Suds and a release of Bosun that ends claims recover pressure on macOS and on Linux without a manual retirement.
   - Scope: Concurrent claims, a crash, a resumption, reclamation, and a recovery of pressure, with the Bosun release that the owner approves.
-  - Acceptance: A canary observes the build state of ended executions leave under the standing approval, and every running session's checkout and build state stay.
+  - Acceptance: On each platform, pressure readings before and after the canary show the level fall under the existing recovery policy. The canary observes the build state of ended executions leave under the standing approval, and every running session's checkout and build state stay.
   - Rationale: The defect showed only on a real workstation under many sessions.

@@ -3,12 +3,10 @@ plan: storage-lifecycle
 ---
 # Storage Lifecycle
 
-On 1 December 2026 the arena reached `hard`: 447.3 GiB against a ceiling of
-463.2 GiB. A plan of `suds reclaim` then kept all 305 of its candidates.
-Claims kept 243 of its 278 build-state directories: 184 under a registered
-claim that no release followed, and 59 under an ordinary release, which ends
-no claim. Bosun's claims protected 189 of those directories, with 144.4 GiB
-allocated. The owner retired 45 verified worktrees by hand to recover.
+An arena can reach `hard` while a plan of `suds reclaim` keeps every
+candidate. Claims keep most build state then: a registered claim that no
+release followed, or an ordinary release, which ends no claim. Only a person
+who retires worktrees by hand recovers the space.
 
 A checkout, its build state, and the execution that uses it have separate
 lifecycles. Bosun owns the lifecycle of each claim and the evidence that its
@@ -22,10 +20,7 @@ and it keeps Bosun's rule that a merge ends no session's claim
 The tasks follow the owner's review of 1 December 2026, and its ticket names
 appear in parentheses. Bosun's own tasks belong to its plan `storage-lifecycle` in
 pithecene/bosun: ending claims, releasing build state, reconciling abandoned
-claims, and recording integration. Each pull request keeps its
-checkpoint record as
-[reconciled-measurement](reconciled-measurement.md) states, under
-`records/evidence/storage-lifecycle/`.
+claims, and recording integration.
 
 ## Gate
 
@@ -39,7 +34,7 @@ for it.
   - Outcome: A plan of `suds reclaim` names each reason that keeps a candidate, not only the first, so a person sees which build state only a claim keeps.
   - Scope: The planner's report and its JSON. A kept candidate still records its first reason in `kept`, and a new list names every reason that holds. No rule of removal changes.
   - Acceptance: Tests cover a candidate that a claim alone keeps, one that a claim and a running process both keep, and one that a claim and recent changes both keep. Each lists exactly the reasons that hold.
-  - Rationale: A registered claim stopped the plan's checks on 184 directories, so no report could tell idle build output from build output in use.
+  - Rationale: A registered claim stops the plan's checks at the claim, so no report tells idle build output from build output in use.
 - [ ] **lifecycle-contract**: Decision on the storage lifecycle (SL-01)
   - After: kept-reasons
   - Outcome: A decision in `docs/decisions/` states three separate conditions: whether an execution still owns a checkout, whether a claimant still needs its build state, and whether the checkout's work landed.
@@ -51,13 +46,13 @@ for it.
   - Outcome: Suds accepts a client's record that ties a checkout's source commit to the commit that integrated it, and treats it as proof that the work landed after a stacked, squashed, or rebased merge.
   - Scope: The registry's record and its validation with Git alone, with no dependency on a forge. The record binds the repository, the checkout, the source commit, and the integration commit on its destination reference. A checkout whose head moves after the record loses that proof. Every other safeguard of removal stays.
   - Acceptance: Tests cover a valid squashed integration, a checkout that advanced after its record, and a record for another checkout. They also cover a destination that lacks the integration commit, and an older Suds that reports the record as unsupported.
-  - Rationale: On 1 December 2026, 459 worktrees held 238.9 GiB with no pull request that matched their branch, since Bosun's stacked and squashed merges leave no branch head on the destination.
+  - Rationale: Bosun's stacked and squashed merges leave no branch head on the destination, so many worktrees match no merged pull request.
 - [ ] **preservation**: Preservation before retirement (SL-07)
   - After: integration-evidence
   - Outcome: Suds keeps a checkout that holds an ignored file of its own, a reference private to the worktree, or execution evidence that no archive holds.
   - Scope: The planner's checks for a linked checkout and their journal entries. Build state stays removable under its own rules.
   - Acceptance: Tests cover each of the three conditions, and a checkout without any of them that still leaves under its other rules.
-  - Rationale: Plain `git worktree remove` deletes ignored files, and the manual retirement of 1 December 2026 could not check for them.
+  - Rationale: Plain `git worktree remove` deletes ignored files, and a retirement by hand cannot check for them.
 - [ ] **lifecycle-qualification**: End-to-end qualification (SL-09)
   - After: preservation
   - Outcome: Suds and a release of Bosun that ends claims recover pressure on macOS and on Linux without a manual retirement.

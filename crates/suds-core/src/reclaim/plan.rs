@@ -695,6 +695,11 @@ impl Judge<'_> {
             reasons.note(Some(Kept::NoLandedRelease), evidence);
             return;
         };
+        // The identity check opens the `.git` pointer, and the checks after it call Git, so they run only while no
+        // reason holds, where a judgment of the first reason runs them.
+        if !reasons.runs_git() {
+            return;
+        }
         if repository.is_none()
             || development::linked_repository(path, &path.join(".git")).as_deref() != repository
         {

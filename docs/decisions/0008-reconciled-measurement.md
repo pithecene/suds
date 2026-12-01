@@ -124,23 +124,31 @@ resolved Suds state.
    restarts the recovery, and so does a boot, a sleep, or a clock change that
    breaks continuity. Unknown never maps to normal, and it implies nothing
    about safety.
-9. **Two publications.** Suds publishes the authoritative reading beneath
-   the host's part of the state directory, at a path named by the identity's
-   fingerprint, which covers the host, the account, the resolved state
-   directory, and the effective scope. A reader under this decision reads
-   only that path and checks the fingerprint inside it. Readers of the base
-   fields keep the file at the current path, which Suds writes under the
-   maintenance lock. Until activation, that file keeps today's meaning. Once
-   the new writer is active, it is permanently restrictive: `hard`,
-   `complete` false, and `lower_since` null, whatever the measurement. A
-   reader of the base fields after activation exists only through a
-   downgrade, and the file then holds its work under `storage.hard: wait`. An
-   older Suds after a rollback starts from a held `hard` with no recovery
-   under way, and it leaves `hard` only through its own recovery. Suds never
-   removes the file. Before a generation that invalidates evidence commits,
-   Suds makes the authoritative reading restrictive and durable, its parent
-   directory synced, so no crash or power loss leaves an eligible reading
-   beside an invalidating generation.
+9. **Compatibility invariants.** Every rollout and rollback between a writer
+   under this decision and an older Suds writer or Bosun reader keeps six
+   invariants, through a crash and a power loss as well.
+   - C1: No reader admits governed work on a reading that is stale,
+     invalid, foreign, or ineligible by Pressure Compatibility.
+   - C2: Every reader recognizes a durable state as ineligible, and that
+     state precedes each commit that makes the published reading unsafe. Such
+     a commit invalidates evidence or changes an input of the policy, such as
+     the ceiling.
+   - C3: No writer, older or new, resumes from a level or a recovery state
+     that this decision forbids, so a held `hard` stays held through a
+     rollback.
+   - C4: No reading crosses an identity of decision 1.
+   - C5: A host activates the new meaning only when every writer and reader
+     of its publications is compatible, including those on other hosts that
+     share its home. Each reader's path of access, such as
+     `suds pressure --format json` for Bosun, then returns what that reader's
+     version can act on safely.
+   - C6: No step of the rollout stops governed work on a healthy host whose
+     evidence is fresh.
+   The plan's task **consumers** designs the protocol that keeps them: the
+   paths, the activation gate, the handoff at a rollback, the states on the
+   wire, and the durability of each file. It proves each invariant against a
+   matrix of every writer's and reader's version, under `storage.hard` set to
+   `wait` and to `proceed`.
 10. **Suds' own readers.** `suds pressure` prints the last publication with its
     quality and both freshnesses. Both windows draw the shared model of
     decision 0005, which states unknown, partial, stale, and missing evidence
@@ -149,10 +157,8 @@ resolved Suds state.
     with its level and its time as written.
 11. **Migration.** A new state never imports the cursor's scalar total. An
     upgrade migrates by a fresh discovery and keeps the held level, marked
-    stale, until evidence qualifies. The current file turns restrictive at
-    activation by decision 9, so a rollback hands the older release a held
-    `hard`. The older release ignores
-    the inventory.
+    stale, until evidence qualifies. A rollback follows decision 9's
+    invariant C3, and the older release ignores the inventory.
 12. **Authority.** No inventory, estimate, or notification authorizes a
     removal, and each removal keeps its verification at execution.
 
@@ -223,11 +229,10 @@ Bosun's released reader ignores fields that it does not know.
   `evidence_oldest_at` states the time of its oldest qualified evidence, or
   holds null when no evidence qualifies. `evidence_max_age` states this
   decision's maximum age, and `quality`, `generation`, and `identity` state
-  decision 7's quality, the generation, and the fingerprint of decision 1. In
-  the authoritative reading, `observed_at` repeats `published_at`, so no
-  field carries two meanings.
-- **Eligibility.** A reader treats an authoritative reading as eligible only
-  when its identity matches the reader's own, its quality is complete, and
+  decision 7's quality, the generation, and a fingerprint of decision 1's
+  identity.
+- **Eligibility.** A reader treats a reading as eligible only when its
+  identity matches the reader's own, its quality is complete, and
   `evidence_oldest_at` lies within the smaller of `evidence_max_age` and the
   reader's own maximum age. A reading marked `reconciled` with a missing or
   foreign identity is ineligible, never read as legacy. An ineligible reading
@@ -235,20 +240,10 @@ Bosun's released reader ignores fields that it does not know.
   STORAGE §5.1 grants every partial reading today. What a reader does with an
   eligible reading at `hard` stays Bosun's choice, such as its setting
   `storage.hard`.
-- **Upgrade sequence.** First, a Bosun release whose reader reads the
-  authoritative path with this eligibility reaches every consumer on the
-  host. Second, a Suds release writes the authoritative reading beside the
-  current file, which keeps today's meaning with the added fields. Third,
-  the task **consumers** verifies each consumer's release on the host. Only
-  then does Suds activate and make the current file restrictive. A fixture
-  runs the sequence with the pinned Bosun release, a compatible one, and a
-  rollback at each step, under `storage.hard` set to `wait` and to `proceed`.
-- **Limits.** Before activation, the current file carries today's meaning
-  and today's limits, a stale total included. After activation, a downgraded
-  reader under `storage.hard: proceed` starts work as it would at any `hard`,
-  since the owner chose that setting for its repository. A reader older than
-  STORAGE §5.1 admits work on a stale reading below `hard` today, and the
-  restrictive file holds it once Suds activates.
+- **Rollout.** Decision 9's invariants bind the rollout, and the task
+  **consumers** sets its steps and its protocol. Until a host activates the
+  new meaning, every publication keeps today's meaning and today's limits,
+  a stale total included.
 
 ## Alternatives
 

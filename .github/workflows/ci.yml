@@ -26,12 +26,14 @@ concurrency:
 
 jobs:
   check:
-    name: ✅ Check (${{ matrix.os }})
+    name: ✅ Check (${{ matrix.os }}, ${{ matrix.part }})
     strategy:
-      # Each platform's result separates a platform defect from a general one.
+      # Each platform's result separates a platform defect from a general one. The windows build in jobs of their own
+      # beside the core checks, so neither waits on the other.
       fail-fast: false
       matrix:
         os: [macos-26, ubuntu-latest]
+        part: [core, window]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -66,37 +68,39 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-${{ hashFiles('mise.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-
 
       - name: ✅ Check
+        if: matrix.part == 'core'
         run: task check
 
       # The desktop application links the system's fontconfig, whose development files a runner may lack.
       - name: 🧱 Install the Desktop Application's Libraries
-        if: runner.os == 'Linux'
+        if: matrix.part == 'window' && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
 
       - name: 🪟 Check the Desktop Application
-        if: runner.os == 'Linux'
+        if: matrix.part == 'window' && runner.os == 'Linux'
         run: task desktop:check
 
       # The bridge serves the macOS window alone, so the macOS job checks it.
       - name: 🍎 Check the macOS Window's Bridge
-        if: runner.os == 'macOS'
+        if: matrix.part == 'window' && runner.os == 'macOS'
         run: task macos:check
 
       - name: 🍎 Test the macOS Window
-        if: runner.os == 'macOS'
+        if: matrix.part == 'window' && runner.os == 'macOS'
         run: task macos:test
 
       # The tests build a debug configuration, and a person runs the release binary.
       - name: 🍎 Build the macOS Window
-        if: runner.os == 'macOS'
+        if: matrix.part == 'window' && runner.os == 'macOS'
         run: task macos:build
 
       # The release binary inspects a fixture that the job generates, never the runner's home directory.
       - name: 🔍 Inspect a Fixture
+        if: matrix.part == 'core'
         shell: bash
         run: |-
           fixture="$RUNNER_TEMP/suds fixture"

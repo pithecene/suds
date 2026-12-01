@@ -129,9 +129,10 @@ jobs:
     with:
       cold: true
 
+  # The archives build beside CI, and the approval waits for both, so nothing publishes before CI passes.
   archives:
     name: 📦 Archive (${{ matrix.platform }})
-    needs: [release_check, verify]
+    needs: [release_check]
     strategy:
       matrix:
         include:
@@ -186,7 +187,7 @@ jobs:
   # publishes until a person has read the checked notes and the built archives.
   hold:
     name: ⏸️ Release Approval
-    needs: [archives]
+    needs: [verify, archives]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:

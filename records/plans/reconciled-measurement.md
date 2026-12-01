@@ -101,25 +101,25 @@ the review, and the record names the new commit.
 - [ ] **contract**: Decision on reconciled measurement (S00)
   - After: baseline
   - Outcome: A decision in `docs/decisions/` records the current behavior, the invariants, the effective scope, each metric's meaning, the quality states, the pressure policy, and the compatibility of each consumer, with the owner's approval.
-  - Scope: Documentation alone. The decision sets the maximum age of a measurement, the recovery gap, the admission of an unknown or stale reading, whether an estimated provider can raise `hard`, and the projection for an older consumer. It chooses the unit partitioning, the storage and its transactions, and the resource envelope from the baseline, and states the upgrade and the rollback.
+  - Scope: Documentation alone. The decision settles the identity of the measurement state. It sets the maximum age of a measurement, the recovery gap, the admission of an unknown or stale reading, whether an estimated provider can raise `hard`, and the projection for an older consumer. It chooses the unit partitioning, the storage and its transactions, and the resource envelope from the baseline, and states the upgrade and the rollback.
   - Acceptance: The owner approves the decision and records an independent review of this design or a waiver of one. The decision invents no numeric default, reviews each invariant against the code and against Bosun's consumer contract, and names its open questions with their owners. It rejects a restart on churn, a scalar subtraction, a silent clone overcount, and a single-pass recovery as the default.
   - Rationale: Each later task changes what a reading means to Bosun, and the owner sets that meaning.
 - [ ] **observation-contract**: Ownership of a requested observation (F01)
   - After: contract
   - Outcome: The contract states that Suds owns each observation that a client requests: the identity of the measurement state, its lock, the coalescing of requests, and their durable backoff. It separates the freshness of a publication, when Suds produced the reading, from the freshness of its measurement, the age of the reading's evidence.
-  - Scope: Documentation alone, amended together with Bosun's STORAGE §5.1 and CONFIG, which state that a client only asks for an observation and reads the result. The decision states the period in which an older Bosun keeps its own lock, the order of the two releases, and how an older Suds answers a request.
+  - Scope: Documentation alone, amended together with Bosun's STORAGE §5.1 and CONFIG, which state that a client only asks for an observation and reads the result. It names the single state identity that the observation coordinator and the inventory share. The decision states the period in which an older Bosun keeps its own lock, the order of the two releases, and how an older Suds answers a request.
   - Acceptance: The owner approves the amendment in both repositories. It names the tests of the observation task and of its qualification.
   - Rationale: A client that rebuilds Suds' resolution of its state directory and its own lock has split the lock in every place it tried, so the coordination belongs with the state it guards.
 - [ ] **observation-coordination**: One authoritative measurement state per host (F02)
   - After: observation-contract
   - Outcome: Scheduled and requested observations pass through one mechanism of Suds, which keeps one measurement state for each host, account, and measurement scope.
-  - Scope: The state directory's identity, the maintenance lock, and `suds maintain --observe`. Concurrent requests coalesce rather than queue full scans. A failed request shares a durable backoff, and a slice that made progress stays distinct from a failure. Environments that differ, and hosts that share a home directory on a network mount, never share a reading or a cursor. An observation never authorizes a reclamation.
+  - Scope: The state directory's identity, the maintenance lock, and `suds maintain --observe`. The task uses the same state identity and persistence boundary as **inventory**, and neither task designs a store of its own. Concurrent requests coalesce rather than queue full scans. A failed request shares a durable backoff, and a slice that made progress stays distinct from a failure. Environments that differ, and hosts that share a home directory on a network mount, never share a reading or a cursor. An observation never authorizes a reclamation.
   - Acceptance: Tests cover concurrent scheduled and requested observations, two hosts that share one home directory, and a cancellation during an observation. They also cover the persistence of a failed backoff and an environment that differs from the one that wrote the state.
   - Rationale: Each client then reads one coordinated state, and no client needs to know how Suds keeps it.
 - [ ] **observation-qualification**: Qualification of requested observations (F04)
   - After: observation-coordination
   - Outcome: Requested observations stay coordinated on macOS and on Linux under concurrency, interruption, and an unavailable or older Suds.
-  - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task passes.
+  - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task and **pressure-evidence** pass, so a recently published reading whose evidence is stale never qualifies.
   - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites. On each platform, at least one run uses independent requesters that take no lock of a client, beside the installed scheduler, so the coalescing and the shared retry deadline come from Suds alone.
   - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
 - [ ] **oracle**: Pure reversible accounting oracle (S02a)
@@ -150,7 +150,7 @@ the review, and the record names the new commit.
   - After: discovery
   - Outcome: Independently replaceable unit records replace the pass-local scalar progress, under the existing budget and the existing bound on helpers.
   - Scope: The queue schedules discovery and the oldest or dirty refresh fairly, continues an oversized unit within a bound, and charges every probe, helper, extent page, and persistence step. A reclamation invalidates its units, or commits a durable dirty marker, before it mutates anything.
-  - Acceptance: Tests cover a nested truncation and growth, a large disk image of a virtual machine, repeated unrelated churn, and a small budget. They also cover cancellation in every phase, the reclamation of a shared cache, and interactive and scheduled runs whose environments differ. Each result after quiescence matches the reference. The baseline's test of a deleted checkout runs by default, without `#[ignore]`, and expects the bytes that remain.
+  - Acceptance: Tests cover a nested truncation and growth, a large disk image of a virtual machine, repeated unrelated churn, and a small budget. They also cover cancellation in every phase, the reclamation of a shared cache, and interactive and scheduled runs whose environments differ. Each result after quiescence matches the reference. The baseline's three reproductions run by default, without `#[ignore]`, and each expects the bytes that remain.
   - Rationale: Churn on the workstation never stops, so useful work must survive it, and default CI must catch a return of the stale total.
 - [ ] **pressure-evidence**: Versioned pressure evidence (S05a)
   - After: refresh
@@ -165,9 +165,9 @@ the review, and the record names the new commit.
   - Acceptance: Fixture tests and contract snapshots cover each pairing of old and new readers and writers, missing and malformed fields, and a rollback. Bosun's pull request carries tests of its admission decision and its wait reason for a stale, an unknown, and a held `hard` reading under the approved policy. Suds' new writer stays disabled until that pull request merges with the owner's approval, and the record names its merge commit.
   - Rationale: Bosun admits work on the reading, so a change in its meaning needs both repositories.
 - [ ] **recovery-cadence**: Bounded maintenance after recovery (O02)
-  - After: pressure-evidence
+  - After: pressure-evidence, observation-coordination
   - Outcome: A proposal, with tests, bounds a maintenance run that follows a recovery of pressure.
-  - Scope: The proposal holds the maintenance lock, a backoff, a maximum duty cycle, and the handling of a wake, under the policy that the contract approves. It spawns no unbounded retry loop, and the standing approval of unattended reclamation keeps its terms.
+  - Scope: The proposal holds the maintenance lock, a backoff, a maximum duty cycle, and the handling of a wake, under the policy that the contract approves. It runs through Suds' observation coordinator and its shared backoff, with no scheduling mechanism of its own. It spawns no unbounded retry loop, and the standing approval of unattended reclamation keeps its terms.
   - Acceptance: Tests drive mocked scheduler commands through a timer, a wake, a pause through `suds maintain --pause`, and a backoff. A real disposable canary runs only with the owner's approval.
   - Rationale: A scheduled interval sets the only cadence today, so a recovered arena waits for the next interval.
 - [ ] **qualification**: Integration and qualification (S06)

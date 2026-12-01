@@ -109,7 +109,7 @@ the review, and the record names the new commit.
   - After: contract
   - Outcome: The contract states that Suds owns each observation that a client requests: the identity of the measurement state, its lock, the coalescing of requests, and their durable backoff. It separates the freshness of a publication, when Suds produced the reading, from the freshness of its measurement, the age of the reading's evidence.
   - Scope: Documentation alone, amended together with Bosun's STORAGE §5.1 and CONFIG, which state that a client only asks for an observation and reads the result. It names the single state identity that the observation coordinator and the inventory share. The decision states the period in which an older Bosun keeps its own lock, the order of the two releases, and how an older Suds answers a request.
-  - Acceptance: The owner approves the amendment in both repositories. It names the tests of the observation task and of its qualification.
+  - Acceptance: The owner approves the amendment in both repositories. It names the tests of the observation task and of its qualification. It also names the report by which a client learns whether the resolved `suds` coordinates requests, so a client never asks an older Suds for an observation.
   - Rationale: A client that rebuilds Suds' resolution of its state directory and its own lock has split the lock in every place it tried, so the coordination belongs with the state it guards.
 - [ ] **observation-coordination**: One authoritative measurement state per host (F02)
   - After: observation-contract

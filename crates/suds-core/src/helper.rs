@@ -816,3 +816,33 @@ fn run_worker(
         stderr,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notes_for(tracker: &Arc<budget::BudgetTracker>) -> StopNotes {
+        StopNotes {
+            tracker: Some(Arc::clone(tracker)),
+            operation_deadline: None,
+        }
+    }
+
+    #[test]
+    fn a_cancellation_after_the_runner_stopped_the_slot_is_no_stop_of_the_helper() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        let slot_cancel = AtomicBool::new(true);
+        let shared_cancel = AtomicBool::new(true);
+        note_operation_cancel(&slot_cancel, &shared_cancel, &notes_for(&tracker));
+        assert_eq!(tracker.stop_cause(), None);
+    }
+
+    #[test]
+    fn a_cancellation_that_stops_a_running_slot_is_noted() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        let slot_cancel = AtomicBool::new(false);
+        let shared_cancel = AtomicBool::new(true);
+        note_operation_cancel(&slot_cancel, &shared_cancel, &notes_for(&tracker));
+        assert_eq!(tracker.stop_cause(), Some(budget::StopCause::Cancelled));
+    }
+}

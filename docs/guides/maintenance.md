@@ -53,7 +53,9 @@ nothing, so a client can read it before each start.
 Each run that holds the maintenance lock writes its report to
 `maintain-last.json` in the state directory before it lets the lock go. The
 records keep the lock's order. The options
-`--status`, `--pause`, and `--resume` take no lock and record nothing. The record's `partial` field states the run's result before its
+`--status`, `--pause`, and `--resume` take no maintenance lock and write
+neither `maintain-last.json` nor `maintain-attempt.json`, although `--pause`
+writes `pause.json` and `--resume` removes it. The record's `partial` field states the run's result before its
 output: an incomplete reading or outcome, a traversal error, a removal that
 failed, a trim that failed, or any condition in the report's `incomplete`
 list. That result sets status 1 once the run prints its report. The

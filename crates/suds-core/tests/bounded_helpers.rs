@@ -223,11 +223,15 @@ fn helper_runner_enforces_launch_limit_output_cap_and_cancellation() {
     });
     assert!(matches!(loud, Err(HelperError::OutputExceeded { .. })));
     assert!(start.elapsed() >= Duration::from_millis(15));
+    // The allowance is fully used and has refused nothing.
+    assert_eq!(runner.launches(), 2);
+    assert_eq!(runner.refused_launches(), 0);
 
     // Third launch hits max_launches = 2.
     let third = runner.run(ok_spec.clone());
     assert!(matches!(third, Err(HelperError::BudgetExhausted { .. })));
     assert_eq!(runner.launches(), 2);
+    assert_eq!(runner.refused_launches(), 1);
 
     // Pre-cancelled runner refuses new launches immediately.
     cancel.store(true, Ordering::Release);

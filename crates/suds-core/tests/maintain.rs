@@ -906,8 +906,12 @@ fn a_run_that_returns_last_never_replaces_the_record_of_a_later_run() {
     let (first, second) = std::thread::scope(|scope| {
         let second_run = std::cell::RefCell::new(None);
         let second_result = std::cell::RefCell::new(None);
-        let mut before_record = || {
-            // The first run holds the lock while it records, so no other caller can take the lock here.
+        let mut after_record = || {
+            // The first run has written its record and still holds the lock, so no other caller can take it here.
+            assert_eq!(
+                last_record(&fixture.directories)["report"]["pressure"]["observed_at"],
+                suds_core::timestamp::format_utc(first_time)
+            );
             let probe = registry::lock_bounded(
                 &lock,
                 &std::sync::atomic::AtomicBool::new(false),
@@ -916,7 +920,7 @@ fn a_run_that_returns_last_never_replaces_the_record_of_a_later_run() {
             );
             assert!(
                 probe.is_err(),
-                "the lock was free while the first run recorded"
+                "the lock was free once the first run had recorded"
             );
             *second_run.borrow_mut() = Some(scope.spawn(|| {
                 let git = Git::default();
@@ -943,7 +947,7 @@ fn a_run_that_returns_last_never_replaces_the_record_of_a_later_run() {
             &mut clock,
             false,
             suds_core::maintain::MaintainHooks {
-                before_record: Some(&mut before_record),
+                after_record: Some(&mut after_record),
                 after_unlock: Some(&mut after_unlock),
             },
         );
@@ -1055,4 +1059,56 @@ fn a_complete_measurement_after_reclamation_supersedes_the_cursor_conditions() {
     assert_eq!(report.incomplete, []);
     assert!(!report.is_partial());
     assert_eq!(last_record(&fixture.directories)["partial"], false);
+}
+
+#[test]
+fn a_cancellation_after_an_incomplete_observation_stops_nothing() {
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(false);
+    // A second root that does not exist leaves the observation incomplete through a traversal error.
+    settings.roots.push(
+        fixture
+            .repo
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("absent"),
+    );
+    let budget = suds_core::budget::Budget::for_maintenance();
+    let cancel = std::sync::Arc::clone(&budget.cancel);
+    let mut clock = || {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        LATER
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    // The traversal error left the observation short, and the cancellation arrived after its work.
+    assert!(report.is_partial());
+    assert_ne!(
+        report.outcome,
+        suds_core::budget::ExecutionOutcome::Cancelled
+    );
+    assert!(
+        report.incomplete.iter().all(|reason| !matches!(
+            reason,
+            suds_core::maintain::IncompleteReason::BudgetStopped { .. }
+        )),
+        "{:?}",
+        report.incomplete
+    );
+    assert!(
+        report.incomplete.iter().any(|reason| matches!(
+            reason,
+            suds_core::maintain::IncompleteReason::TraversalErrors { .. }
+        )),
+        "{:?}",
+        report.incomplete
+    );
 }

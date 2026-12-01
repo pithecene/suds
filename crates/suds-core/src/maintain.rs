@@ -357,8 +357,8 @@ pub fn maintain_with_budget(
 /// Optional hooks for deterministic tests of the order in which runs record their reports.
 #[derive(Default)]
 pub struct MaintainHooks<'a> {
-    /// Runs while the run holds the maintenance lock, immediately before it records its report.
-    pub before_record: Option<&'a mut dyn FnMut()>,
+    /// Runs while the run still holds the maintenance lock, immediately after it records its report.
+    pub after_record: Option<&'a mut dyn FnMut()>,
     /// Runs after the run lets the maintenance lock go, immediately before it returns its result.
     pub after_unlock: Option<&'a mut dyn FnMut()>,
 }
@@ -564,34 +564,48 @@ struct RunFacts {
     post_scan_incomplete: bool,
     /// Whether the measurement after the reclamation completed, which supersedes the conditions of the scan slice.
     post_scan_complete: bool,
-    /// The last phase that the run reached.
-    phase: Phase,
     /// The phase at whose end the run first saw its budget stopped.
     stopped_in: Option<Phase>,
 }
 
 impl RunFacts {
     fn end_phase(&mut self, tracker: &BudgetTracker, phase: Phase) {
-        self.phase = phase;
         // Only a check that denied the run work notes a cause, so reading it here creates no stop. The scan's slice
         // cap ends only the scan and has no cause.
         if self.stopped_in.is_none() && tracker.stop_cause().is_some() {
             self.stopped_in = Some(phase);
         }
     }
+
+    /// Whether the budget denies `phase` before it starts. A denied phase is the phase that the stop first held back,
+    /// although the phase before it finished its work.
+    fn deny(&mut self, tracker: &BudgetTracker, phase: Phase) -> bool {
+        if !tracker.is_stopped() {
+            return false;
+        }
+        if self.stopped_in.is_none() {
+            self.stopped_in = Some(phase);
+        }
+        true
+    }
+}
+
+/// The outcome of a run that a budget's stop cut short.
+fn stopped_outcome(cause: StopCause) -> ExecutionOutcome {
+    match cause {
+        StopCause::Cancelled => ExecutionOutcome::Cancelled,
+        StopCause::EntryLimit | StopCause::Deadline => ExecutionOutcome::Exhausted,
+    }
 }
 
 /// States in `report` the budget's use and every condition that left the run short, from the facts of the run.
 fn conclude(
     report: &mut MaintenanceReport,
-    facts: &mut RunFacts,
+    facts: &RunFacts,
     tracker: &BudgetTracker,
     remaining_checkouts: usize,
     helpers: HelperUse,
 ) {
-    // A stop between the last phase's end and this point still belongs to the phase that the run reached.
-    let phase = facts.phase;
-    facts.end_phase(tracker, phase);
     let mut reasons = Vec::new();
     if let (Some(cause), Some(phase)) = (tracker.stop_cause(), facts.stopped_in) {
         reasons.push(IncompleteReason::BudgetStopped { cause, phase });
@@ -696,9 +710,6 @@ fn maintain_inner(
         }
     };
     let result = maintain_locked(settings, context, budget, clock, observe_only, first);
-    if let Some(before_record) = hooks.before_record.as_mut() {
-        before_record();
-    }
     // The record follows the order of the lock only while this run holds it. A record written after the lock drops
     // could replace the record of a run that took the lock later.
     let recorded = match result {
@@ -723,6 +734,9 @@ fn maintain_inner(
             Err(with_record_failure(failure, written))
         }
     };
+    if let Some(after_record) = hooks.after_record.as_mut() {
+        after_record();
+    }
     drop(maintain_lock);
     if let Some(after_unlock) = hooks.after_unlock.as_mut() {
         after_unlock();
@@ -846,7 +860,6 @@ fn maintain_locked(
         earlier_slice_invalidated: prior_invalidated,
         post_scan_incomplete: false,
         post_scan_complete: false,
-        phase: Phase::Scan,
         stopped_in: None,
     };
     facts.end_phase(&tracker, Phase::Scan);
@@ -993,8 +1006,10 @@ fn maintain_locked(
     write_pressure(&path, &reading)?;
     let initial_outcome = if full_scan_complete {
         ExecutionOutcome::Complete
-    } else if tracker.is_stopped() {
-        tracker.outcome(had_errors_any)
+    } else if let (Some(_), Some(cause)) = (facts.stopped_in, tracker.stop_cause()) {
+        // Only a stop that the scan met counts here. A check made only to report would create a stop that denied
+        // no work.
+        stopped_outcome(cause)
     } else if slice.slice_capped {
         ExecutionOutcome::Exhausted
     } else if slice_incomplete {
@@ -1034,7 +1049,7 @@ fn maintain_locked(
         )?;
         conclude(
             &mut report,
-            &mut facts,
+            &facts,
             &tracker,
             remaining_pending.len(),
             HelperUse::default(),
@@ -1063,7 +1078,7 @@ fn maintain_locked(
         )?;
         conclude(
             &mut report,
-            &mut facts,
+            &facts,
             &tracker,
             remaining_pending.len(),
             HelperUse::default(),
@@ -1137,7 +1152,13 @@ fn maintain_locked(
         completed_this_run.retain(|path| !budget_deferred.contains(path));
         remaining_pending.extend(budget_deferred);
     }
-    let run_incomplete = slice_incomplete || !remaining_pending.is_empty() || tracker.is_stopped();
+    // The helper runner refuses a launch on the cancellation flag or the deadline without the tracker, so a stop that
+    // only the reclamation's helpers met still belongs to the reclamation and keeps the cursor.
+    if helper_runner.stopped_launches() > 0 {
+        facts.deny(&tracker, Phase::Reclaim);
+    }
+    let run_incomplete =
+        slice_incomplete || !remaining_pending.is_empty() || tracker.stop_cause().is_some();
     persist_cursor(
         &completed_this_run,
         &remaining_pending,
@@ -1154,7 +1175,7 @@ fn maintain_locked(
     // Automatic maintenance skips unbounded external store adapters (such as
     // `docker system df` and blocking CLI trims) and runs only in-process
     // eviction on a complete initial pass with remaining budget.
-    if single_pass_complete && !tracker.is_stopped() {
+    if single_pass_complete && !facts.deny(&tracker, Phase::Stores) {
         let mut budgets = Budgets::default();
         for (id, bytes) in &settings.budgets {
             budgets.set(id, *bytes);
@@ -1190,7 +1211,7 @@ fn maintain_locked(
     // pass finished all checkouts and remaining budget permits. An incomplete
     // post-observation never erases an active `lower_since` window established
     // by a complete initial observation unless its lower bound raises pressure.
-    if !run_incomplete && !tracker.is_stopped() {
+    if !run_incomplete && !facts.deny(&tracker, Phase::PostScan) {
         let empty_checkouts = HashSet::new();
         let empty_stores = HashSet::new();
         let post_slice = development::inspect_with_tracker(
@@ -1248,8 +1269,8 @@ fn maintain_locked(
     } else {
         let post_audited = arena::audit(first, &others, settings.ceiling_bytes)?;
         report.filesystem_available_after_bytes = Some(post_audited.available_bytes);
-        if tracker.is_stopped() {
-            report.outcome = tracker.outcome(report.error_count > 0);
+        if let (Some(_), Some(cause)) = (facts.stopped_in, tracker.stop_cause()) {
+            report.outcome = stopped_outcome(cause);
         }
     }
     report.entries_visited = tracker.entries_visited();
@@ -1257,7 +1278,7 @@ fn maintain_locked(
     report.draining_workers = tracker.draining_workers();
     conclude(
         &mut report,
-        &mut facts,
+        &facts,
         &tracker,
         remaining_pending.len(),
         HelperUse {
@@ -1279,4 +1300,117 @@ fn write_pressure(path: &Path, reading: &Pressure) -> Result<(), String> {
     let failed = |err: std::io::Error| format!("could not write {}: {err}", path.display());
     let text = serde_json::to_vec_pretty(reading).map_err(|err| failed(err.into()))?;
     write_staged(path, &text).map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The report of a complete run that touched nothing.
+    fn complete_report(tracker: &BudgetTracker) -> MaintenanceReport {
+        MaintenanceReport {
+            schema: MAINTENANCE_SCHEMA.to_owned(),
+            pressure: Pressure {
+                schema: pressure::PRESSURE_SCHEMA.to_owned(),
+                observed_at: timestamp::format_utc(0),
+                level: pressure::Level::Normal,
+                lower_since: None,
+                usage_bytes: 0,
+                ceiling_bytes: 1,
+                enforced: false,
+                filesystem_available_bytes: None,
+                filesystem_capacity_bytes: None,
+                complete: true,
+            },
+            outcome: ExecutionOutcome::Complete,
+            paused: false,
+            pause_reason: None,
+            entries_visited: 0,
+            directories_deferred: 0,
+            draining_workers: 0,
+            error_count: 0,
+            errors: Vec::new(),
+            standing_approval: true,
+            filesystem_available_before_bytes: None,
+            filesystem_available_after_bytes: None,
+            reclaim: None,
+            stores: None,
+            incomplete: Vec::new(),
+            budget: BudgetUse::of(tracker, HelperUse::default()),
+            record_failure: None,
+        }
+    }
+
+    fn complete_facts() -> RunFacts {
+        RunFacts {
+            slice_capped: false,
+            scan_outcome: ExecutionOutcome::Complete,
+            remaining_stores: false,
+            workspaces_counted: true,
+            workspaces_unmeasured: 0,
+            earlier_slice_errors: false,
+            earlier_slice_invalidated: false,
+            post_scan_incomplete: false,
+            post_scan_complete: true,
+            stopped_in: None,
+        }
+    }
+
+    #[test]
+    fn a_stop_that_arrives_between_phases_belongs_to_the_phase_that_it_denies() {
+        let tracker = BudgetTracker::new(Budget::default());
+        let mut facts = complete_facts();
+        facts.end_phase(&tracker, Phase::Reclaim);
+        // A cancellation that arrives once the reclamation finished denies the stores, not the reclamation.
+        tracker
+            .cancel_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        facts.end_phase(&tracker, Phase::Reclaim);
+        assert_eq!(facts.stopped_in, None);
+        assert!(facts.deny(&tracker, Phase::Stores));
+        assert_eq!(facts.stopped_in, Some(Phase::Stores));
+        // A later guard keeps the first denied phase.
+        assert!(facts.deny(&tracker, Phase::PostScan));
+        assert_eq!(facts.stopped_in, Some(Phase::Stores));
+
+        let mut report = complete_report(&tracker);
+        conclude(&mut report, &facts, &tracker, 0, HelperUse::default());
+        assert_eq!(
+            report.incomplete,
+            [IncompleteReason::BudgetStopped {
+                cause: StopCause::Cancelled,
+                phase: Phase::Stores,
+            }]
+        );
+    }
+
+    #[test]
+    fn only_a_refused_helper_launch_marks_the_run_short() {
+        let tracker = BudgetTracker::new(Budget::default());
+        let facts = complete_facts();
+        let mut used = complete_report(&tracker);
+        let all_allowed = HelperUse {
+            charged: crate::helper::MAINTENANCE_MAX_LAUNCHES,
+            refused: 0,
+        };
+        conclude(&mut used, &facts, &tracker, 0, all_allowed);
+        assert_eq!(used.incomplete, []);
+        assert!(!used.is_partial());
+        assert_eq!(used.budget.helper_launches, 256);
+        assert_eq!(used.budget.helper_launches_refused, 0);
+
+        let mut refused = complete_report(&tracker);
+        let one_refused = HelperUse {
+            charged: crate::helper::MAINTENANCE_MAX_LAUNCHES,
+            refused: 1,
+        };
+        conclude(&mut refused, &facts, &tracker, 0, one_refused);
+        assert!(refused.is_partial());
+        let serialized = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            serialized["incomplete"],
+            serde_json::json!([{"reason": "helper_limit_reached", "refused": 1}])
+        );
+        assert_eq!(serialized["budget"]["helper_launches_refused"], 1);
+    }
 }

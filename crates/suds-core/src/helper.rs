@@ -251,6 +251,8 @@ pub struct HelperRunner {
     launches: AtomicU64,
     /// Launches that the launch limit refused.
     refused_launches: AtomicU64,
+    /// Launches that a cancellation or the deadline refused.
+    stopped_launches: AtomicU64,
     last_launch: Mutex<Option<Instant>>,
 }
 
@@ -277,6 +279,7 @@ impl HelperRunner {
             draining: Arc::new(AtomicUsize::new(0)),
             launches: AtomicU64::new(0),
             refused_launches: AtomicU64::new(0),
+            stopped_launches: AtomicU64::new(0),
             last_launch: Mutex::new(None),
         })
     }
@@ -298,6 +301,11 @@ impl HelperRunner {
     /// The launches that the launch limit refused.
     pub fn refused_launches(&self) -> u64 {
         self.refused_launches.load(Ordering::Acquire)
+    }
+
+    /// The launches that a cancellation or the deadline refused.
+    pub fn stopped_launches(&self) -> u64 {
+        self.stopped_launches.load(Ordering::Acquire)
     }
 
     fn effective_deadline(&self) -> Instant {
@@ -415,6 +423,7 @@ impl HelperRunner {
         wait_for_reap_on_stop: bool,
     ) -> Result<(HelperOutput, G), HelperError> {
         if self.policy.cancel.load(Ordering::Acquire) || is_globally_cancelled() {
+            self.stopped_launches.fetch_add(1, Ordering::AcqRel);
             return Err(HelperError::Cancelled {
                 operation: spec.operation,
             });
@@ -422,6 +431,7 @@ impl HelperRunner {
         if let Some(overall) = self.policy.deadline
             && Instant::now() >= overall
         {
+            self.stopped_launches.fetch_add(1, Ordering::AcqRel);
             return Err(HelperError::BudgetExhausted {
                 operation: spec.operation,
                 reason: "operation deadline elapsed".to_owned(),

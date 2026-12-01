@@ -235,3 +235,21 @@ fn a_run_that_fails_under_the_lock_records_only_its_stage() {
     assert!(stderr.contains("could not record the run"), "{stderr}");
     assert!(stderr.contains("absent"), "{stderr}");
 }
+
+#[test]
+fn a_settings_error_that_cannot_be_recorded_keeps_both_failures() {
+    let fixture = Fixture::new();
+    let complete = fixture.maintain(&[]);
+    assert_eq!(complete.status.code(), Some(0), "{complete:?}");
+    let run = fixture.last_record();
+
+    // A directory where the attempt's record belongs makes its write fail.
+    fs::create_dir_all(fixture.state.join("maintain-attempt.json")).unwrap();
+    fixture.write_settings(r#"{"roots": [], "idle_minutes": "not a number"}"#);
+    let rejected = fixture.maintain(&[]);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("settings"), "{stderr}");
+    assert!(stderr.contains("could not record the run"), "{stderr}");
+    assert_eq!(fixture.last_record(), run);
+}

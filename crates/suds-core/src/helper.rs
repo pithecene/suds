@@ -124,6 +124,9 @@ pub struct HelperPolicy {
     pub deadline: Option<Instant>,
     /// Apply OS background priority to helper worker threads.
     pub background_priority: bool,
+    /// The tracker of the enclosing operation. A launch that its cancellation or its deadline refuses notes that cause
+    /// there, so the operation's report names the stop that denied the helper.
+    pub tracker: Option<Arc<budget::BudgetTracker>>,
 }
 
 impl Default for HelperPolicy {
@@ -137,6 +140,7 @@ impl Default for HelperPolicy {
             cancel: Arc::new(AtomicBool::new(false)),
             deadline: None,
             background_priority: false,
+            tracker: None,
         }
     }
 }
@@ -156,6 +160,7 @@ impl HelperPolicy {
             cancel,
             deadline,
             background_priority: true,
+            tracker: None,
         }
     }
 }
@@ -251,8 +256,6 @@ pub struct HelperRunner {
     launches: AtomicU64,
     /// Launches that the launch limit refused.
     refused_launches: AtomicU64,
-    /// Launches that a cancellation or the deadline refused.
-    stopped_launches: AtomicU64,
     last_launch: Mutex<Option<Instant>>,
 }
 
@@ -279,7 +282,6 @@ impl HelperRunner {
             draining: Arc::new(AtomicUsize::new(0)),
             launches: AtomicU64::new(0),
             refused_launches: AtomicU64::new(0),
-            stopped_launches: AtomicU64::new(0),
             last_launch: Mutex::new(None),
         })
     }
@@ -301,11 +303,6 @@ impl HelperRunner {
     /// The launches that the launch limit refused.
     pub fn refused_launches(&self) -> u64 {
         self.refused_launches.load(Ordering::Acquire)
-    }
-
-    /// The launches that a cancellation or the deadline refused.
-    pub fn stopped_launches(&self) -> u64 {
-        self.stopped_launches.load(Ordering::Acquire)
     }
 
     fn effective_deadline(&self) -> Instant {
@@ -422,8 +419,48 @@ impl HelperRunner {
         guard: G,
         wait_for_reap_on_stop: bool,
     ) -> Result<(HelperOutput, G), HelperError> {
+        let deadline = self.effective_deadline();
+        let result = self.run_bounded(spec, guard, wait_for_reap_on_stop, deadline);
+        if let Err(error) = &result {
+            self.note_operation_stop(error, deadline);
+        }
+        result
+    }
+
+    /// Notes in the operation's tracker a cancellation or the operation's deadline that refused a launch. Every refusal
+    /// path returns one of these errors, so one place classifies them all. A timeout counts as the operation's
+    /// deadline only when that deadline bounded the call, and the launch limit stops no operation.
+    fn note_operation_stop(&self, error: &HelperError, call_deadline: Instant) {
+        let Some(tracker) = &self.policy.tracker else {
+            return;
+        };
+        let operation_deadline_passed = self
+            .policy
+            .deadline
+            .is_some_and(|overall| Instant::now() >= overall);
+        let cause = match error {
+            HelperError::Cancelled { .. } => Some(budget::StopCause::Cancelled),
+            HelperError::TimedOut { .. } if self.policy.deadline == Some(call_deadline) => {
+                Some(budget::StopCause::Deadline)
+            }
+            HelperError::BudgetExhausted { .. } if operation_deadline_passed => {
+                Some(budget::StopCause::Deadline)
+            }
+            _ => None,
+        };
+        if let Some(cause) = cause {
+            tracker.note_stop(cause);
+        }
+    }
+
+    fn run_bounded<G: Send + 'static>(
+        &self,
+        spec: HelperSpec,
+        guard: G,
+        wait_for_reap_on_stop: bool,
+        deadline: Instant,
+    ) -> Result<(HelperOutput, G), HelperError> {
         if self.policy.cancel.load(Ordering::Acquire) || is_globally_cancelled() {
-            self.stopped_launches.fetch_add(1, Ordering::AcqRel);
             return Err(HelperError::Cancelled {
                 operation: spec.operation,
             });
@@ -431,13 +468,11 @@ impl HelperRunner {
         if let Some(overall) = self.policy.deadline
             && Instant::now() >= overall
         {
-            self.stopped_launches.fetch_add(1, Ordering::AcqRel);
             return Err(HelperError::BudgetExhausted {
                 operation: spec.operation,
                 reason: "operation deadline elapsed".to_owned(),
             });
         }
-        let deadline = self.effective_deadline();
         let slot_guard = self.acquire_slot(&spec.operation, &spec.program, deadline)?;
         if let Some(limit) = self.policy.max_launches {
             let next = self.launches.fetch_add(1, Ordering::AcqRel) + 1;

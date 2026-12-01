@@ -250,9 +250,9 @@ impl BudgetTracker {
     }
 
     /// Keeps the first cause alone. Each limit that this tracker enforces notes its cause before it sets the flag that
-    /// stops work, so no reader sees a stop without its cause. A caller's cancellation sets its flag first, and the
-    /// first check that denies work notes it.
-    fn note_stop(&self, cause: StopCause) {
+    /// stops work, so no reader sees a stop without its cause. A helper runner notes the stop that refused its launch.
+    /// A caller's cancellation sets its flag first, and the first check that denies work notes it.
+    pub fn note_stop(&self, cause: StopCause) {
         let _ =
             self.first_stop
                 .compare_exchange(0, cause.code(), Ordering::AcqRel, Ordering::Acquire);

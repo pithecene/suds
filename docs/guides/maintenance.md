@@ -60,8 +60,8 @@ output: an incomplete reading or outcome, a traversal error, a removal that
 failed, a trim that failed, or any condition in the report's `incomplete`
 list. That result sets status 1 once the run prints its report. The
 `incomplete` list names each condition that left the run short. A budget's
-stop appears with its cause and the phase at whose end the run first saw
-the stop. The list also gives
+stop appears with its cause and the first phase whose work it denied, which
+may be a phase that it kept from starting. The list also gives
 the number of checkouts that the cursor keeps for a later run, the errors of
 an earlier slice, and helper launches that the limit refused. The report's
 `budget` states the entries, the time, and the helper launches that the run

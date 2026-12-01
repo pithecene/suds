@@ -129,7 +129,8 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum IncompleteReason {
-    /// The budget stopped the run, and the run first saw the stop at the end of `phase`.
+    /// The budget stopped the run. Its phase is the first phase whose work the stop denied: the phase that it cut
+    /// short, or the phase that it kept from starting.
     BudgetStopped { cause: StopCause, phase: Phase },
     /// The scan reached its share of the entries, which keeps the rest of the budget for verification and
     /// reclamation.
@@ -564,7 +565,7 @@ struct RunFacts {
     post_scan_incomplete: bool,
     /// Whether the measurement after the reclamation completed, which supersedes the conditions of the scan slice.
     post_scan_complete: bool,
-    /// The phase at whose end the run first saw its budget stopped.
+    /// The first phase whose work the budget's stop denied.
     stopped_in: Option<Phase>,
 }
 
@@ -1095,9 +1096,12 @@ fn maintain_locked(
         checkouts: CheckoutScope::DerivedOnly,
         tolerate_unreadable_processes: settings.tolerate_unreadable_processes,
     };
-    let helper_runner = crate::helper::HelperRunner::new(
-        crate::helper::HelperPolicy::for_maintenance(Arc::clone(&budget.cancel), budget.deadline),
-    );
+    // The helpers note in the tracker each stop that refuses their launch, so the report names the stop that held
+    // back the reclamation.
+    let helper_runner = crate::helper::HelperRunner::new(crate::helper::HelperPolicy {
+        tracker: Some(Arc::clone(&tracker)),
+        ..crate::helper::HelperPolicy::for_maintenance(Arc::clone(&budget.cancel), budget.deadline)
+    });
     let bounded_git = context.git.clone().with_runner(Arc::clone(&helper_runner));
     let observed = Observed {
         liveness: &Liveness::observe_with_runner(&helper_runner),
@@ -1151,11 +1155,6 @@ fn maintain_locked(
     if !budget_deferred.is_empty() {
         completed_this_run.retain(|path| !budget_deferred.contains(path));
         remaining_pending.extend(budget_deferred);
-    }
-    // The helper runner refuses a launch on the cancellation flag or the deadline without the tracker, so a stop that
-    // only the reclamation's helpers met still belongs to the reclamation and keeps the cursor.
-    if helper_runner.stopped_launches() > 0 {
-        facts.deny(&tracker, Phase::Reclaim);
     }
     let run_incomplete =
         slice_incomplete || !remaining_pending.is_empty() || tracker.stop_cause().is_some();
@@ -1251,10 +1250,14 @@ fn maintain_locked(
             write_pressure(&path, &post_reading)?;
             report.pressure = post_reading;
         }
+        // A stop that the measurement met cut it short, and otherwise its own gaps left it short. The live cancellation
+        // flag decides nothing here, since it can rise after the measurement finished.
         report.outcome = if post_complete {
             ExecutionOutcome::Complete
+        } else if let Some(cause) = tracker.stop_cause() {
+            stopped_outcome(cause)
         } else {
-            tracker.outcome(post_inspection.error_count > 0 || report.error_count > 0)
+            ExecutionOutcome::Partial
         };
         facts.post_scan_incomplete = !post_complete;
         facts.post_scan_complete = post_complete;

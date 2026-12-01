@@ -193,6 +193,7 @@ fn helper_runner_enforces_launch_limit_output_cap_and_cancellation() {
         cancel: Arc::clone(&cancel),
         deadline: None,
         background_priority: false,
+        tracker: None,
     });
 
     let ok_spec = HelperSpec {
@@ -1397,4 +1398,86 @@ fn incomplete_checkout_dedup_stays_active_for_same_slice_without_persisting_to_c
 fn half_full_filesystem(_: &std::path::Path) -> Option<(u64, u64)> {
     const GIB: u64 = 1024 * 1024 * 1024;
     Some((1000 * GIB, 500 * GIB))
+}
+
+#[test]
+fn a_helper_notes_the_operation_stop_that_refused_it_and_no_other_refusal() {
+    let echo = HelperSpec {
+        operation: "echo".to_owned(),
+        program: PathBuf::from("/bin/echo"),
+        args: vec![OsString::from("ok")],
+        current_dir: None,
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+        stdin: None,
+    };
+    let runner_with = |tracker: &Arc<BudgetTracker>, policy: HelperPolicy| {
+        HelperRunner::new(HelperPolicy {
+            tracker: Some(Arc::clone(tracker)),
+            ..policy
+        })
+    };
+
+    // A cancellation of the operation refuses the launch and notes itself.
+    let cancelled = BudgetTracker::new(Budget::default());
+    cancelled.cancel_flag().store(true, Ordering::Release);
+    let runner = runner_with(
+        &cancelled,
+        HelperPolicy {
+            cancel: Arc::clone(&cancelled.budget().cancel),
+            ..HelperPolicy::default()
+        },
+    );
+    assert!(matches!(
+        runner.run(echo.clone()),
+        Err(HelperError::Cancelled { .. })
+    ));
+    assert_eq!(
+        cancelled.stop_cause(),
+        Some(suds_core::budget::StopCause::Cancelled)
+    );
+
+    // The operation's deadline refuses the launch and notes itself.
+    let elapsed = BudgetTracker::new(Budget::default());
+    let runner = runner_with(
+        &elapsed,
+        HelperPolicy {
+            deadline: Some(Instant::now()),
+            ..HelperPolicy::default()
+        },
+    );
+    assert!(runner.run(echo.clone()).is_err());
+    assert_eq!(
+        elapsed.stop_cause(),
+        Some(suds_core::budget::StopCause::Deadline)
+    );
+
+    // The launch limit and a call's own timeout stop no operation.
+    let limited = BudgetTracker::new(Budget::default());
+    let runner = runner_with(
+        &limited,
+        HelperPolicy {
+            max_launches: Some(0),
+            ..HelperPolicy::default()
+        },
+    );
+    assert!(matches!(
+        runner.run(echo.clone()),
+        Err(HelperError::BudgetExhausted { .. })
+    ));
+    let slow = runner_with(
+        &limited,
+        HelperPolicy {
+            per_call_timeout: Duration::from_millis(50),
+            ..HelperPolicy::default()
+        },
+    );
+    let sleep = HelperSpec {
+        operation: "sleep".to_owned(),
+        program: PathBuf::from("/bin/sleep"),
+        args: vec![OsString::from("5")],
+        ..echo
+    };
+    assert!(matches!(slow.run(sleep), Err(HelperError::TimedOut { .. })));
+    assert_eq!(limited.stop_cause(), None);
 }

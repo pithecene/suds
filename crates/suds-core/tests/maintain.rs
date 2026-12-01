@@ -1112,3 +1112,61 @@ fn a_cancellation_after_an_incomplete_observation_stops_nothing() {
         report.incomplete
     );
 }
+
+#[test]
+fn a_cancellation_after_the_final_measurement_stops_nothing() {
+    let fixture = Fixture::new();
+    let second = fixture
+        .repo
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("second");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("notes.txt"), "notes").unwrap();
+    let mut settings = fixture.settings(true);
+    settings.roots.push(second.clone());
+    let budget = suds_core::budget::Budget::for_maintenance();
+    let cancel = std::sync::Arc::clone(&budget.cancel);
+    let mut readings = 0;
+    // The first reading follows the scan, and the second follows the measurement after the reclamation. Removing
+    // the second root between them leaves that measurement short, and the cancellation arrives after it.
+    let mut clock = || {
+        readings += 1;
+        if readings == 1 {
+            fs::remove_dir_all(&second).unwrap();
+        } else {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        LATER
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    assert_eq!(readings, 2, "the run measured again after its reclamation");
+    assert_ne!(
+        report.outcome,
+        suds_core::budget::ExecutionOutcome::Cancelled
+    );
+    assert!(
+        report
+            .incomplete
+            .contains(&suds_core::maintain::IncompleteReason::PostScanIncomplete),
+        "{:?}",
+        report.incomplete
+    );
+    assert!(
+        report.incomplete.iter().all(|reason| !matches!(
+            reason,
+            suds_core::maintain::IncompleteReason::BudgetStopped { .. }
+        )),
+        "{:?}",
+        report.incomplete
+    );
+}

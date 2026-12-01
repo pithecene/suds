@@ -103,9 +103,10 @@ fn the_launchd_agent_runs_the_maintenance_with_the_search_path() {
     assert!(text.contains(value), "{text}");
 
     let steps = activation(Scheduler::Launchd, &agent);
-    assert!(!steps[0].required && steps[1].required);
-    assert_eq!(steps[1].command[..2], ["launchctl", "bootstrap"]);
-    assert_eq!(steps[1].command[3], place.to_string_lossy());
+    assert!(!steps[0].required && steps[1].required && steps[2].required);
+    assert_eq!(steps[1].command[..2], ["launchctl", "enable"]);
+    assert_eq!(steps[2].command[..2], ["launchctl", "bootstrap"]);
+    assert_eq!(steps[2].command[3], place.to_string_lossy());
     let steps = activation(Scheduler::Systemd, &[]);
     let enable = [
         "systemctl",
@@ -313,4 +314,51 @@ fn a_link_and_an_unreadable_file_fail_the_reading_and_follow_nowhere() {
     // A superuser reads the closed file, which then holds no unit.
     assert_eq!(matches!(standing, Standing::Unreadable(_)), denied);
     assert_ne!(standing, Standing::Absent);
+}
+
+/// `launchctl bootstrap` refuses a disabled agent, so the installation enables
+/// the agent first. The preview runs no command, the run enables the agent
+/// before its bootstrap, and the journal records the step.
+#[test]
+fn a_launchd_installation_enables_the_agent_before_its_bootstrap() {
+    let (_temp, environment, program) = home();
+    let scheduler = Scheduler::Launchd;
+    let mut ran: Vec<Vec<String>> = Vec::new();
+    let plan = plan_install(scheduler, &unit(&program), &environment).unwrap();
+    assert!(ran.is_empty());
+    assert_eq!(standing(scheduler, &environment, None), Standing::Absent);
+    let commands: Vec<&str> = plan
+        .steps
+        .iter()
+        .map(|step| step.command[1].as_str())
+        .collect();
+    assert_eq!(commands, ["bootout", "enable", "bootstrap"]);
+    let service = &plan.steps[1].command[2];
+    assert!(service.starts_with("gui/"), "{service}");
+    assert!(
+        service.ends_with("/sh.pithecene.suds.maintain"),
+        "{service}"
+    );
+
+    let mut journal = journal(&environment);
+    let mut stub = |step: &Step| {
+        ran.push(step.command.clone());
+        Ok(())
+    };
+    let report = install(&mut journal, &plan, &mut stub).unwrap();
+    assert_eq!(report.status, RunStatus::Complete);
+    let order: Vec<&str> = ran.iter().map(|command| command[1].as_str()).collect();
+    assert_eq!(order, ["bootout", "enable", "bootstrap"]);
+    let summaries = JournalState::from_records(journal.records()).summaries();
+    let enabled = format!("launchctl enable {service}");
+    assert!(
+        summaries[0].units.iter().any(|unit| unit.step == enabled),
+        "{:?}",
+        summaries[0].units
+    );
+
+    // A second installation enables the enabled agent again, which changes nothing.
+    let again = plan_install(scheduler, &unit(&program), &environment).unwrap();
+    let report = install(&mut journal, &again, &mut |_| Ok(())).unwrap();
+    assert_eq!(report.status, RunStatus::Complete);
 }

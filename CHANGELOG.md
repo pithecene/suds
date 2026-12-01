@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **An installation enables a disabled launchd agent**: on macOS, `suds schedule --install` plans a `launchctl enable` step for the maintenance agent, and `--apply` runs it before `launchctl bootstrap`. The journal records the step. Enabling an enabled agent changes nothing, so a repeated installation stays whole. Before this change `launchctl bootstrap` refused a disabled agent, and only a person who ran `launchctl enable` restored the schedule.
+
 ## [0.1.12] - 2026-12-01
 
 ### Added

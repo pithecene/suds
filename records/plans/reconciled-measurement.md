@@ -98,6 +98,7 @@ the review, and the record names the new commit.
   - Scope: Tests and diagnostics alone, with no runtime fix. The test interrupts a run after a known completed unit through a control that no Git template's size can shift, and default CI stays green.
   - Acceptance: Tests cover a deletion, a path replacement, and two successive partial runs on macOS, and on Linux where a host exists. They check the exact bytes removed on a simple fixture. The report records each partial run's reason, the helper launches, the entries, and the extent pages. It also records the processor and wall time, the peak resident memory, and the persisted bytes, with the commands, the raw artifacts, and the commit. It skips no capability without a record.
   - Rationale: The contract chooses its envelope from measured costs, and a repair needs a failing test.
+  - PR: #190
 - [ ] **contract**: Decision on reconciled measurement (S00)
   - After: baseline
   - Outcome: A decision in `docs/decisions/` records the current behavior, the invariants, the effective scope, each metric's meaning, the quality states, the pressure policy, and the compatibility of each consumer, with the owner's approval.

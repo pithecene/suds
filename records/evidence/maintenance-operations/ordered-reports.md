@@ -9,7 +9,7 @@ depends on this one.
 ## Commits
 
 - Base: c59c6d6, the merge of #185.
-- Checked: 1d263ba, which holds every code change of the task.
+- Checked: 2d05e0a, which holds every code change of the task.
 
 ## Scope
 
@@ -80,8 +80,10 @@ and two P3 findings, and f206f2f fixes each one. The third, on b7f5dec, reported
 with one cause, the helper runner's stops that the tracker never saw, and one
 P3 finding. d461a62 fixes them by giving the helpers the tracker. The fourth, on
 20df9b0, reported five P2 findings on how the helpers note their stops and one
-P3 finding. 1d263ba notes each stop at the check that acts on it. A fifth review
-covers that commit and this record.
+P3 finding. 1d263ba notes each stop at the check that acts on it. The fifth, on 9c31b35,
+reported three P2 findings and one P3 finding. 2d05e0a fixes the stopped slot and
+the startup signal of the cancellation test. A sixth review covers that commit
+and this record.
 
 ## Rollback
 
@@ -101,3 +103,9 @@ directory that it expects the run to remove, that of the checkout `changed`.
 The run kept state and removed nothing extra. The test then passed three
 times alone and in every other suite run. Its cause stays open, and a
 verification helper that misses its time under heavy load would explain it.
+
+Two findings of the fifth review need a fault-injection hook inside the
+helper worker, so they wait for a follow-up change.
+
+- "Exercise the worker's deadline path under controlled synchronization, issue cancellation after that check but before cleanup finishes, and assert that the tracker retains `Deadline`."
+- "Exercise each stream with a dropped sender and assert both the reader failure and the absence of a recorded operation deadline."

@@ -93,8 +93,11 @@ resolved Suds state.
    its time, the ceiling that applied, and the held level with its recovery
    state. Suds publishes a
    reading only from a committed generation, after its commit. A crash before
-   the commit leaves the previous generation, and a crash after it derives
-   the reading again from that generation, never from a replayed delta.
+   the rename leaves the previous generation. A crash between the rename and
+   the directory's sync can leave either complete generation, since each one
+   is whole. Recovery then syncs the directory before it derives a reading
+   from the generation that it finds. A crash after the commit derives the
+   reading again from that generation, and no recovery replays a delta.
 7. **Four dimensions of a reading.** A reading states its coverage, its
    freshness, its allocation certainty, and its eligibility, each apart from
    the others.
@@ -274,7 +277,9 @@ Bosun's released reader ignores fields that it does not know.
   evidence's limit. `coverage`, `certainty`, `generation`, and `identity`
   state decision 7's coverage and allocation certainty, the generation, and a
   fingerprint of decision 1's identity. `physical_oldest_at` states when Suds
-  took the oldest physical sample that a relevant volume needs. `eligible` states the reading's
+  took the oldest of the samples that every relevant volume needs. It holds
+  null when any relevant volume lacks a sample, and a null value makes the
+  reading ineligible. `eligible` states the reading's
   eligibility, and `reasons` names each condition that makes it ineligible.
 - **Eligibility.** A reading marked `reconciled` is eligible only when each
   of these holds. Its identity matches the reader's own, and its coverage is

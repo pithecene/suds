@@ -4,13 +4,17 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
 struct Fixture {
     _dir: TempDir,
     root: PathBuf,
+    /// The settings that `new` writes and that each replacement overwrites.
+    settings: PathBuf,
+    /// The directory of Suds' state, which holds the record of the last run.
+    state: PathBuf,
 }
 
 impl Fixture {
@@ -21,66 +25,61 @@ impl Fixture {
         let workspace = root.join("workspace");
         fs::create_dir_all(workspace.join("project")).unwrap();
         fs::write(workspace.join("project/file.txt"), "data").unwrap();
-        let config = if cfg!(target_os = "macos") {
-            root.join("home/Library/Application Support/Suds")
+        let (config, state) = if cfg!(target_os = "macos") {
+            let support = root.join("home/Library/Application Support/Suds");
+            (support.clone(), support)
         } else {
-            root.join("home/.config/suds")
+            (
+                root.join("home/.config/suds"),
+                root.join("home/.local/state/suds"),
+            )
         };
         fs::create_dir_all(&config).unwrap();
-        let settings = serde_json::json!({
-            "roots": [workspace],
-            "tolerate_unreadable_processes": true,
-        });
-        fs::write(config.join("settings.json"), settings.to_string()).unwrap();
-        Fixture { _dir: dir, root }
+        let fixture = Fixture {
+            _dir: dir,
+            root,
+            settings: config.join("settings.json"),
+            state,
+        };
+        fixture.name_roots(&[workspace]);
+        fixture
     }
 
     /// Replaces the settings so that they name `roots`.
     fn name_roots(&self, roots: &[PathBuf]) {
-        let config = if cfg!(target_os = "macos") {
-            self.root.join("home/Library/Application Support/Suds")
-        } else {
-            self.root.join("home/.config/suds")
-        };
         let settings = serde_json::json!({
             "roots": roots,
             "tolerate_unreadable_processes": true,
         });
-        fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+        self.write_settings(&settings.to_string());
     }
 
     /// Replaces the settings with `text`.
     fn write_settings(&self, text: &str) {
-        let config = if cfg!(target_os = "macos") {
-            self.root.join("home/Library/Application Support/Suds")
-        } else {
-            self.root.join("home/.config/suds")
-        };
-        fs::write(config.join("settings.json"), text).unwrap();
+        fs::write(&self.settings, text).unwrap();
     }
 
     /// The record of the last maintenance run in the home directory's Suds state.
     fn last_record(&self) -> serde_json::Value {
-        let state = if cfg!(target_os = "macos") {
-            self.root.join("home/Library/Application Support/Suds")
-        } else {
-            self.root.join("home/.local/state/suds")
-        };
-        let text = fs::read_to_string(state.join("maintain-last.json")).unwrap();
+        let text = fs::read_to_string(self.state.join("maintain-last.json")).unwrap();
         serde_json::from_str(&text).unwrap()
     }
 
-    fn maintain(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_suds"))
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_suds"));
+        command
             .arg("maintain")
             .args(arguments)
             .current_dir(&self.root)
             // The run measures each store that a variable of the caller names, so the child takes none of them.
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", self.root.join("home"))
-            .output()
-            .unwrap()
+            .env("HOME", self.root.join("home"));
+        command
+    }
+
+    fn maintain(&self, arguments: &[&str]) -> Output {
+        self.command(arguments).output().unwrap()
     }
 }
 
@@ -176,4 +175,23 @@ fn a_failed_run_records_its_stage_and_no_value_from_its_files() {
     let record = fixture.last_record();
     assert_eq!(record["stage"], "maintenance");
     assert!(record.get("report").is_none(), "{record}");
+}
+
+#[test]
+fn an_unwritable_record_and_a_closed_stderr_leave_the_result_as_it_is() {
+    let fixture = Fixture::new();
+    // A directory where the record belongs makes its write fail, and a stderr whose reader closed before the
+    // run started makes the warning about that failure fail too.
+    fs::create_dir_all(fixture.state.join("maintain-last.json")).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let run = fixture
+        .command(&["--format", "json"])
+        .stderr(Stdio::from(writer))
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["outcome"], "complete");
 }

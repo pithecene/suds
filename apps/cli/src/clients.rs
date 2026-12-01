@@ -5,6 +5,8 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use serde::Serialize;
+
 use suds_core::arena::{self, Arena};
 use suds_core::development::{self, Environment};
 use suds_core::maintain::{self, Context, MaintenanceReport};
@@ -15,7 +17,8 @@ use suds_core::registry::{self, Event, Record};
 use suds_core::roots;
 use suds_core::schedule::{self, Change, InstallPlan, Standing, Unit, UnitFile};
 use suds_core::state::{
-    self, Directories, PAUSE_SCHEMA, PauseState, clear_pause, load_settings, write_pause,
+    self, Directories, MAINTAIN_LAST_SCHEMA, PAUSE_SCHEMA, PauseState, clear_pause, load_settings,
+    write_pause,
 };
 use suds_core::stores::Programs;
 use suds_core::timestamp;
@@ -223,7 +226,18 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
         }));
     }
 
-    let settings = load_settings(&directories.settings())?;
+    let settings = match load_settings(&directories.settings()) {
+        Ok(settings) => settings,
+        Err(failure) => {
+            record_last_maintenance(
+                &directories,
+                &Outcome::Failed {
+                    stage: Stage::Settings,
+                },
+            );
+            return Err(failure);
+        }
+    };
     let context = Context {
         directories: &directories,
         environment: &Environment::of_process(),
@@ -232,10 +246,22 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
         now: now_seconds(),
         filesystem: pressure::filesystem,
     };
-    let report = if args.observe {
-        maintain::maintain_observe(&settings, &context)?
+    let result = if args.observe {
+        maintain::maintain_observe(&settings, &context)
     } else {
-        maintain::maintain(&settings, &context)?
+        maintain::maintain(&settings, &context)
+    };
+    let report = match result {
+        Ok(report) => report,
+        Err(failure) => {
+            record_last_maintenance(
+                &directories,
+                &Outcome::Failed {
+                    stage: Stage::Maintenance,
+                },
+            );
+            return Err(failure);
+        }
     };
     // A paused run measures, so its outcome and errors decide the status, as for any other run.
     let partial = !report.outcome.is_complete()
@@ -250,7 +276,68 @@ fn run_maintenance(args: &MaintainArgs) -> Result<ExitCode, String> {
             .iter()
             .flat_map(|stores| &stores.trims)
             .any(|trim| trim.failure.is_some());
+    record_last_maintenance(
+        &directories,
+        &Outcome::Measured {
+            partial,
+            report: &report,
+        },
+    );
     ran(emit(args.format, &report, write_maintenance), partial)
+}
+
+/// The outcome of one maintenance run, as its record states it.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Outcome<'a> {
+    /// `partial` states the maintenance result before its output: an incomplete measurement, a traversal
+    /// error, a removal that failed, or a trim that failed.
+    Measured {
+        partial: bool,
+        report: &'a MaintenanceReport,
+    },
+    /// A failure's message can quote a value from a file, so the record names its stage alone.
+    Failed { stage: Stage },
+}
+
+/// The stage at which a maintenance run failed.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Settings,
+    Maintenance,
+}
+
+#[derive(Serialize)]
+struct LastMaintenance<'a> {
+    schema: &'static str,
+    recorded_at: String,
+    #[serde(flatten)]
+    outcome: &'a Outcome<'a>,
+}
+
+/// Records the outcome of one maintenance run in Suds' state. A scheduled run
+/// prints a summary that no one reads, so without this record nothing keeps
+/// the reason that a run ended partial. A failure to record it changes
+/// neither the run's own result nor its status.
+fn record_last_maintenance(directories: &Directories, outcome: &Outcome) {
+    let record = LastMaintenance {
+        schema: MAINTAIN_LAST_SCHEMA,
+        recorded_at: timestamp::format_utc(now_seconds()),
+        outcome,
+    };
+    let path = directories.maintain_last();
+    let written = serde_json::to_vec_pretty(&record)
+        .map_err(|err| err.to_string())
+        .and_then(|text| state::write_staged(&path, &text).map_err(|err| err.to_string()));
+    if let Err(err) = written {
+        // A closed stderr makes `eprintln!` panic, and the warning must never replace the run's result.
+        let _ = writeln!(
+            io::stderr(),
+            "suds: could not record the maintenance run at {}: {err}",
+            path.display()
+        );
+    }
 }
 
 fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Result<()> {

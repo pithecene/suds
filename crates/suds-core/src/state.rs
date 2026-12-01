@@ -76,6 +76,12 @@ impl Directories {
         self.state.join("maintain-cursor.json")
     }
 
+    /// The report of the last maintenance run. A scheduled run prints only a
+    /// summary, so the reason for a partial run survives only here.
+    pub fn maintain_last(&self) -> PathBuf {
+        self.state.join("maintain-last.json")
+    }
+
     /// The last reading that the desktop application showed.
     pub fn reading(&self) -> PathBuf {
         self.state.join("reading.json")
@@ -191,6 +197,9 @@ pub fn clear_pause(path: &Path) -> Result<(), String> {
 
 /// Schema tag of the bounded maintenance progress cursor.
 pub const MAINTAIN_CURSOR_SCHEMA: &str = "suds.maintain-cursor/v2";
+
+/// Schema tag of the record of the last maintenance run.
+pub const MAINTAIN_LAST_SCHEMA: &str = "suds.maintain-last/v1";
 
 /// Mode of a bounded maintenance pass recorded in the cursor so observation
 /// progress never causes subsequent reclamation runs to skip checkouts.

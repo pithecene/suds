@@ -7,8 +7,8 @@ Real Linux filesystems qualify the providers of
 [reconciled-measurement](reconciled-measurement.md), apart from its stack.
 The tasks follow the owner's engineering handoff "Reconciled storage
 measurement" of 30 November 2026, and its ticket names appear in
-parentheses. Each pull request keeps its checkpoint record as that plan's
-Evidence section states, under `records/evidence/linux-filesystem-lab/`.
+parentheses. Each task keeps its checkpoint record outside the repository, as that plan's
+Evidence section states.
 
 ## Gate
 

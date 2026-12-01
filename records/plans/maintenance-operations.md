@@ -8,8 +8,8 @@ starts, apart from the accounting redesign of
 [reconciled-measurement](reconciled-measurement.md). They land in the order
 that this plan lists, and they follow the owner's engineering handoff "Reconciled storage
 measurement" of 30 November 2026. Its ticket names appear in parentheses.
-Each pull request keeps its checkpoint record as that plan's Evidence section
-states, under `records/evidence/maintenance-operations/`.
+Each task keeps its checkpoint record outside the repository, as that plan's
+Evidence section states.
 
 ## Gate
 
@@ -28,4 +28,4 @@ no decision, since it changes no pressure policy, and it follows
   - Outcome: The plan of `suds schedule --install` on macOS lists a `launchctl enable` step for the agent, and `suds schedule --install --apply` runs it before `launchctl bootstrap`.
   - Scope: The launchd plan alone. The preview runs no scheduler command, and repeated installation stays idempotent. On Linux the plan already runs `systemctl --user enable --now`, so the systemd plan keeps its steps.
   - Acceptance: Tests drive a mocked `launchctl` and show that the preview runs no command and that the applied plan runs the enable step before the bootstrap. The journal records the step.
-  - Rationale: During the incident of 30 November 2026 launchd held the agent disabled, `launchctl bootstrap` refused it with error 5, and only a manual `launchctl enable` restored the schedule.
+  - Rationale: `launchctl bootstrap` refuses a disabled agent, and the installation plans no step that enables it, so only a person who runs `launchctl enable` restores the schedule.

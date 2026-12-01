@@ -317,9 +317,9 @@ struct LastMaintenance<'a> {
 }
 
 /// Records the outcome of one maintenance run in Suds' state. A scheduled run
-/// prints a summary that no one reads, so without this record the reason
-/// that a run ended partial is lost. A failure to record it leaves the run's
-/// own result and status as they are.
+/// prints a summary that no one reads, so without this record nothing keeps
+/// the reason that a run ended partial. A failure to record it changes
+/// neither the run's own result nor its status.
 fn record_last_maintenance(directories: &Directories, outcome: &Outcome) {
     let record = LastMaintenance {
         schema: MAINTAIN_LAST_SCHEMA,
@@ -331,7 +331,7 @@ fn record_last_maintenance(directories: &Directories, outcome: &Outcome) {
         .map_err(|err| err.to_string())
         .and_then(|text| state::write_staged(&path, &text).map_err(|err| err.to_string()));
     if let Err(err) = written {
-        // eprintln! panics on a closed stderr, and the warning must never replace the run's result.
+        // A closed stderr makes `eprintln!` panic, and the warning must never replace the run's result.
         let _ = writeln!(
             io::stderr(),
             "suds: could not record the maintenance run at {}: {err}",

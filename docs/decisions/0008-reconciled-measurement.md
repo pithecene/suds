@@ -124,23 +124,23 @@ resolved Suds state.
    restarts the recovery, and so does a boot, a sleep, or a clock change that
    breaks continuity. Unknown never maps to normal, and it implies nothing
    about safety.
-9. **The shared projection.** Readers that know only the base fields of
-   `suds.pressure/v1` keep their file: Suds writes it at its current path
-   while it holds the maintenance lock. Once the new writer is active, those base fields state an
-   admission projection: the most restrictive level on which a reader may
-   act. The projection is the reading's own level when the reading is
-   eligible by Pressure Compatibility. Otherwise it is `hard` with `complete`
-   false. Its evidence time then comes from the newest physical sample, or
-   from the publication when Suds holds no sample. Those cases are a stale, dirty, or
-   unknown reading, a first discovery at a physical `hard` before any unit
-   qualifies, another identity's writer at the same path, and an unavailable
-   identity of the host. Suds writes the restrictive projection before it
-   commits the generation that invalidates the previous evidence, so a crash
-   between the two leaves a projection that holds work. Each reader then fails
-   closed. A reader that applies STORAGE §5.1 holds work, and an older Suds
-   after a rollback starts from a held `hard`, which it leaves only through its
-   own recovery. Suds never removes the file, so no rollback starts from a
-   missing level.
+9. **Two publications.** Suds publishes the authoritative reading beneath
+   the host's part of the state directory, at a path named by the identity's
+   fingerprint, which covers the host, the account, the resolved state
+   directory, and the effective scope. A reader under this decision reads
+   only that path and checks the fingerprint inside it. Readers of the base
+   fields keep the file at the current path, which Suds writes under the
+   maintenance lock. Until activation, that file keeps today's meaning. Once
+   the new writer is active, it is permanently restrictive: `hard`,
+   `complete` false, and `lower_since` null, whatever the measurement. A
+   reader of the base fields after activation exists only through a
+   downgrade, and the file then holds its work under `storage.hard: wait`. An
+   older Suds after a rollback starts from a held `hard` with no recovery
+   under way, and it leaves `hard` only through its own recovery. Suds never
+   removes the file. Before a generation that invalidates evidence commits,
+   Suds makes the authoritative reading restrictive and durable, its parent
+   directory synced, so no crash or power loss leaves an eligible reading
+   beside an invalidating generation.
 10. **Suds' own readers.** `suds pressure` prints the last publication with its
     quality and both freshnesses. Both windows draw the shared model of
     decision 0005, which states unknown, partial, stale, and missing evidence
@@ -149,9 +149,9 @@ resolved Suds state.
     with its level and its time as written.
 11. **Migration.** A new state never imports the cursor's scalar total. An
     upgrade migrates by a fresh discovery and keeps the held level, marked
-    stale, until evidence qualifies. The new writer keeps the projection at
-    the current path by decision 9, so a rollback hands the older release a
-    level that the new contract allows, or a held `hard`. The older release ignores
+    stale, until evidence qualifies. The current file turns restrictive at
+    activation by decision 9, so a rollback hands the older release a held
+    `hard`. The older release ignores
     the inventory.
 12. **Authority.** No inventory, estimate, or notification authorizes a
     removal, and each removal keeps its verification at execution.
@@ -211,45 +211,44 @@ measurements stay outside the repository.
   **observation-coordination** establishes. On Linux it reads `/etc/machine-id`, and this
   decision is the explicit capability that authorizes that one read of a
   file's contents. When Suds cannot obtain the identifier, it shares no state
-  and writes the restrictive projection of decision 9.
+  and publishes no eligible reading.
 
 ### Pressure Compatibility
 
 On the owner's direction, Suds extends `suds.pressure/v1` additively, and
 Bosun's released reader ignores fields that it does not know.
 
-- **The added fields.** `semantics` names the contract that the other added
-  fields follow, and a writer under this decision sets it to `reconciled`.
-  `published_at` states when Suds produced the reading. `observed_at` then
-  states the time of the reading's oldest qualified evidence, which is the
-  measurement's freshness. `quality` states decision 7's quality,
-  `generation` the generation, and `host` and `scope` the identity of
-  decision 1. A reader applies the meanings of this section only when
-  `semantics` holds `reconciled` and the identity matches its own, and it
-  reads every other document as today.
-- **Eligibility.** A reading is eligible when its quality is complete, its
-  evidence is fresh, and its identity matches the reader's. A partial,
-  unknown, stale, or foreign reading is ineligible, and an ineligible reading
-  starts no governed work. This replaces the eligibility that Bosun's
+- **The added fields.** `semantics` holds `reconciled` in a reading under
+  this decision. `published_at` states when Suds produced the reading, and
+  `evidence_oldest_at` states the time of its oldest qualified evidence, or
+  holds null when no evidence qualifies. `evidence_max_age` states this
+  decision's maximum age, and `quality`, `generation`, and `identity` state
+  decision 7's quality, the generation, and the fingerprint of decision 1. In
+  the authoritative reading, `observed_at` repeats `published_at`, so no
+  field carries two meanings.
+- **Eligibility.** A reader treats an authoritative reading as eligible only
+  when its identity matches the reader's own, its quality is complete, and
+  `evidence_oldest_at` lies within the smaller of `evidence_max_age` and the
+  reader's own maximum age. A reading marked `reconciled` with a missing or
+  foreign identity is ineligible, never read as legacy. An ineligible reading
+  starts no governed work, which replaces the eligibility that Bosun's
   STORAGE §5.1 grants every partial reading today. What a reader does with an
   eligible reading at `hard` stays Bosun's choice, such as its setting
   `storage.hard`.
-- **Upgrade sequence.** First, a Bosun release whose reader applies this
-  eligibility reaches every consumer on the host. Second, a Suds release
-  writes the added fields without `semantics`, while it keeps today's
-  meaning of each base field. Third, the task **consumers** verifies each
-  consumer's release on the host. Only then does Suds set `semantics` and
-  write the admission projection of decision 9. A fixture runs the sequence
-  with the pinned Bosun release, a compatible one, and a rollback at each
-  step. The fixture also covers a pass whose first slice is old at the
-  second step.
-- **A reader older than STORAGE §5.1.** Such a reader, like Bosun 0.33.0,
-  admits work on a stale reading below `hard` whatever the writer does, today
-  as after this decision. The projection of decision 9 holds it while Suds
-  runs, and the task **consumers** makes a reader that applies §5.1 the
-  floor for each consumer. Once Suds stops writing, a reading that was
-  eligible ages, and such a reader can still admit work on it. This decision
-  leaves that limit as it stands today.
+- **Upgrade sequence.** First, a Bosun release whose reader reads the
+  authoritative path with this eligibility reaches every consumer on the
+  host. Second, a Suds release writes the authoritative reading beside the
+  current file, which keeps today's meaning with the added fields. Third,
+  the task **consumers** verifies each consumer's release on the host. Only
+  then does Suds activate and make the current file restrictive. A fixture
+  runs the sequence with the pinned Bosun release, a compatible one, and a
+  rollback at each step, under `storage.hard` set to `wait` and to `proceed`.
+- **Limits.** Before activation, the current file carries today's meaning
+  and today's limits, a stale total included. After activation, a downgraded
+  reader under `storage.hard: proceed` starts work as it would at any `hard`,
+  since the owner chose that setting for its repository. A reader older than
+  STORAGE §5.1 admits work on a stale reading below `hard` today, and the
+  restrictive file holds it once Suds activates.
 
 ## Alternatives
 

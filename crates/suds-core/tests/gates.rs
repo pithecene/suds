@@ -249,7 +249,7 @@ fn reclaim_planning_bounds_git_subprocesses_by_scope() {
         !derived_plan.candidates.is_empty(),
         "expected build-state candidates"
     );
-    // Exact measured ceilings on small profile (12 checkouts, 27 candidates): 15 derived, 78 released, 84 for every
+    // Exact measured ceilings on small profile (12 checkouts, 27 candidates): 15 derived, 78 released, 78 for every
     // reason.
     assert!(
         derived_launches <= 15,
@@ -260,8 +260,8 @@ fn reclaim_planning_bounds_git_subprocesses_by_scope() {
         "released-checkout planning spawned {released_launches} Git processes (ceiling 78)"
     );
     assert!(
-        every_launches <= 84,
-        "planning for every reason spawned {every_launches} Git processes (ceiling 84)"
+        every_launches <= 78,
+        "planning for every reason spawned {every_launches} Git processes (ceiling 78)"
     );
 }
 

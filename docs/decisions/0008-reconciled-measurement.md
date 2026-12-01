@@ -150,9 +150,10 @@ resolved Suds state.
      unsupported, so a host leaves activation before any reader below the
      floor runs there, as C5 requires in reverse. The guarantees of a
      rollback hold only for readers that enforce STORAGE §5.1. An older
-     reader, such as Bosun 0.33.0, admits work on a stale reading below
-     `hard` whatever Suds publishes, today as after this decision, so these
-     invariants exclude it.
+     reader, such as Bosun 0.33.0, can admit work on a stale reading below
+     `hard`, for example when it holds no earlier `hard`, whatever Suds
+     publishes, today as after this decision. These invariants therefore
+     exclude it.
    The plan's task **consumers** designs the protocol that keeps them: the
    paths, the activation gate, the handoff at a rollback, the states on the
    wire, and the durability of each file. It proves each invariant against a

@@ -35,6 +35,12 @@ for it.
   - Scope: The planner's report and its JSON. A kept candidate still records its first reason in `kept`, and a new list names every reason that holds. No rule of removal changes.
   - Acceptance: Tests cover a candidate that a claim alone keeps, one that a claim and a running process both keep, and one that a claim and recent changes both keep. Each lists exactly the reasons that hold.
   - Rationale: A registered claim stops the plan's checks at the claim, so no report tells idle build output from build output in use.
+- [ ] **kept-reasons-accounting**: Reasons beside a failed survey of a checkout
+  - After: kept-reasons
+  - Outcome: A plan that names every reason also names the reasons that a checkout's accounting and its recency would find when the survey of that checkout fails on a structural condition.
+  - Scope: The every-reason judgment of a linked checkout and of a landed checkout. A judgment of the first reason stays as it is, and no rule of removal changes.
+  - Acceptance: Tests cover a checkout that holds both a nested repository and an ignored file that its head does not account for, and a landed checkout whose survey fails on an untracked file that changed within the idle time. Each lists both reasons.
+  - Rationale: The review of kept-reasons found these omissions: "A released checkout can contain both an ignored nested repository and an unrelated ignored `.env`. The traversal sees both, but this return reports `HoldsCheckout` and never checks whether the head accounts for `.env`." And: "a newly created untracked file makes the survey return `UnaccountedContent`. This return discards the completed traversal's timestamp". Accounting entries beside a blocked subtree needs the survey to separate what it observed safely from what it could not reach.
 - [ ] **lifecycle-contract**: Decision on the storage lifecycle (SL-01)
   - After: kept-reasons
   - Outcome: A decision in `docs/decisions/` states three separate conditions: whether an execution still owns a checkout, whether a claimant still needs its build state, and whether the checkout's work landed.

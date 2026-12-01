@@ -86,9 +86,10 @@ jobs:
     with:
       cold: true
 
+  # The archives build beside CI, as the release builds them.
   archives:
     name: 📦 Archive (${{ matrix.platform }})
-    needs: [release_check, verify]
+    needs: [release_check]
     strategy:
       fail-fast: false
       matrix:

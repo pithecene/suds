@@ -9,7 +9,7 @@ depends on this one.
 ## Commits
 
 - Base: c59c6d6, the merge of #185.
-- Checked: 2d05e0a, which holds every code change of the task.
+- Checked: 4f8fd7e, which holds every code change of the task.
 
 ## Scope
 
@@ -48,6 +48,7 @@ Each command ran in the worktree of the task on 1 December 2026.
 | Command | Exit status |
 | :--- | :--- |
 | `cargo test --locked -p suds-core --lib maintain::tests` | 0, with 2 tests passing |
+| `cargo test --locked -p suds-core --lib helper::tests` | 0, with 2 tests passing |
 | `cargo test --locked -p suds-core --test maintain --test bounded_helpers -p suds --test maintain` | 0, with 23, 20, and 6 tests passing |
 | `task check`, through `bosun load admit` | 0, with 33 test binaries passing |
 | `bosun check` | 0 |
@@ -82,7 +83,8 @@ P3 finding. d461a62 fixes them by giving the helpers the tracker. The fourth, on
 20df9b0, reported five P2 findings on how the helpers note their stops and one
 P3 finding. 1d263ba notes each stop at the check that acts on it. The fifth, on 9c31b35,
 reported three P2 findings and one P3 finding. 2d05e0a fixes the stopped slot and
-the startup signal of the cancellation test. A sixth review covers that commit
+the startup signal of the cancellation test. The sixth, on c3e1333, asked for a
+unit test of that guard, which 4f8fd7e adds. A seventh review covers that commit
 and this record.
 
 ## Rollback

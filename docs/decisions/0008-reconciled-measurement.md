@@ -1,8 +1,8 @@
 # 0008 Reconciled Measurement
 
-Status: Proposed (2026-12-01). The owner decides each question of Open Decisions,
-and an independent review of this design, or the owner's waiver of one, comes
-before any task that changes production code. This decision changes no
+Status: Proposed (2026-12-01). The owner approves or rejects the decision as
+a whole, and an independent review of this design, or the owner's waiver of
+one, comes before any task that changes production code. This decision changes no
 contract of Bosun.
 
 ## Context
@@ -173,24 +173,61 @@ internal to Suds.
 | I13 Authority | Holds: each removal verifies at execution | Relies on it: no reading authorizes Bosun to remove |
 | I14 Portability | Partly: APFS and Linux providers differ in their limits, and the reading states none | Internal |
 
-## Open Decisions
+## Settled Values
 
-The baseline's measurements, which stay outside the repository, inform the
-numeric ones. The owner already gave a direction for Bosun: a workstation
-starts no governed work on a stale, missing, invalid, or unavailable reading.
-Bosun's CONFIG §21 today scopes enforcement to a repository's `storage`
-section. The owner directed an explicit policy for each runner, never the
-variable `CI`, as a future change of Bosun.
+The owner approves or rejects this decision as a whole. Each value comes
+from a default that the code already holds or from the baseline, whose
+measurements stay outside the repository.
 
-| Question | Options | Decides |
-| :--- | :--- | :--- |
-| The maximum age of a qualified observation | One scheduler interval and a full pass, or a fixed bound that the consumer states, or a bound per unit class | The owner |
-| The recovery gap | Keep 300 seconds, or derive it from the time of a full pass | The owner |
-| An estimated provider at `hard` | It may raise `hard`, or it raises only `soft` until an exact provider confirms | The owner |
-| The store's form within the atomic generation | Staged files for each unit and generation, or one staged file for each generation | The owner, in the task **inventory** |
-| The resource envelope | Keep 300 seconds, 5,000,000 entries, and 256 helper launches per run, or set new bounds from the baseline | The owner |
-| The host's identity in a shared home | The host's name, or an identifier that Suds records once for each host | The owner |
-| How Bosun reads the quality and the measurement's freshness | Added fields in `suds.pressure/v1`, which Bosun's released reader ignores, or a new version, which makes every released Bosun wait until its pin moves. Suds recommends the added fields | The owner |
+- **Maximum age of qualified evidence: 2,100 seconds.** That is the default
+  interval of `suds schedule`, 30 minutes, plus one run's deadline of 300
+  seconds, so evidence turns stale when one scheduled run fails to refresh
+  it.
+- **Recovery gap: 300 seconds**, the current transition period and the
+  default `storage.max_age` of Bosun's reader.
+- **Estimated providers.** A provider may raise `hard` only when its method
+  yields a lower bound of the allocation. A provider that can overcount,
+  such as one that charges a partly diverged clone group in full, raises at
+  most `soft` until an exact provider confirms. A fresh physical sample
+  raises `hard` on its own.
+- **The store's form: one staged file for each generation**, written through
+  the existing staged-file pattern and renamed into place, so a generation
+  commits by one rename. The task **inventory** measures its size and sets
+  its limit.
+- **Resource envelope: 300 seconds, 5,000,000 entries, and 256 helper
+  launches per run**, the current budget. The baseline's pass of a real
+  workspace completed within it, and the inventory's refresh keeps each run
+  inside it.
+- **The host's identity: the platform's machine identifier**, `/etc/machine-id`
+  on Linux and the hardware UUID on macOS, never the host's name, which two
+  hosts can share. The task **observation-coordination** verifies that each
+  platform offers it through a safe interface.
+
+### Pressure Compatibility
+
+On the owner's direction, Suds extends `suds.pressure/v1` additively, and
+Bosun's released reader ignores fields that it does not know.
+
+- **Two timestamps.** `observed_at` states the time of the reading's oldest
+  qualified evidence, which is the measurement's freshness. The added field
+  `published_at` states when Suds produced the reading. The added fields
+  `quality` and `generation` state decision 7's quality and the generation.
+- **Admission.** A reading admits governed work only when its quality is
+  complete and its evidence is fresh. A partial, unknown, or stale reading
+  admits none, and a `hard` reading holds work whatever its quality. This
+  replaces the eligibility that Bosun's STORAGE §5.1 grants every partial
+  reading today.
+- **Invalidation.** Decision 9 replaces the previous reading as soon as its
+  evidence turns invalid, so no reading within its age outlives its
+  evidence. Withholding a new publication alone never suffices.
+- **Upgrade sequence.** First, a Bosun release whose reader applies this
+  admission rule reaches every consumer on the host. Second, a Suds release
+  writes the added fields while it keeps the current meaning of
+  `observed_at`. Third, the task **consumers** verifies each consumer's
+  release on the host. Only then does Suds enable the new meaning of
+  `observed_at` and the invalidation of decision 9. A fixture runs this
+  sequence with the pinned Bosun release, a compatible one, and a rollback
+  at each step.
 
 ## Alternatives
 

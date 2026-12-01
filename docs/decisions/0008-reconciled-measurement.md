@@ -48,11 +48,13 @@ resolved Suds state.
 1. **The identity of a measurement state.** Suds keeps one authoritative
    measurement state for each identity, which combines the host, the
    account, the resolved state directory, and the effective scope. The
-   effective scope holds the roots, each store's resolved path, the
-   identities of the mounts and subvolumes, and the provider with its
-   accounting version. Two runs whose environments resolve a store to
-   different paths therefore hold different states, and so do two sessions
-   whose state directories differ. Each host writes only beneath its own
+   effective scope holds the roots, the location of each store that the
+   settings or the environment name, the identities of the mounts and
+   subvolumes, and the provider with its accounting version. A store that
+   discovery finds inside a root, such as a machine, joins the scope as a
+   member and changes no identity. Two runs whose environments resolve a
+   named store to different paths therefore hold different states, and so do
+   two sessions whose state directories differ. Each host writes only beneath its own
    part of the state directory, so hosts that share a home never overwrite
    each other's state. The inventory and the coordinator of observations use
    this one state and its one persistence boundary, and neither designs a
@@ -86,40 +88,53 @@ resolved Suds state.
    stay distinct from absence and from each other. The report and the
    persisted unit both keep that distinction, and none of them reads as zero.
 6. **One generation commits together.** A generation commits the unit facts,
-   the membership, and the pending work in one atomic step. Suds publishes a
+   the membership, the pending work, and the inputs of the pressure decision
+   in one atomic step. Those inputs are each volume's physical sample with
+   its time, the ceiling that applied, and the held level with its recovery
+   state. Suds publishes a
    reading only from a committed generation, after its commit. A crash before
    the commit leaves the previous generation, and a crash after it derives
    the reading again from that generation, never from a replayed delta.
 7. **Quality and freshness.** A reading's quality is exactly one of three.
-   It is unknown while discovery of the scope stays incomplete or no unit
-   holds qualified evidence. It is partial when discovery completed and some
-   unit lacks a qualified observation, a dirty unit included. It is complete
-   when discovery completed and every unit holds one, and a scope that
-   discovery proved empty is complete at zero. Freshness is separate from
-   quality. The freshness of a publication states when Suds produced the
-   reading. The freshness of its measurement states the age of its oldest
-   qualified observation, and a reading whose measurement exceeds the maximum
-   age is stale whatever its quality.
+   It is unknown while discovery of the scope stays incomplete, or when no
+   unit holds a qualified observation. It is partial when discovery completed
+   and at least one unit holds a qualified observation while at least one
+   other lacks one, a dirty unit included. It is complete when discovery
+   completed and every unit holds one. A scope that discovery proved empty is
+   complete at zero, and the time of that proof serves as its evidence.
+   Freshness is separate from quality. The freshness of a publication states
+   when Suds produced the reading. The freshness of its measurement states the
+   age of its oldest qualified evidence, a unit's observation or a proof of an
+   empty scope. A reading whose measurement exceeds the maximum age is stale
+   whatever its quality.
 8. **Transitions.** The thresholds stay at 80 and 95 percent. Fresh qualified
    arena evidence, or a fresh physical reading of a volume, raises the level
-   immediately. A fall needs both signals for every relevant volume: complete
-   and fresh arena evidence below the held level, and present physical figures
-   below it. A missing physical figure blocks a fall and raises no level. The
-   fall needs two distinct readings across the recovery gap: two generations,
+   immediately. A fall needs both signals at each of its readings: complete
+   and fresh arena evidence below the held level, and a valid, fresh physical
+   sample below it for every relevant volume. A missing or expired physical
+   sample blocks a fall and raises no level. The fall needs two distinct
+   readings across the recovery gap: two generations,
    where the later one's newest observation follows the earlier one's
    publication. Republishing one generation therefore counts once. A
    disqualifying gap, a regression, a change of scope or ceiling, or contrary
    evidence between them restarts the recovery, and so does a boot, a sleep,
    or a clock change that breaks continuity. Unknown never maps to normal,
    and it implies nothing about safety.
-9. **Older readers.** Suds keeps writing `suds.pressure/v1` for older
-   readers. Its `observed_at` then states the time of the reading's oldest
-   qualified observation, not its publication, so an older reader's check of
-   age judges the measurement's freshness. Suds writes no `suds.pressure/v1`
-   reading whose evidence is stale or unknown. The last one stands, and an
-   older reader sees it age into staleness. The new writer stays disabled
-   until a compatible Bosun reader merges, as the plan's task **consumers**
-   requires.
+9. **Older readers.** Suds keeps writing `suds.pressure/v1` at its current
+   path for older readers, under the maintenance lock. Its `observed_at` then
+   states the time of the reading's oldest qualified evidence, not its
+   publication, so an older reader's check of age judges the measurement's
+   freshness. When evidence turns stale, dirty, or unknown, Suds replaces that
+   reading immediately, before the previous one could expire. A fresh physical
+   sample at `hard` becomes a partial reading at `hard`, and otherwise Suds
+   removes the reading, so an older reader finds it missing. The new writer
+   needs readers that start no work on a stale or missing reading, which
+   Bosun's STORAGE §5.1 requires and Bosun #1092 implements. An earlier Bosun
+   admits work on a stale reading below `hard`, so the new writer stays
+   disabled on a host until every consumer there runs a compatible reader,
+   as the plan's task **consumers** requires. Hosts that share a home share
+   that path, so an older reader on such a host has no safe reading, and the
+   writer refuses to enable there until each reader uses the new fields.
 10. **Suds' own readers.** `suds pressure` prints the last publication with its
     quality and both freshnesses. Both windows draw the shared model of
     decision 0005, which states unknown, partial, stale, and missing evidence
@@ -128,8 +143,10 @@ resolved Suds state.
     with its level and its time as written.
 11. **Migration.** A new state never imports the cursor's scalar total. An
     upgrade migrates by a fresh discovery and keeps the held level, marked
-    stale, until evidence qualifies. A rollback leaves the state that the
-    older release reads, and that release ignores the inventory.
+    stale, until evidence qualifies. The new writer keeps the reading at the
+    current path true by decision 9, so a rollback hands the older release a
+    reading that the new contract allows, or none. The older release ignores
+    the inventory.
 12. **Authority.** No inventory, estimate, or notification authorizes a
     removal, and each removal keeps its verification at execution.
 
@@ -149,7 +166,7 @@ internal to Suds.
 | I06 Freshness | Fails: `observed_at` is the last slice's time | Relies on it: §5.1 judges age by `observed_at` alone |
 | I07 Durability | Partly: the cursor and the reading persist apart, and the reading publishes before the cursor | Internal |
 | I08 Scope integrity | Partly: the scan checks each path's own entry with `symlink_metadata`, but resolves no path relative to a descriptor and verifies no completed path at commit | Relies on the state's identity: §5.1 shares one request per resolved state |
-| I09 Errors | Partly: a run's report keeps each traversal error, but the cursor keeps only a boolean, and the usage omits absent and unreadable stores | Internal |
+| I09 Errors | Partly: a run's report counts every traversal error but keeps the path and reason of only the first ten, the cursor keeps only a boolean, and the usage omits absent and unreadable stores | Internal |
 | I10 Bounded work | Partly: entries, time, and helpers stay bounded and reported, but Linux extent pages and the cursor's serialization check no budget | Internal |
 | I11 Progress | Partly: the bound for each directory defers an oversized one and counts it, but an unfinished checkout returns to the queue by its path, so a later slice measures its start again | Internal |
 | I12 Pressure | Partly: an incomplete reading never lowers the level, but a complete reading can rest on old evidence, and a missing physical figure counts as normal | Relies on it: §5.1 accepts partial readings because none lowers a level |
@@ -173,7 +190,7 @@ variable `CI`, as a future change of Bosun.
 | The store's form within the atomic generation | Staged files for each unit and generation, or one staged file for each generation | The owner, in the task **inventory** |
 | The resource envelope | Keep 300 seconds, 5,000,000 entries, and 256 helper launches per run, or set new bounds from the baseline | The owner |
 | The host's identity in a shared home | The host's name, or an identifier that Suds records once for each host | The owner |
-| How Bosun reads the quality and the measurement's freshness | A new version of the pressure document, or added fields in `suds.pressure/v1` | The owner, with Bosun's session |
+| How Bosun reads the quality and the measurement's freshness | Added fields in `suds.pressure/v1`, which Bosun's released reader ignores, or a new version, which makes every released Bosun wait until its pin moves | The owner, with Bosun's session |
 
 ## Alternatives
 

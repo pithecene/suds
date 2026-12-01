@@ -1439,12 +1439,30 @@ fn a_helper_notes_the_operation_stop_that_refused_it_and_no_other_refusal() {
         Some(suds_core::budget::StopCause::Cancelled)
     );
 
-    // A cancellation that arrives once the helper runs stops it and notes itself.
+    // A cancellation that arrives once the helper runs stops it and notes itself. The child marks a file once it runs,
+    // and the test waits a bounded time for that mark.
+    let marks = TempDir::new().unwrap();
+    let ready = marks.path().join("ready");
+    let announced = HelperSpec {
+        operation: "announced-sleep".to_owned(),
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            OsString::from("-c"),
+            OsString::from("touch \"$0\" && exec sleep 5"),
+            ready.clone().into_os_string(),
+        ],
+        ..echo.clone()
+    };
     let (tracker, runner) = tracked(Budget::default(), HelperPolicy::default());
     std::thread::scope(|scope| {
-        let running = scope.spawn(|| runner.run(sleep.clone()));
-        while runner.in_flight() == 0 {
-            std::thread::yield_now();
+        let running = scope.spawn(|| runner.run(announced));
+        let waited = Instant::now();
+        while !ready.exists() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5) && !running.is_finished(),
+                "the helper never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
         tracker.cancel_flag().store(true, Ordering::Release);
         assert!(matches!(
@@ -1471,10 +1489,11 @@ fn a_helper_notes_the_operation_stop_that_refused_it_and_no_other_refusal() {
         Some(suds_core::budget::StopCause::Deadline)
     );
 
-    // The operation's deadline that passes while the helper runs stops it and notes itself.
+    // The operation's deadline that passes while the helper runs stops it and notes itself. Two seconds leave the call
+    // time to start before the deadline.
     let (tracker, runner) = tracked(
         Budget {
-            deadline: Some(Instant::now() + Duration::from_millis(300)),
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
             ..Budget::default()
         },
         HelperPolicy::default(),

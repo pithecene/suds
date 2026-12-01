@@ -301,9 +301,13 @@ impl StopNotes {
     }
 }
 
-/// Notes a cancellation of the operation. The runner also stops a slot on a call's own timeout, which no operation
-/// stop caused.
-fn note_operation_cancel(shared_cancel: &AtomicBool, notes: &StopNotes) {
+/// Notes a cancellation of the operation that stops this worker. A slot that the runner already stopped, on a call's
+/// own timeout or on a stop that it noted itself, owes the operation no cause, although the operation's flag may rise
+/// while the worker drains.
+fn note_operation_cancel(slot_cancel: &AtomicBool, shared_cancel: &AtomicBool, notes: &StopNotes) {
+    if slot_cancel.load(Ordering::Acquire) {
+        return;
+    }
     if shared_cancel.load(Ordering::Acquire) || is_globally_cancelled() {
         notes.cancelled();
     }
@@ -655,7 +659,7 @@ fn run_worker(
         || shared_cancel.load(Ordering::Acquire)
         || is_globally_cancelled()
     {
-        note_operation_cancel(shared_cancel, notes);
+        note_operation_cancel(slot_cancel, shared_cancel, notes);
         terminate_group(&mut child);
         return Err(HelperError::Cancelled {
             operation: spec.operation,
@@ -708,7 +712,7 @@ fn run_worker(
             || shared_cancel.load(Ordering::Acquire)
             || is_globally_cancelled()
         {
-            note_operation_cancel(shared_cancel, notes);
+            note_operation_cancel(slot_cancel, shared_cancel, notes);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::Cancelled {

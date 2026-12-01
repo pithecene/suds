@@ -668,6 +668,22 @@ impl Judge<'_> {
             reasons.note(Some(Kept::Unverified), evidence);
             return;
         }
+        self.landed_contents(path, commit, reasons, evidence);
+        // Git's report of changes reads neither the head, the remote, nor the
+        // survey, so it answers beside each of their failures.
+        reasons.check(evidence, |evidence| self.clean_for_removal(path, evidence));
+    }
+
+    /// The checks of a landed checkout's head and contents. Each one reads a
+    /// fact that the check before it established, so they stop at the first
+    /// reason, and a survey that succeeds dates the checkout's newest entry.
+    fn landed_contents(
+        &self,
+        path: &Path,
+        commit: &str,
+        reasons: &mut Reasons,
+        evidence: &mut Vec<String>,
+    ) {
         let head = match self.git.head(path) {
             Ok(head) => head,
             Err(reason) => {
@@ -691,9 +707,6 @@ impl Judge<'_> {
             Ok(contents) => contents,
             Err(problems) => {
                 note_problems(problems, reasons, evidence);
-                // Git's report of changes needs no survey. A failed survey
-                // dates no entry, so the recency stays unjudged.
-                reasons.check(evidence, |evidence| self.clean_for_removal(path, evidence));
                 return;
             }
         };
@@ -701,7 +714,6 @@ impl Judge<'_> {
         reasons.check(evidence, |evidence| {
             self.recent(contents.measure.newest_modified.as_deref(), evidence)
         });
-        reasons.check(evidence, |evidence| self.clean_for_removal(path, evidence));
     }
 
     /// Keeps a landed checkout that holds a changed, staged, or untracked
@@ -931,30 +943,32 @@ impl Judge<'_> {
         evidence: &mut Vec<String>,
     ) -> bool {
         // The registration that a judgment of the first reason names comes
-        // first in both judgments, so both state the same first fact.
-        let first = if build_state {
-            registry::unreleased_holder(standings, checkout, git_revision)
-        } else {
-            registry::holder(standings, checkout).map(|(held, standing)| (held, standing, Ok(())))
-        };
-        let first_held = first.as_ref().map(|(held, _, _)| *held);
-        let mut holders: Vec<(&Path, &registry::Standing, Result<(), String>)> =
-            first.into_iter().collect();
-        if reasons.every {
-            let others = if build_state {
-                registry::unreleased_holders(standings, checkout, git_revision)
-            } else {
-                registry::covering(standings, checkout)
+        // first in both judgments, so both state the same first fact. For
+        // build state, the list of every holder starts with that one, and
+        // each covering `.git` entry is read once.
+        let holders: Vec<(&Path, &registry::Standing, Result<(), String>)> =
+            match (build_state, reasons.every) {
+                (true, true) => registry::unreleased_holders(standings, checkout, git_revision),
+                (true, false) => registry::unreleased_holder(standings, checkout, git_revision)
                     .into_iter()
-                    .map(|(held, standing)| (held, standing, Ok(())))
-                    .collect()
+                    .collect(),
+                (false, every) => {
+                    let first = registry::holder(standings, checkout);
+                    let first_held = first.map(|(held, _)| held);
+                    let mut holders: Vec<_> = first
+                        .into_iter()
+                        .map(|(held, standing)| (held, standing, Ok(())))
+                        .collect();
+                    if every {
+                        let others = registry::covering(standings, checkout)
+                            .into_iter()
+                            .filter(|(held, _)| Some(*held) != first_held)
+                            .map(|(held, standing)| (held, standing, Ok(())));
+                        holders.extend(others);
+                    }
+                    holders
+                }
             };
-            holders.extend(
-                others
-                    .into_iter()
-                    .filter(|(held, _, _)| Some(*held) != first_held),
-            );
-        }
         let mut registered_itself = false;
         for (held, standing, read) in &holders {
             if reasons.settled() {

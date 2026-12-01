@@ -47,9 +47,22 @@ pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Account
             entries.push((path.to_path_buf(), kind));
         });
     let mut problems = Vec::new();
-    // Each entry that the traversal could not read stays in the result.
+    // Each entry that the traversal could not read stays in the result. The
+    // traversal keeps a sample of their paths and counts the rest.
     for error in scan.errors() {
         problems.push(unreadable(&error.path, &error.message));
+    }
+    let unnamed = scan
+        .error_count()
+        .saturating_sub(scan.errors().len() as u64);
+    if unnamed > 0 {
+        problems.push((
+            Kept::Unverified,
+            format!(
+                "Suds could not read {unnamed} further entries beneath {}",
+                checkout.display()
+            ),
+        ));
     }
     if let Some(path) = scan.first_mount() {
         problems.push(mount(path));
@@ -112,7 +125,7 @@ pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Account
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::Command;
 
     use super::survey;
@@ -135,6 +148,11 @@ mod tests {
         let locked = [checkout.join("locked-a"), checkout.join("locked-b")];
         for directory in &locked {
             fs::create_dir(directory).unwrap();
+            // The superuser reads every directory, so the test holds only for
+            // an ordinary user.
+            if fs::symlink_metadata(directory).unwrap().uid() == 0 {
+                return;
+            }
             fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).unwrap();
         }
         let problems = survey(&Git::default(), &checkout, "HEAD").err();

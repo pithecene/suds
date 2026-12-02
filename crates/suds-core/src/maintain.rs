@@ -71,6 +71,13 @@ pub struct MaintenanceReport {
     pub filesystem_available_after_bytes: Option<u64>,
     pub reclaim: Option<ReclaimReport>,
     pub stores: Option<StoresReport>,
+    /// Why this run trimmed no store, when it did not reach the stores. A trim from an earlier run then stays that
+    /// run's outcome, not this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stores_skipped: Option<String>,
+    /// Each store that a pass without its stores phase measured, in this slice or an earlier one, with its deficit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscheduled_stores: Vec<stores::StoreOutcome>,
     /// Each condition that left the run short, in the order of its phases. Each one states a fact and no cause beyond
     /// it.
     pub incomplete: Vec<IncompleteReason>,
@@ -407,6 +414,106 @@ pub fn maintain_observe_with_budget(
         true,
         MaintainHooks::default(),
     )
+}
+
+/// Why a pass whose scan takes more than one slice trims no store.
+const SLICED_PASS: &str = "the scan of this pass took more than one slice, so it trimmed no store";
+
+/// Records in `report` why this run trimmed no store, and the outcome of each store that the pass measured.
+fn report_skipped_stores(
+    report: &mut MaintenanceReport,
+    reason: &str,
+    prior: &[state::StoreMeasure],
+    scan: &DevelopmentScan,
+    completed_stores: &HashSet<String>,
+    settings: &Settings,
+) {
+    let mut budgets = Budgets::default();
+    for (id, bytes) in &settings.budgets {
+        budgets.set(id, *bytes);
+    }
+    report.unscheduled_stores =
+        unscheduled_outcomes(prior, scan, completed_stores, &budgets, reason);
+    report.stores_skipped = Some(reason.to_owned());
+}
+
+/// The measures of the stores that the pass completed: each earlier slice's, with this slice's in place of any
+/// that it measured again.
+fn store_measures_after(
+    prior: &[state::StoreMeasure],
+    scan: &DevelopmentScan,
+    completed_stores: &HashSet<String>,
+    now: i64,
+) -> Vec<state::StoreMeasure> {
+    let mut measures: Vec<state::StoreMeasure> = prior.to_vec();
+    for store in scan
+        .stores
+        .iter()
+        .filter(|store| completed_stores.contains(&store.id))
+    {
+        measures.retain(|measure| measure.id != store.id);
+        measures.push(state::StoreMeasure {
+            id: store.id.clone(),
+            allocated_bytes: store.measure.allocated_bytes,
+            measured_at: timestamp::format_utc(now),
+        });
+    }
+    measures.sort_by(|a, b| a.id.cmp(&b.id));
+    measures
+}
+
+/// The outcome of each store that a pass without its stores phase knows: this slice's measure, or an earlier
+/// slice's with its time. The reason states why no trim ran, so no earlier run's trim reads as this pass's.
+fn unscheduled_outcomes(
+    prior: &[state::StoreMeasure],
+    scan: &DevelopmentScan,
+    completed_stores: &HashSet<String>,
+    budgets: &Budgets,
+    reason: &str,
+) -> Vec<stores::StoreOutcome> {
+    let mut known: Vec<(String, u64, Option<String>)> = prior
+        .iter()
+        .map(|measure| {
+            (
+                measure.id.clone(),
+                measure.allocated_bytes,
+                Some(measure.measured_at.clone()),
+            )
+        })
+        .collect();
+    for store in scan
+        .stores
+        .iter()
+        .filter(|store| completed_stores.contains(&store.id))
+    {
+        known.retain(|(id, _, _)| *id != store.id);
+        known.push((store.id.clone(), store.measure.allocated_bytes, None));
+    }
+    known.sort_by(|a, b| a.0.cmp(&b.0));
+    known
+        .into_iter()
+        .map(|(id, bytes, measured_at)| {
+            let budget_bytes = budgets.of(&id);
+            let deficit_bytes = budget_bytes
+                .filter(|budget| bytes > *budget)
+                .map(|budget| bytes - budget);
+            let reason = match measured_at {
+                Some(at) => format!("{reason}, and an earlier slice measured the store at {at}"),
+                None => reason.to_owned(),
+            };
+            stores::StoreOutcome {
+                store: id,
+                state: stores::TrimState::NotScheduled,
+                reason: Some(reason),
+                measured_bytes: Some(bytes),
+                after_bytes: None,
+                budget_bytes,
+                deficit_bytes,
+                largest: Vec::new(),
+                largest_complete: None,
+            }
+        })
+        .collect()
 }
 
 fn store_counted_in_completed(
@@ -803,6 +910,10 @@ fn maintain_locked(
     let prior_dedup = existing_cursor
         .as_ref()
         .map(|cursor| dedup_from_cursor(&cursor.dedup));
+    let prior_store_measures: Vec<state::StoreMeasure> = existing_cursor
+        .as_ref()
+        .map(|cursor| cursor.store_measures.clone())
+        .unwrap_or_default();
     let seed_pending: Vec<PathBuf> = existing_cursor
         .map(|cursor| cursor.pending_checkouts)
         .unwrap_or_default();
@@ -973,6 +1084,12 @@ fn maintain_locked(
                     measurement_invalidated: prior_invalidated || invalidated_now,
                     dedup: dedup_to_cursor(&committed_dedup),
                     updated_at: timestamp::format_utc(initial_now),
+                    store_measures: store_measures_after(
+                        &prior_store_measures,
+                        &scan,
+                        &completed_store_set,
+                        initial_now,
+                    ),
                 },
             )?;
         }
@@ -1036,6 +1153,8 @@ fn maintain_locked(
         filesystem_available_after_bytes: available_before,
         reclaim: None,
         stores: None,
+        stores_skipped: None,
+        unscheduled_stores: Vec::new(),
         incomplete: Vec::new(),
         budget: BudgetUse::of(&tracker, HelperUse::default()),
         record_failure: None,
@@ -1048,6 +1167,19 @@ fn maintain_locked(
             false,
             slice_incomplete,
         )?;
+        let reason = if observe_only {
+            "this run observes only"
+        } else {
+            "the settings hold no standing approval"
+        };
+        report_skipped_stores(
+            &mut report,
+            reason,
+            &prior_store_measures,
+            &scan,
+            &completed_store_set,
+            settings,
+        );
         conclude(
             &mut report,
             &facts,
@@ -1077,6 +1209,14 @@ fn maintain_locked(
             false,
             slice_incomplete,
         )?;
+        report_skipped_stores(
+            &mut report,
+            SLICED_PASS,
+            &prior_store_measures,
+            &scan,
+            &completed_store_set,
+            settings,
+        );
         conclude(
             &mut report,
             &facts,
@@ -1174,7 +1314,23 @@ fn maintain_locked(
     // Automatic maintenance skips unbounded external store adapters (such as
     // `docker system df` and blocking CLI trims) and runs only in-process
     // eviction on a complete initial pass with remaining budget.
-    if single_pass_complete && !facts.deny(&tracker, Phase::Stores) {
+    let stores_allowed = single_pass_complete && !facts.deny(&tracker, Phase::Stores);
+    if !stores_allowed {
+        let reason = if single_pass_complete {
+            "the run's budget stopped before the stores"
+        } else {
+            SLICED_PASS
+        };
+        report_skipped_stores(
+            &mut report,
+            reason,
+            &prior_store_measures,
+            &scan,
+            &completed_store_set,
+            settings,
+        );
+    }
+    if stores_allowed {
         let mut budgets = Budgets::default();
         for (id, bytes) in &settings.budgets {
             budgets.set(id, *bytes);
@@ -1338,6 +1494,8 @@ mod tests {
             filesystem_available_after_bytes: None,
             reclaim: None,
             stores: None,
+            stores_skipped: None,
+            unscheduled_stores: Vec::new(),
             incomplete: Vec::new(),
             budget: BudgetUse::of(tracker, HelperUse::default()),
             record_failure: None,

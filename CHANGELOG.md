@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A run states what became of each store**: the reports of `suds stores --apply` and `suds maintain` give each store a state, from a program that could not start to a trim that freed nothing. A store that stays beyond its budget states its deficit and its largest entries. A maintenance pass that trims no store states why, with each deficit that its slices measured. `suds pressure` stays unchanged. Before this change a trim that never started read as a trim that freed nothing.
+
 ### Fixed
 
 - **An installation enables a disabled launchd agent**: on macOS, `suds schedule --install` plans a `launchctl enable` step for the maintenance agent, and `--apply` runs it before `launchctl bootstrap`. The journal records the step. Enabling an enabled agent changes nothing, so a repeated installation stays whole. Before this change `launchctl bootstrap` refused a disabled agent, and only a person who ran `launchctl enable` restored the schedule.

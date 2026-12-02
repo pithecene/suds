@@ -291,7 +291,18 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
         "Suds reclaimed about {} from development directories and trimmed about {} from the stores. The journal records each change.",
         format_bytes(reclaimed),
         format_bytes(trimmed)
-    )
+    )?;
+    if let Some(reason) = &report.stores_skipped {
+        writeln!(
+            out,
+            "Suds trimmed no store in this run: {}.",
+            escape(reason)
+        )?;
+    }
+    if let Some(stores) = &report.stores {
+        crate::stores::write_store_outcomes(out, &stores.stores)?;
+    }
+    Ok(())
 }
 
 pub fn arena_command(args: &ArenaArgs) -> ExitCode {

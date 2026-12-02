@@ -7,8 +7,8 @@ use suds_core::development::{self, Environment};
 use suds_core::organize::journal::Journal;
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
-    self, Budgets, Decision, Entry, Inputs, StoresPlan, StoresReport, builder_budget_option,
-    engine_usage, measure_after, parse_budget, plan_stores,
+    self, Budgets, Decision, Entry, Inputs, StoreOutcome, StoresPlan, StoresReport, TrimState,
+    builder_budget_option, engine_usage, measure_after, parse_budget, plan_stores,
 };
 
 use crate::cli::StoresArgs;
@@ -133,5 +133,73 @@ fn write_report(out: &mut impl Write, report: &StoresReport) -> io::Result<()> {
         "Run {} freed about {}. The journal records each trim.",
         report.run,
         format_bytes(report.freed_bytes)
-    )
+    )?;
+    write_store_outcomes(out, &report.stores)
+}
+
+/// The label of a store's state, as a person reads it beside the store.
+fn state_label(state: TrimState) -> &'static str {
+    match state {
+        TrimState::NotMeasured => "not measured",
+        TrimState::WithinBudget => "within its budget",
+        TrimState::NotScheduled => "not scheduled",
+        TrimState::Protected => "protected",
+        TrimState::Blocked => "blocked",
+        TrimState::Unsupported => "unsupported",
+        TrimState::Stopped => "stopped by the run's budget",
+        TrimState::FailedToLaunch => "its program could not start",
+        TrimState::Failed => "failed",
+        TrimState::FreedNothing => "trimmed, and freed nothing",
+        TrimState::Freed => "trimmed",
+    }
+}
+
+/// Prints each store that stays beyond its budget, with its largest entries, and each store whose trim could not
+/// start or failed. A store within its budget prints nothing.
+pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io::Result<()> {
+    for store in stores {
+        let failed = matches!(
+            store.state,
+            TrimState::FailedToLaunch | TrimState::Failed | TrimState::Blocked | TrimState::Stopped
+        );
+        if store.deficit_bytes.is_none() && !failed {
+            continue;
+        }
+        let reason = store
+            .reason
+            .as_deref()
+            .map_or_else(String::new, |reason| format!(": {}", escape(reason)));
+        match store.deficit_bytes {
+            Some(deficit) => writeln!(
+                out,
+                "{} stays {} beyond its budget, {}{reason}.",
+                store.store,
+                format_bytes(deficit),
+                state_label(store.state)
+            )?,
+            None => writeln!(
+                out,
+                "{}: {}{reason}.",
+                store.store,
+                state_label(store.state)
+            )?,
+        }
+        if !store.largest.is_empty() {
+            let partial = if store.largest_complete == Some(false) {
+                ", from a partial reading"
+            } else {
+                ""
+            };
+            writeln!(out, "  Its largest entries{partial}:")?;
+            for entry in &store.largest {
+                writeln!(
+                    out,
+                    "  {:>10}  {}",
+                    format_bytes(entry.allocated_bytes),
+                    escape(&entry.path.display())
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

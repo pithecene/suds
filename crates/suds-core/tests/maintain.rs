@@ -1012,6 +1012,7 @@ fn write_cursor(
         measurement_invalidated,
         dedup: suds_core::state::CursorDedup::default(),
         updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures: Vec::new(),
     };
     suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
         .unwrap();
@@ -1167,4 +1168,73 @@ fn a_cancellation_after_the_final_measurement_stops_nothing() {
         "{:?}",
         report.incomplete
     );
+}
+
+/// A pass whose scan takes more than one slice trims no store and states why. Its reports keep the deficit of a
+/// store beyond its budget, from the slice that measured it, and no trim of an earlier run reads as this pass's.
+#[test]
+fn a_sliced_pass_states_why_it_trimmed_no_store_and_keeps_each_deficit() {
+    let fixture = Fixture::new();
+    let npm = fixture.environment.home.as_ref().unwrap().join(".npm");
+    fs::create_dir_all(npm.join("_cacache")).unwrap();
+    fs::write(npm.join("_cacache").join("entry"), vec![b'n'; 64 * 1024]).unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("npm.cache".to_owned(), 1);
+    let git = Git::default();
+    // The search finds a cap of entries that splits the pass into slices and still lets it finish, since the
+    // scanner's own entries shift with the fixture.
+    let mut reports = Vec::new();
+    for max_entries in 4..=512 {
+        let state = &fixture.directories.state;
+        if state.exists() {
+            fs::remove_dir_all(state).unwrap();
+        }
+        let budget = suds_core::budget::Budget {
+            max_entries: Some(max_entries),
+            pace_every: 0,
+            background_priority: false,
+            ..suds_core::budget::Budget::for_maintenance()
+        };
+        let mut now = LATER;
+        reports.clear();
+        for _ in 0..32 {
+            let mut clock = || {
+                now += 1;
+                now
+            };
+            let report = suds_core::maintain::maintain_with_budget(
+                &settings,
+                &fixture.context(&git),
+                &budget,
+                &mut clock,
+            )
+            .unwrap();
+            let complete = report.pressure.complete;
+            reports.push(report);
+            if complete {
+                break;
+            }
+        }
+        if reports.len() >= 2 && reports.last().unwrap().pressure.complete {
+            break;
+        }
+    }
+    assert!(reports.len() >= 2, "the pass took {} slices", reports.len());
+    assert!(reports.last().unwrap().pressure.complete);
+    for report in &reports {
+        assert!(report.stores.is_none());
+        let reason = report.stores_skipped.as_deref().unwrap();
+        assert!(reason.contains("more than one slice"), "{reason}");
+    }
+    // The last slice reports the store's deficit, whichever slice measured it.
+    let last = reports.last().unwrap();
+    let store = last
+        .unscheduled_stores
+        .iter()
+        .find(|store| store.store == "npm.cache")
+        .unwrap_or_else(|| panic!("{:?}", last.unscheduled_stores));
+    assert_eq!(store.state, suds_core::stores::TrimState::NotScheduled);
+    let measured = store.measured_bytes.unwrap();
+    assert!(measured > 1, "{measured}");
+    assert_eq!(store.deficit_bytes, Some(measured - 1));
 }

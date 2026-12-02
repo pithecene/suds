@@ -4,14 +4,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+use suds_core::budget::{Budget, BudgetTracker};
 use suds_core::development::{DevelopmentScan, Ecosystem, Store, StoreClass, StoreStatus};
 use suds_core::model::Measure;
 use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, read};
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoresPlan, StoresReport,
-    apply, builder_budget_option, measure_after, plan_stores,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, LARGEST_ENTRIES, Programs, StoreOutcome,
+    StoresPlan, StoresReport, TrimState, apply, apply_with_tracker, builder_budget_option,
+    measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -717,4 +720,118 @@ fn a_pip_trim_refuses_a_store_that_became_a_link_after_the_plan() {
     let failure = pip_failure(&stubs, &report);
     assert!(failure.contains("symbolic link"), "{failure}");
     assert!(elsewhere.join("http-v2/precious").exists());
+}
+
+fn outcome<'a>(report: &'a StoresReport, id: &str) -> &'a StoreOutcome {
+    report
+        .stores
+        .iter()
+        .find(|store| store.store == id)
+        .unwrap_or_else(|| panic!("no outcome {id}"))
+}
+
+/// Each store of the plan reads its own state. A program that never started reads apart from one that failed, and
+/// a trim that freed nothing reads apart from one that freed space. The stores that no trim touched read apart too.
+#[test]
+fn reports_each_stores_state_apart() {
+    let stubs = Stubs::new();
+    let mut programs = stubs.programs();
+    programs.conan = stubs.dir.path().join("absent-conan");
+    let plan = plan(&every_store(), &programs, NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    // The store of uv keeps its size after its trim, and every other trimmed store meets its budget.
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        if entry.id == "uv.cache" {
+            Ok(entry.measured_bytes.unwrap())
+        } else {
+            Ok(entry.budget_bytes.unwrap_or(0))
+        }
+    })
+    .unwrap();
+
+    assert_eq!(report.stores.len(), plan.entries.len());
+    let state = |id: &str| outcome(&report, id).state;
+    assert_eq!(state("conan.cache"), TrimState::FailedToLaunch);
+    assert_eq!(state("pnpm.store"), TrimState::Failed);
+    assert_eq!(state("uv.cache"), TrimState::FreedNothing);
+    assert_eq!(state("npm.cache"), TrimState::Freed);
+    assert_eq!(state("cargo.registry"), TrimState::Unsupported);
+    assert_eq!(state(DOCKER_NAMED_VOLUMES), TrimState::Protected);
+    let conan = outcome(&report, "conan.cache").reason.clone().unwrap();
+    assert!(conan.contains("could not run"), "{conan}");
+
+    // A store that its trim leaves beyond its budget states its deficit. A store that its trim brought within its
+    // budget states none, and a failed trim leaves the size unknown, so it states none either.
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.deficit_bytes, Some(11 * GIB - uv.budget_bytes.unwrap()));
+    // The fixture's store holds no directory, so its ranking reads as partial.
+    assert_eq!(uv.largest_complete, Some(false));
+    assert_eq!(outcome(&report, "npm.cache").deficit_bytes, None);
+    assert_eq!(outcome(&report, "pnpm.store").deficit_bytes, None);
+}
+
+/// A store that stays beyond its budget names its largest entries at its top level, from the largest.
+#[test]
+fn ranks_the_largest_entries_of_a_store_beyond_its_budget() {
+    let stubs = Stubs::new();
+    let root = TempDir::new().unwrap();
+    let store_dir = root.path().join("uv-cache");
+    let mebibyte = 1024 * 1024;
+    fs::create_dir_all(store_dir.join("a")).unwrap();
+    fs::write(store_dir.join("a").join("wheel"), vec![b'a'; 3 * mebibyte]).unwrap();
+    fs::create_dir_all(store_dir.join("b")).unwrap();
+    fs::write(store_dir.join("b").join("wheel"), vec![b'b'; mebibyte]).unwrap();
+    fs::write(store_dir.join("c.bin"), vec![b'c'; 2 * mebibyte]).unwrap();
+    for index in 0..6 {
+        fs::write(store_dir.join(format!("small-{index}")), "s").unwrap();
+    }
+    let mut uv = store("uv.cache", Ecosystem::Uv, 11, StoreStatus::Present);
+    uv.path = store_dir.clone();
+    let plan = plan(&scan(vec![uv]), &stubs.programs(), NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.measured_bytes.unwrap())
+    })
+    .unwrap();
+
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.largest_complete, Some(true));
+    assert_eq!(uv.largest.len(), LARGEST_ENTRIES);
+    let first: Vec<PathBuf> = uv.largest[..3]
+        .iter()
+        .map(|entry| entry.path.as_path().to_path_buf())
+        .collect();
+    assert_eq!(
+        first,
+        [
+            store_dir.join("a"),
+            store_dir.join("c.bin"),
+            store_dir.join("b")
+        ]
+    );
+}
+
+/// A run that trims no store through a program outside Suds starts none, and each such store reads as not
+/// scheduled.
+#[test]
+fn a_run_without_external_trims_reads_them_as_not_scheduled() {
+    let stubs = Stubs::new();
+    let plan = plan(&every_store(), &stubs.programs(), NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::StandingApproval,
+        &tracker,
+        false,
+        &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
+    )
+    .unwrap();
+    assert!(stubs.log().is_empty(), "{:?}", stubs.log());
+    for id in ["pnpm.store", "conan.cache", "uv.cache", DOCKER_IMAGES] {
+        let store = outcome(&report, id);
+        assert_eq!(store.state, TrimState::NotScheduled, "{id}");
+        assert!(store.deficit_bytes.is_some(), "{id}");
+    }
 }

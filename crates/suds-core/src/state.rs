@@ -254,6 +254,20 @@ pub struct MaintainCursor {
     pub measurement_invalidated: bool,
     pub dedup: CursorDedup,
     pub updated_at: String,
+    /// The measure of each store that an earlier slice of the pass completed, so the pass reports its deficit
+    /// although its stores phase does not run. A cursor of an earlier release names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_measures: Vec<StoreMeasure>,
+}
+
+/// One store's measure in a slice of a maintenance pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreMeasure {
+    pub id: String,
+    pub allocated_bytes: u64,
+    /// When the slice measured the store, in RFC 3339 form and UTC.
+    pub measured_at: String,
 }
 
 /// Reads the maintenance progress cursor at `path`, returning `None` if absent

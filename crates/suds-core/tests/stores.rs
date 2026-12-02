@@ -1057,13 +1057,13 @@ impl FakeMise {
         outcome(&report, "pnpm.store").clone()
     }
 
-    /// The programs of a run whose search path holds the system's directories and the fixture's ambient one.
+    /// The programs of a run whose search path holds the fixture's ambient directory alone. The stubs need only the
+    /// shell's own commands, so no host's system directory, which may hold a Node, takes part in a test.
     fn programs(&self, stubs: &Stubs) -> Programs {
-        let search = format!("{}:/usr/bin:/bin", self.root().join("ambient").display());
         Programs {
             pnpm: self.shim("pnpm"),
             mise: self.root().join("bin/mise"),
-            search: Some(PathBuf::from(search)),
+            search: Some(self.root().join("ambient")),
             ..stubs.programs()
         }
     }

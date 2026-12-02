@@ -1624,6 +1624,37 @@ fn an_earlier_mise_without_json_programs_states_what_it_needs() {
         other => panic!("pnpm.store reads as no refusal: {other:?}"),
     };
     assert!(reason.contains("offers no `bin-paths --json`"), "{reason}");
+    // The selection asked once with `--json` and tried no plain call after it.
+    let calls = mise.calls();
+    let bin_paths: Vec<&str> = calls
+        .lines()
+        .filter(|call| call.contains("bin-paths"))
+        .collect();
+    assert_eq!(bin_paths.len(), 1, "{calls}");
+    assert!(bin_paths[0].contains("bin-paths --json"), "{calls}");
+}
+
+/// One selection lists an earlier mise once, so a second program that a shim of the same mise supplies takes the
+/// same refusal without asking mise again.
+#[test]
+fn one_selection_lists_an_earlier_mise_once() {
+    let mise = FakeMise::new();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    fs::write(mise.root().join("without-json"), "").unwrap();
+    let stubs = Stubs::new();
+    let programs = mise.programs(&stubs);
+    let mut selection = ProgramSelection::new(&programs);
+    for program in [mise.shim("pnpm"), mise.shim("docker")] {
+        assert!(
+            selection.resolve(&program).is_err(),
+            "{}",
+            program.display()
+        );
+    }
+    let calls = mise.calls();
+    let listings = calls.lines().filter(|call| call.contains(" ls ")).count();
+    assert_eq!(listings, 1, "{calls}");
 }
 
 /// An installation that disappears after the plan refuses the trim, and no program runs.

@@ -1434,7 +1434,7 @@ pub struct ProgramSelection {
     mise: Result<Option<PathBuf>, String>,
     runner: Arc<HelperRunner>,
     /// mise's listing, with the mise file that wrote it.
-    listing: Option<(Executable, installed::Listing)>,
+    listing: Option<(Executable, Result<installed::Listing, String>)>,
     /// Each program that the command resolved before its plan, by the path that it requested.
     resolved: Vec<(PathBuf, Executable)>,
 }
@@ -1479,17 +1479,18 @@ impl ProgramSelection {
                 mise.display()
             ));
         }
-        // The listing serves a later shim only while the mise that wrote it stands unchanged.
+        // The listing serves a later shim only while the mise that wrote it stands unchanged. A refusal, as of a mise
+        // that offers no `bin-paths --json`, serves the same way, since the same file cannot answer otherwise.
         if let Some((writer, listing)) = &self.listing {
             if let Some(reason) = writer.refusal() {
                 return Err(format!(
                     "mise changed since it listed its installations: {reason}"
                 ));
             }
-            return Ok(listing.clone());
+            return listing.clone();
         }
         let writer = Executable::bind(&mise)?;
-        let listing = installed::Listing::read(&mise, &self.runner)?;
+        let listing = installed::Listing::read(&mise, &self.runner);
         // The listing takes two calls, and both must come from the same mise.
         if let Some(reason) = writer.refusal() {
             return Err(format!(
@@ -1497,7 +1498,7 @@ impl ProgramSelection {
             ));
         }
         self.listing = Some((writer, listing.clone()));
-        Ok(listing)
+        listing
     }
 
     /// The candidates for the program at `found`: the installations that mise exports for a shim, or the file

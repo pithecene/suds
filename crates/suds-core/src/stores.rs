@@ -1279,7 +1279,7 @@ fn largest_entries(path: &Path, tracker: &Arc<BudgetTracker>) -> (Vec<Contributo
             break;
         }
     }
-    ranked.sort_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.allocated_bytes));
     ranked.truncate(LARGEST_ENTRIES);
     (ranked, complete)
 }

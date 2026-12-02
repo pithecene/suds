@@ -2379,3 +2379,51 @@ fn a_real_node_runs_npm_through_a_link() {
         npm.canonicalize().unwrap()
     );
 }
+
+/// A real native pnpm, which `SUDS_REAL_PNPM` names, or none, and the test states its skip.
+fn real_pnpm() -> Option<PathBuf> {
+    let named = std::env::var_os("SUDS_REAL_PNPM").map(PathBuf::from);
+    if named.is_none() {
+        eprintln!("skipped: SUDS_REAL_PNPM names no pnpm");
+    }
+    named
+}
+
+/// A real native pnpm carries its own runtime, so the plan binds it without a Node. It states the one layout that it
+/// serves, and the plan names each other layout of the store, which the trim leaves.
+#[test]
+fn a_real_native_pnpm_serves_its_own_layout() {
+    let Some(pnpm) = real_pnpm() else {
+        return;
+    };
+    let stubs = Stubs::new();
+    let store_path = stubs.dir.path().join("real-store");
+    fs::create_dir_all(store_path.join("v10")).unwrap();
+    fs::create_dir_all(store_path.join("v11")).unwrap();
+    let mut scanned = scan(vec![store(
+        "pnpm.store",
+        Ecosystem::Pnpm,
+        30,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path = store_path.clone();
+    let programs = Programs {
+        pnpm,
+        node: PathBuf::from("absent-node"),
+        ..stubs.programs()
+    };
+    let plan = plan(&scanned, &programs, NOW);
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert!(trim.entry.is_none());
+    assert_eq!(trim.bound.len(), 1);
+    assert!(
+        trim.layout
+            .as_ref()
+            .is_some_and(|layout| layout.as_path().starts_with(&store_path))
+    );
+    assert!(
+        trim.removes.contains("while no selected pnpm serves"),
+        "{}",
+        trim.removes
+    );
+}

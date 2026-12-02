@@ -1137,9 +1137,9 @@ fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String>
     Ok(None)
 }
 
-/// The variables through which Node loads a project's code or writes outside the store: a module that
-/// `NODE_OPTIONS` preloads, the modules that `NODE_PATH` adds, the coverage that `NODE_V8_COVERAGE` writes, and the
-/// cache that `NODE_COMPILE_CACHE` writes. A probe and a trim run without them, so no discovery runs a project's
+/// The variables through which Node loads a project's code or writes outside the store. `NODE_OPTIONS` preloads a
+/// module, and `NODE_PATH` adds modules. The others name files that Node writes: coverage, a compile cache, and
+/// warnings. A probe and a trim run without them, so no discovery runs a project's
 /// script or writes a file.
 fn preloads() -> Vec<OsString> {
     [
@@ -1147,6 +1147,7 @@ fn preloads() -> Vec<OsString> {
         "NODE_PATH",
         "NODE_V8_COVERAGE",
         "NODE_COMPILE_CACHE",
+        "NODE_REDIRECT_WARNINGS",
     ]
     .map(OsString::from)
     .to_vec()
@@ -1681,8 +1682,10 @@ fn stated_version(text: &[u8], prefix: &str) -> Option<installed::Version> {
 /// The version that npm states, which must read as a whole semantic version, as npm writes it: three release
 /// numbers, then an optional prerelease and optional build metadata.
 fn npm_version(answer: &[u8]) -> Option<installed::Version> {
-    let text = String::from_utf8_lossy(answer);
-    let line = text.lines().next()?.trim();
+    // The answer holds the version and its line's end alone, so further output qualifies no candidate.
+    let text = std::str::from_utf8(answer).ok()?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
     strict_semantic_version(line).then(|| installed::Version::parse(line))
 }
 
@@ -2055,11 +2058,15 @@ fn bind_trim(
                 store.display()
             ));
         }
+        let store_stands = bound.identity.is_some();
         trim.directories.push(bound);
         // The trim of npm removes `_cacache`, which is also its marker, so that directory binds as the scan saw it.
         if id == "npm.cache" {
             let cache = BoundDirectory::bind(&store.join("_cacache"))?;
-            if cache.identity != marker {
+            // A store that stands proves npm's layout only through a directory `_cacache`, so a store without one
+            // binds no trim.
+            let unproven = store_stands && cache.identity.is_none();
+            if unproven || cache.identity != marker {
                 return Err(format!(
                     "{} is not the directory that the scan found as npm's marker",
                     store.join("_cacache").display()
@@ -2614,6 +2621,9 @@ mod launch_tests {
         ] {
             assert!(strict_semantic_version(good), "{good}");
         }
+        assert!(npm_version(b"10.9.0\n").is_some());
+        assert!(npm_version(b"10.9.0\nnot a version\n").is_none());
+        assert!(npm_version(b" 10.9.0\n").is_none());
         for bad in [
             "6.0.0+",
             "6.0.0-",
@@ -2643,6 +2653,7 @@ mod launch_tests {
             "NODE_PATH",
             "NODE_V8_COVERAGE",
             "NODE_COMPILE_CACHE",
+            "NODE_REDIRECT_WARNINGS",
         ] {
             let removed = command
                 .get_envs()

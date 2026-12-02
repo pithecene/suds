@@ -1465,6 +1465,26 @@ fn a_configured_bundle_keeps_the_refusal_of_each_export() {
     assert!(reason.contains("Corepack"), "{reason}");
 }
 
+/// An npm store that stands proves npm's layout only through a directory `_cacache`, so a file in its place binds
+/// no trim.
+#[test]
+fn an_npm_store_without_a_cache_directory_binds_no_trim() {
+    let stubs = Stubs::new();
+    let store_path = stubs.dir.path().join("npm-store");
+    fs::create_dir_all(&store_path).unwrap();
+    fs::write(store_path.join("_cacache"), "").unwrap();
+    let mut scanned = scan(vec![store(
+        "npm.cache",
+        Ecosystem::Npm,
+        30,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path = store_path;
+    let plan = plan(&scanned, &stubs.programs(), NOW);
+    let reason = blocked_reason(&plan, "npm.cache");
+    assert!(reason.contains("_cacache"), "{reason}");
+}
+
 /// An installation that disappears after the plan refuses the trim, and no program runs.
 #[test]
 fn an_installation_that_disappears_refuses_the_trim() {

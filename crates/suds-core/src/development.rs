@@ -224,15 +224,21 @@ struct WalkIdentities {
     marker: Across,
 }
 
-/// Runs `walk` between two identity readings of the store and its `marker`.
-/// A plan binds the directory that a reading names, so a reading counts only
-/// where the walk left the same directory standing.
+/// Runs `walk` between two identity readings of the store and its `marker`,
+/// each only where the path passes the walk's own check beneath `home`. A
+/// reading counts only where the walk left the same directory standing.
 fn walk_across_identities<T>(
     scan: &mut SharedScan,
     store: &Path,
     marker: Option<&Path>,
+    home: Option<&Path>,
     walk: impl FnOnce(&mut SharedScan) -> T,
 ) -> (T, WalkIdentities) {
+    // The walk records the failure of its own check, so a reading of a path that fails it stays silent.
+    let store_identity = |scan: &mut SharedScan| match examine_store(store, home) {
+        Ok(true) => recorded_identity(scan, store),
+        _ => None,
+    };
     // The scan reads the marker only through a store that is itself a directory, so a link that stands in the store's
     // place leads no reading elsewhere, and a file there records no error.
     let marker_within = |scan: &mut SharedScan, store_identity: Option<(u64, u64)>| match (
@@ -242,10 +248,10 @@ fn walk_across_identities<T>(
         (Some(marker), Some(_)) => recorded_identity(scan, marker),
         _ => None,
     };
-    let store_before = recorded_identity(scan, store);
+    let store_before = store_identity(scan);
     let marker_before = marker_within(scan, store_before);
     let walked = walk(scan);
-    let store_after = recorded_identity(scan, store);
+    let store_after = store_identity(scan);
     let marker_after = marker_within(scan, store_after);
     let across = |before: Option<(u64, u64)>, after: Option<(u64, u64)>| {
         if before == after {
@@ -263,24 +269,22 @@ fn walk_across_identities<T>(
 
 /// The identity that a plan may bind for the directory at `path`, which
 /// belongs to a store that `present` says the walk measured. A directory that
-/// another took the place of during the walk binds nothing, and the scan
-/// records why.
+/// changed during the walk binds nothing, and the scan records why, also
+/// where the walk itself saw no store in the gap between two directories.
 fn settled_identity(
     scan: &mut SharedScan,
     path: &Path,
     present: bool,
     across: Across,
 ) -> Option<(u64, u64)> {
-    if !present {
-        return None;
-    }
     match across {
-        Across::Held(identity) => identity,
+        Across::Held(identity) if present => identity,
+        Across::Held(_) => None,
         Across::Replaced => {
             scan.record_error(
                 path,
                 &io::Error::other(
-                    "another directory took this one's place during the store's walk",
+                    "the directory changed during the store's walk, so the next pass measures it again",
                 ),
             );
             None
@@ -1142,8 +1146,12 @@ pub(crate) fn inspect_with_tracker(
             // A plan binds the store and its first marker, as npm's `_cacache`, so each must be the directory that
             // the walk measured.
             let marker_path = spec.markers.first().map(|marker| path.join(marker));
-            let (walked, identities) =
-                walk_across_identities(&mut scan, &path, marker_path.as_deref(), |scan| {
+            let (walked, identities) = walk_across_identities(
+                &mut scan,
+                &path,
+                marker_path.as_deref(),
+                environment.home.as_deref(),
+                |scan| {
                     let examined = examine_store(&path, environment.home.as_deref());
                     if let Err(err) = &examined {
                         scan.record_error(&path, err);
@@ -1155,7 +1163,8 @@ pub(crate) fn inspect_with_tracker(
                         Measure::default()
                     };
                     (examined, measure)
-                });
+                },
+            );
             let (examined, measure) = walked;
             let present = matches!(examined, Ok(true));
             // A store or marker that another directory replaced during the walk keeps no measure of its own, and
@@ -1165,8 +1174,9 @@ pub(crate) fn inspect_with_tracker(
                 Some(marker) => settled_identity(&mut scan, marker, present, identities.marker),
                 None => None,
             };
-            let replaced = present
-                && (identities.store == Across::Replaced || identities.marker == Across::Replaced);
+            // A change of either identity withholds the store's completion, whatever the walk saw between them.
+            let replaced =
+                identities.store == Across::Replaced || identities.marker == Across::Replaced;
             let measure = if replaced {
                 Measure::default()
             } else {
@@ -1744,9 +1754,10 @@ mod tests {
         let marker = store.join("_cacache");
         fs::create_dir_all(&marker).unwrap();
         let mut scan = SharedScan::default();
-        let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| {
-            change(&store, &marker);
-        });
+        let ((), identities) =
+            walk_across_identities(&mut scan, &store, Some(&marker), None, |_scan| {
+                change(&store, &marker);
+            });
         Walked {
             _directory: directory,
             store,
@@ -1810,11 +1821,31 @@ mod tests {
             let mut scan = SharedScan::default();
             let marker = store.join("_cacache");
             let ((), identities) =
-                walk_across_identities(&mut scan, &store, Some(&marker), |_scan| ());
+                walk_across_identities(&mut scan, &store, Some(&marker), None, |_scan| ());
             assert_eq!(identities.store, Across::Held(None));
             assert_eq!(identities.marker, Across::Held(None));
             assert!(scan.errors().is_empty(), "{:?}", scan.errors());
         }
+    }
+
+    /// A link above the store beneath home leads no reading of the store or
+    /// its marker through it.
+    #[test]
+    fn a_link_above_the_store_leads_no_reading() {
+        let directory = TempDir::new().unwrap();
+        let home = directory.path().join("home");
+        let target = directory.path().join("target");
+        fs::create_dir_all(target.join("cache/_cacache")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&target, home.join("linked")).unwrap();
+        let store = home.join("linked/cache");
+        let marker = store.join("_cacache");
+        let mut scan = SharedScan::default();
+        let ((), identities) =
+            walk_across_identities(&mut scan, &store, Some(&marker), Some(&home), |_scan| ());
+        assert_eq!(identities.store, Across::Held(None));
+        assert_eq!(identities.marker, Across::Held(None));
+        assert!(scan.errors().is_empty(), "{:?}", scan.errors());
     }
 
     /// A store and marker that stand through the walk bind the directories

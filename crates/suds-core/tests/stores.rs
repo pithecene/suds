@@ -47,7 +47,7 @@ impl Stubs {
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
                 dir.path().join("log").display()
             );
             program(&dir.path().join(name), &script, "755");
@@ -68,7 +68,9 @@ impl Stubs {
             pip: stub("pip"),
             npm: stub("npm"),
             node: stub("node"),
-            search: None,
+            // The stubs' own directory is their search path, and their script names each system program by its
+            // path, so no host's system directory, which may hold a Node, takes part in a test.
+            search: Some(self.dir.path().to_path_buf()),
         }
     }
 
@@ -499,7 +501,7 @@ fn a_command_receives_the_bytes_of_a_path_that_is_not_utf8() {
     let log = root.join("received");
     let ccache = root.join("ccache");
     let script = format!(
-        "#!/bin/sh\ntest -d \"$2\" && echo found > \"{}\"\n",
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\ntest -d \"$2\" && echo found > \"{}\"\n",
         log.display()
     );
     program(&ccache, &script, "755");

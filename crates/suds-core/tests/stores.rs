@@ -1871,9 +1871,11 @@ fn a_short_search_path_selects_as_an_interactive_one_does() {
         };
         bound_program(&mise.plan_pnpm(&programs), "pnpm.store")
     };
-    let short = resolve(PathBuf::from("/usr/bin:/bin"));
+    // Each search path holds fixture directories alone, so no program of the host takes part.
+    let elsewhere = mise.root().join("elsewhere");
+    let short = resolve(elsewhere.clone());
     let interactive = resolve(
-        std::env::join_paths([shims.clone(), PathBuf::from("/usr/bin")])
+        std::env::join_paths([shims.clone(), elsewhere])
             .unwrap()
             .into(),
     );

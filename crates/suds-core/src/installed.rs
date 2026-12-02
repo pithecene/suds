@@ -500,12 +500,18 @@ pub fn select<T>(
             ));
         }
     }
+    // A version that stands but cannot serve blocks the trim, and only the absence of every version leaves the
+    // store without a tool.
     if found.is_empty() {
-        let mut reason = format!("{UNAVAILABLE}: mise installed no version of {name}");
-        if !refusals.is_empty() {
-            reason.push_str(&format!(", apart from {}", refusals.join("; ")));
+        if refusals.is_empty() {
+            return Err(format!(
+                "{UNAVAILABLE}: mise installed no version of {name}"
+            ));
         }
-        return Err(reason);
+        return Err(format!(
+            "no installed version of {name} can serve the store: {}",
+            refusals.join("; ")
+        ));
     }
     found.sort_by(|a, b| {
         Version::parse(&b.version)

@@ -65,10 +65,15 @@ fn compile_native(name: &str, flags: &[&str]) -> PathBuf {
     compiled
 }
 
-/// The directory of the fixture's stores. Each test process shares it, and no test writes beneath it.
+/// The directory of the fixture's stores, by its resolved path, so no link above it reaches a trim. Each test
+/// process shares it, and no test writes beneath it.
 fn stores_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("stores"))
+    ROOT.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stores");
+        fs::create_dir_all(&root).unwrap();
+        fs::canonicalize(&root).unwrap()
+    })
 }
 
 /// The fixture's store `id` as a directory that stands, as the scan finds a present store, so a plan binds its
@@ -101,6 +106,12 @@ struct Stubs {
 impl Stubs {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
+        // A stub compares each variable with the fixture's stores as data, so no path enters the script's source.
+        fs::write(
+            dir.path().join("stores-root"),
+            stores_root().as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
         for name in [
             "go", "pnpm", "ccache", "mise", "docker", "conan", "uv", "pip", "npm", "node",
         ] {
@@ -115,9 +126,9 @@ impl Stubs {
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)={stores}' | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nroot=$(/bin/cat \"{}\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                dir.path().join("stores-root").display(),
                 dir.path().join("log").display(),
-                stores = stores_root().display(),
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {

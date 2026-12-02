@@ -13,6 +13,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **A reclaim plan names every reason that keeps a candidate**: `suds reclaim` lists each reason that its checks find, with its fact, in the REASON column and the JSON's new `reasons` field. The field `kept` still names the first reason, and no rule of removal changes. Past the first reason, no check calls Git, so the plan launches Git as often as before. `suds maintain` names the first reason alone. Before this change a claim hid every other reason.
 
+### Fixed
+
+- **An installation enables a disabled launchd agent**: on macOS, `suds schedule --install` plans a `launchctl enable` step for the maintenance agent, and `--apply` runs it before `launchctl bootstrap`. The journal records the step. Enabling an enabled agent changes nothing, so a repeated installation stays whole. Before this change `launchctl bootstrap` refused a disabled agent, and only a person who ran `launchctl enable` restored the schedule.
+
 ## [0.1.12] - 2026-12-01
 
 ### Added

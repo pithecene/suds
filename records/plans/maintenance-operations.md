@@ -30,6 +30,7 @@ no decision, since it changes no pressure policy, and it follows
   - Scope: The launchd plan alone. The preview runs no scheduler command, and repeated installation stays idempotent. On Linux the plan already runs `systemctl --user enable --now`, so the systemd plan keeps its steps.
   - Acceptance: Tests drive a mocked `launchctl` and show that the preview runs no command and that the applied plan runs the enable step before the bootstrap. The journal records the step.
   - Rationale: `launchctl bootstrap` refuses a disabled agent, and the installation plans no step that enables it, so only a person who runs `launchctl enable` restores the schedule.
+  - PR: #201
 - [ ] **runner-policy-adoption**: Suds' workflows under Bosun's runner policy
   - Outcome: Each workflow of Suds that runs Bosun states the runner policy that Bosun's task **runner-policy** defines, so a runner without Suds runs Bosun with Suds' enforcement disabled and the free-space floor still enforced.
   - Scope: The workflows under `.github/workflows` and the Bosun pin in `mise.toml`, which those workflows must match, and no code of Suds. Suds' own session carries the task, since it changes Suds' files. The task waits for a release of Bosun that carries **runner-policy**, which pithecene/bosun#1109 plans, and it follows that policy's own mechanism.

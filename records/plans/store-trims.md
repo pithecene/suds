@@ -28,6 +28,13 @@ evicts Conan's packages itself, as decision 0007 has Suds evict Go's build
 cache, and the scheduled maintenance runs that eviction as it runs Go's. No
 command of Conan's runs in it.
 
+The owner's direction holds for every store. This plan takes Conan's, which
+held a workstation at `hard` pressure. Each other store whose trim the
+scheduled maintenance skips gains an unattended path in a later plan, by the
+same model: an eviction that Suds performs and confines. Until then,
+**pinned-programs** lets a person trim such a store from outside every
+project.
+
 The task **conan-contract** starts once the owner merges this plan, and its
 decision needs the owner's approval before **conan-eviction** starts. Each
 later task starts after the task that its `After` names.
@@ -36,14 +43,14 @@ later task starts after the task that its `After` names.
 
 - [ ] **conan-contract**: Decision on the eviction of Conan's packages (#199)
   - Outcome: A decision in `docs/decisions/` states how Suds evicts the package revisions of Conan's store. Suds evicts from the least recently used until the store meets its budget, under the standing approval and without a command of Conan's.
-  - Scope: Documentation alone. The decision states which record of Conan's orders the eviction, and how Suds reads it within AGENTS.md's rule on file contents. It states what an eviction removes, so that Conan's database names only the folders that remain. It states the paths that an eviction removes: beneath the measured home's `p`, through no symbolic link and no mount point, and in no checkout that a client holds. It states what stays whatever the budget: a revision used within the idle time, and a revision that a running build holds. It records the risks, as decision 0007 does for Go, and the layouts of Conan that Suds refuses.
-  - Acceptance: The owner approves the decision. It answers the reaches that the review of this plan found in Conan's own commands, and it names the tests of **conan-eviction**.
+  - Scope: Documentation alone. The decision states which record of Conan's orders the eviction, and how Suds reads it within AGENTS.md's rule on file contents. It states what an eviction removes, so that Conan's database names only the folders that remain. It states the paths that an eviction removes: beneath the measured home's `p`, through no symbolic link and no mount point, and in no checkout that a client holds. It states what stays whatever the budget: a revision used within the idle time, and a revision that a running build holds. A revision that holds the only copy of its binary stays too, such as one that `conan export-pkg` created. It records the risks, as decision 0007 does for Go, and the layouts of Conan that Suds refuses. It amends decision 0007's statement that no other store allows such an eviction, and the list in AGENTS.md of the programs whose stores Suds evicts itself.
+  - Acceptance: The owner approves the decision. It answers the reaches that the review of this plan found in Conan's own commands, and it names the tests of **conan-eviction**, among them a binary that no recipe rebuilds and that stays.
   - Rationale: The budget, not the age of a package, causes each eviction, as decision 0002 and AGENTS.md require, and only an eviction that Suds performs stays within the scope that Suds proves.
 - [ ] **conan-eviction**: Suds' eviction of Conan's packages (#199)
   - After: conan-contract
   - Outcome: The scheduled maintenance and `suds stores --apply` bring `conan.cache` within its budget by the decision of **conan-contract**.
-  - Scope: The plan of the stores and the eviction in `stores.rs`, beside the eviction of Go's cache, and the stores guide. The plan names each revision that it evicts, and the journal records each removal.
-  - Acceptance: The tests that the decision names pass, among them a store whose recent revisions alone exceed the budget and stay. Conan still resolves each remaining package after an eviction, and it builds an evicted one again.
+  - Scope: The plan of the stores and the eviction in `stores.rs`, beside the eviction of Go's cache, and the stores guide. The plan names each revision that it evicts, and the journal records each removal. A workstation whose scan always takes more than one slice still reaches the eviction, within the run's budget and with a fresh measure of the store.
+  - Acceptance: The tests that the decision names pass, among them a store whose recent revisions alone exceed the budget and stay. Conan still resolves each remaining package after an eviction, and it builds an evicted one again. A test of a scan in two slices shows that the eviction runs on a later pass.
   - Rationale: Conan's clean keeps every package, so a few large binaries hold the store beyond its budget, and the pressure stays `hard`.
 - [ ] **trim-report**: A store beyond its budget and a trim that could not start (#199, #200)
   - After: conan-eviction
@@ -60,6 +67,6 @@ later task starts after the task that its `After` names.
 - [ ] **stores-handoff**: The plan of the stores that a person inspected
   - After: pinned-programs
   - Outcome: `suds stores --apply` applies the plan that a person inspected, which the journal records, as `suds reclaim --apply` does, and it keeps each store beneath a checkout that a client registered and has not released.
-  - Scope: The command `suds stores` and the apply of `stores.rs`. A plan that `--save` records gains an identity, and `--apply` takes that identity and builds no other plan. The apply reads the registry under its coordination lock before each trim and each eviction, and it refuses a store beneath a held checkout or one that holds such a checkout.
-  - Acceptance: Tests show that an apply runs the recorded plan alone, while a store that changed after the plan stays as it stood. A store beneath a held checkout and a held checkout beneath a store each stay, even on a person's apply.
+  - Scope: The command `suds stores`, the apply of `stores.rs`, the README, and the stores guide. A plan that `--save` records gains an identity, and `--apply` takes that identity and builds no other plan, and the preview prints the command that applies the saved plan. Before it runs a saved trim, the apply checks the operation against the adapter of its store and refuses a mismatch. A saved Docker trim runs only against the engine that the plan inspected, and the apply refuses when it cannot prove that engine. The apply takes the registry's coordination lock and holds it from its last reading until each removal ends. It refuses a store beneath a held checkout, or one that holds such a checkout, through the checkout's resolved path as well as its registered one.
+  - Acceptance: Tests show that an apply runs the recorded plan alone, while a store that changed after the plan stays as it stood. A store beneath a held checkout, a held checkout beneath a store, a checkout registered through a linked parent, and a registration that races the apply each stay. An altered saved operation and a switched Docker context each refuse the apply, and the printed command applies the displayed plan.
   - Rationale: The review of this plan found that `suds stores --apply` builds a fresh plan at the apply and reads no registry, so a person can approve one plan while another runs.

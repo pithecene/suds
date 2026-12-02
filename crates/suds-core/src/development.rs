@@ -234,10 +234,16 @@ fn walk_across_identities<T>(
     home: Option<&Path>,
     walk: impl FnOnce(&mut SharedScan) -> T,
 ) -> (T, WalkIdentities) {
-    // The walk records the failure of its own check, so a reading of a path that fails it stays silent.
-    let store_identity = |scan: &mut SharedScan| match examine_store(store, home) {
+    // A check that fails keeps its error, which the scan records unless the walk recorded one for the store, so no
+    // reading hides a refusal that the walk never met and none counts twice.
+    let mut refusals: Vec<io::Error> = Vec::new();
+    let mut store_identity = |scan: &mut SharedScan| match examine_store(store, home) {
         Ok(true) => recorded_identity(scan, store),
-        _ => None,
+        Ok(false) => None,
+        Err(err) => {
+            refusals.push(err);
+            None
+        }
     };
     // The scan reads the marker only through a store that is itself a directory, so a link that stands in the store's
     // place leads no reading elsewhere, and a file there records no error.
@@ -252,6 +258,10 @@ fn walk_across_identities<T>(
     let marker_before = marker_within(scan, store_before);
     let walked = walk(scan);
     let store_after = store_identity(scan);
+    let walk_recorded = scan.errors().iter().any(|error| error.path == store);
+    if let Some(refusal) = refusals.first().filter(|_| !walk_recorded) {
+        scan.record_error(store, refusal);
+    }
     let marker_after = marker_within(scan, store_after);
     let across = |before: Option<(u64, u64)>, after: Option<(u64, u64)>| {
         if before == after {
@@ -1175,8 +1185,20 @@ pub(crate) fn inspect_with_tracker(
                 None => None,
             };
             // A change of either identity withholds the store's completion, whatever the walk saw between them.
-            let replaced =
-                identities.store == Across::Replaced || identities.marker == Across::Replaced;
+            // So does a walk that disagrees with two matching readings, as when a directory left and came back.
+            let walk_disagrees =
+                matches!(identities.store, Across::Held(identity) if identity.is_some() != present);
+            if walk_disagrees {
+                scan.record_error(
+                    &path,
+                    &io::Error::other(
+                        "the store's walk disagreed with its readings, so the next pass measures it again",
+                    ),
+                );
+            }
+            let replaced = walk_disagrees
+                || identities.store == Across::Replaced
+                || identities.marker == Across::Replaced;
             let measure = if replaced {
                 Measure::default()
             } else {
@@ -1829,7 +1851,7 @@ mod tests {
     }
 
     /// A link above the store beneath home leads no reading of the store or
-    /// its marker through it.
+    /// its marker through it, and the scan records the refusal.
     #[test]
     fn a_link_above_the_store_leads_no_reading() {
         let directory = TempDir::new().unwrap();
@@ -1845,7 +1867,11 @@ mod tests {
             walk_across_identities(&mut scan, &store, Some(&marker), Some(&home), |_scan| ());
         assert_eq!(identities.store, Across::Held(None));
         assert_eq!(identities.marker, Across::Held(None));
-        assert!(scan.errors().is_empty(), "{:?}", scan.errors());
+        assert!(
+            scan.errors().iter().any(|error| error.path == store),
+            "{:?}",
+            scan.errors()
+        );
     }
 
     /// A store and marker that stand through the walk bind the directories

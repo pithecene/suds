@@ -1684,8 +1684,10 @@ fn stated_version(text: &[u8], prefix: &str) -> Option<installed::Version> {
 fn npm_version(answer: &[u8]) -> Option<installed::Version> {
     // The answer holds the version and its line's end alone, so further output qualifies no candidate.
     let text = std::str::from_utf8(answer).ok()?;
-    let line = text.strip_suffix('\n').unwrap_or(text);
-    let line = line.strip_suffix('\r').unwrap_or(line);
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
     strict_semantic_version(line).then(|| installed::Version::parse(line))
 }
 
@@ -2050,9 +2052,10 @@ fn bind_trim(
     // removal outside the store.
     if let Some(store) = store {
         let bound = BoundDirectory::bind(store)?;
-        // The store that the plan binds must be the directory whose measure the plan carries, and a store that
-        // disappeared since the scan, or whose identity the scan could not record, proves no measure.
-        if bound.identity != measured {
+        // The store that the plan binds must be the directory whose measure the plan carries. Where the scan
+        // recorded no directory, or the directory disappeared since, nothing proves the measure, and the store's
+        // program could create the store.
+        if measured.is_none() || bound.identity != measured {
             return Err(format!(
                 "{} changed since the scan measured it, or the scan recorded no identity of it",
                 store.display()
@@ -2624,6 +2627,8 @@ mod launch_tests {
         assert!(npm_version(b"10.9.0\n").is_some());
         assert!(npm_version(b"10.9.0\nnot a version\n").is_none());
         assert!(npm_version(b" 10.9.0\n").is_none());
+        assert!(npm_version(b"10.9.0\r").is_none());
+        assert!(npm_version(b"10.9.0\r\n").is_some());
         for bad in [
             "6.0.0+",
             "6.0.0-",

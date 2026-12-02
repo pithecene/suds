@@ -65,6 +65,25 @@ fn compile_native(name: &str, flags: &[&str]) -> PathBuf {
     compiled
 }
 
+/// The directory of the fixture's stores. Each test process shares it, and no test writes beneath it.
+fn stores_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("stores"))
+}
+
+/// The fixture's store `id` as a directory that stands, as the scan finds a present store, so a plan binds its
+/// identity. npm's cache holds `_cacache`, and pnpm's store holds the layout that the stub of pnpm names.
+fn fixture_store(id: &str) -> PathBuf {
+    let path = stores_root().join(id);
+    let inner = match id {
+        "npm.cache" => path.join("_cacache"),
+        "pnpm.store" => path.join("v10"),
+        _ => path.clone(),
+    };
+    fs::create_dir_all(inner).unwrap();
+    path
+}
+
 /// Copies the native program `native` to `path`, so the file at `path` is the test's alone.
 fn copy_native(native: &Path, path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -96,8 +115,9 @@ impl Stubs {
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
-                dir.path().join("log").display()
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)={stores}' | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                dir.path().join("log").display(),
+                stores = stores_root().display(),
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
@@ -163,7 +183,7 @@ fn store(id: &str, ecosystem: Ecosystem, gib: u64, status: StoreStatus) -> Store
         path: if id == "go.build-cache" {
             PathBuf::from("/usr/share")
         } else {
-            PathBuf::from("/stores").join(id)
+            fixture_store(id)
         },
         status,
         measure: Measure {
@@ -454,21 +474,22 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
 
     // Each command names the store that the plan measured, through an
     // argument or a variable, and runs in the root directory.
+    let stores = stores_root().display();
     let cache_budget = 10 * GIB;
     assert_eq!(
         stubs.log(),
         [
-            "go clean -modcache | GOMODCACHE=/stores/go.module-cache | /".to_owned(),
+            format!("go clean -modcache | GOMODCACHE={stores}/go.module-cache | /"),
             format!(
                 "pnpm store prune --store-dir {} | | /",
                 stubs.pnpm_store().display()
             ),
-            "ccache --trim-dir /stores/ccache.cache --trim-max-size 10485760Ki | | /".to_owned(),
-            "mise prune --yes | MISE_DATA_DIR=/stores | /".to_owned(),
-            "conan cache clean * --build --temp | CONAN_HOME=/stores/conan.cache | /".to_owned(),
-            "uv cache prune | UV_CACHE_DIR=/stores/uv.cache | /".to_owned(),
-            "pip cache purge | PIP_CACHE_DIR=/stores/pip.cache | /".to_owned(),
-            "npm cache clean --force | npm_config_cache=/stores/npm.cache | /".to_owned(),
+            format!("ccache --trim-dir {stores}/ccache.cache --trim-max-size 10485760Ki | | /"),
+            format!("mise prune --yes | MISE_DATA_DIR={stores} | /"),
+            format!("conan cache clean * --build --temp | CONAN_HOME={stores}/conan.cache | /"),
+            format!("uv cache prune | UV_CACHE_DIR={stores}/uv.cache | /"),
+            format!("pip cache purge | PIP_CACHE_DIR={stores}/pip.cache | /"),
+            format!("npm cache clean --force | npm_config_cache={stores}/npm.cache | /"),
             "docker image prune --all --force | | /".to_owned(),
             format!("docker builder prune --force --keep-storage {cache_budget} | | /"),
             "docker volume prune --force | | /".to_owned(),
@@ -502,7 +523,7 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
     assert_eq!(summaries[0].trims[1].command, {
         let go = stubs.programs().go;
         format!(
-            "GOMODCACHE=/stores/go.module-cache PATH={} {} clean -modcache",
+            "GOMODCACHE={stores}/go.module-cache PATH={} {} clean -modcache",
             stubs.dir.path().display(),
             go.display()
         )
@@ -1465,24 +1486,49 @@ fn a_configured_bundle_keeps_the_refusal_of_each_export() {
     assert!(reason.contains("Corepack"), "{reason}");
 }
 
-/// An npm store that stands proves npm's layout only through a directory `_cacache`, so a file in its place binds
-/// no trim.
+/// An npm store that stands proves npm's layout only through a directory `_cacache`, so a store without one, or with a
+/// file in its place, binds no trim.
 #[test]
 fn an_npm_store_without_a_cache_directory_binds_no_trim() {
     let stubs = Stubs::new();
     let store_path = stubs.dir.path().join("npm-store");
     fs::create_dir_all(&store_path).unwrap();
+    let plan_of = |path: &Path| {
+        let mut scanned = scan(vec![store(
+            "npm.cache",
+            Ecosystem::Npm,
+            30,
+            StoreStatus::Present,
+        )]);
+        scanned.stores[0].path = path.to_path_buf();
+        plan(&scanned, &stubs.programs(), NOW)
+    };
+    let reason = blocked_reason(&plan_of(&store_path), "npm.cache");
+    assert!(
+        reason.contains("is not the directory that the scan found as npm's marker"),
+        "{reason}"
+    );
     fs::write(store_path.join("_cacache"), "").unwrap();
+    let reason = blocked_reason(&plan_of(&store_path), "npm.cache");
+    assert!(reason.contains("_cacache"), "{reason}");
+}
+
+/// A store that the scan found no directory of binds no trim, since its program could create the store.
+#[test]
+fn a_store_without_a_directory_binds_no_trim() {
+    let stubs = Stubs::new();
     let mut scanned = scan(vec![store(
         "npm.cache",
         Ecosystem::Npm,
         30,
         StoreStatus::Present,
     )]);
-    scanned.stores[0].path = store_path;
-    let plan = plan(&scanned, &stubs.programs(), NOW);
-    let reason = blocked_reason(&plan, "npm.cache");
-    assert!(reason.contains("_cacache"), "{reason}");
+    scanned.stores[0].path = stubs.dir.path().join("never-made");
+    let reason = blocked_reason(&plan(&scanned, &stubs.programs(), NOW), "npm.cache");
+    assert!(
+        reason.contains("the scan recorded no identity of it"),
+        "{reason}"
+    );
 }
 
 /// An installation that disappears after the plan refuses the trim, and no program runs.

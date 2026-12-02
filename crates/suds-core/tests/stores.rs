@@ -1618,9 +1618,10 @@ fn a_node_link_retargeted_after_the_plan_refuses_the_trim() {
     let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
     let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", script);
     let node = mise.root().join("installs/node/24.22.1");
-    // Two distinct native programs stand in for two releases of Node.
+    // Two distinct native programs stand in for two releases of Node. On some hosts `/bin/sh` links to `bash`, so
+    // the second is `env`, a different file everywhere.
     mise.node_from(&node.join("bin/node-first"), "/bin/sh");
-    mise.node_from(&node.join("bin/node-second"), "/bin/bash");
+    mise.node_from(&node.join("bin/node-second"), "/usr/bin/env");
     std::os::unix::fs::symlink(node.join("bin/node-first"), node.join("bin/node")).unwrap();
     mise.list(&[
         listed("npm:pnpm", "12.15.0", &pnpm, false),

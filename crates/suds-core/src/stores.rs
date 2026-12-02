@@ -1243,12 +1243,12 @@ impl ProgramSelection {
             .and_then(OsStr::to_str)
             .ok_or_else(|| format!("{} names no program", found.display()))?
             .to_owned();
-        self.from_mise(found, &target, &name, serves)
+        self.select_from_mise(found, &target, &name, serves)
     }
 
     /// The installation of `name` that Suds selects from mise's listing, through the mise at `target`, with what
     /// `serves` carried from its question. `origin` names the path that led the selection to mise.
-    fn from_mise<T>(
+    fn select_from_mise<T>(
         &mut self,
         origin: &Path,
         target: &Path,
@@ -1287,7 +1287,7 @@ impl ProgramSelection {
         };
         let target = fs::canonicalize(&mise)
             .map_err(|err| format!("could not resolve {}: {err}", mise.display()))?;
-        self.from_mise(&mise, &target, name, serves)
+        self.select_from_mise(&mise, &target, name, serves)
     }
 
     /// The file that the command runs for `program`, bound: the installation that Suds selects for a shim of mise,

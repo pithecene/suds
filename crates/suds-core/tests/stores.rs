@@ -791,7 +791,9 @@ fn outcome<'a>(report: &'a StoresReport, id: &str) -> &'a StoreOutcome {
 fn reports_each_stores_state_apart() {
     let stubs = Stubs::new();
     let mut programs = stubs.programs();
+    // No Conan stands anywhere, and no mise lists one either.
     programs.conan = stubs.dir.path().join("absent-conan");
+    programs.mise = stubs.dir.path().join("absent-mise");
     // A program whose interpreter no longer exists stands for the plan and cannot start at the run.
     programs.go = stubs.dir.path().join("go-broken");
     program(&programs.go, "#!/nonexistent/interpreter\n", "755");

@@ -1200,35 +1200,14 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
         budget_bytes: Some(200),
         measured_at: "2096-10-02T07:06:40Z".to_owned(),
     };
-    let cursor = suds_core::state::MaintainCursor {
-        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
-        mode: suds_core::state::MaintainCursorMode::Reclaim,
-        roots: settings.roots.clone(),
-        completed_checkouts: Vec::new(),
-        pending_checkouts: Vec::new(),
-        completed_stores: vec!["npm.cache".to_owned()],
-        discovered_machine_paths: Vec::new(),
-        accumulated_usage_bytes: 777,
-        workspaces_counted: false,
-        had_errors: false,
-        measurement_invalidated: false,
-        dedup: suds_core::state::CursorDedup::default(),
-        updated_at: "2096-10-02T07:06:40Z".to_owned(),
-        store_measures: vec![earlier, uv],
-    };
-    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
-        .unwrap();
-
-    let git = Git::default();
-    let report = maintain(&settings, &fixture.context(&git)).unwrap();
-    assert!(report.stores.is_none());
-    let reason = report.stores_skipped.as_deref().unwrap();
-    assert!(reason.contains("more than one slice"), "{reason}");
-    let store = report
-        .unscheduled_stores
-        .iter()
-        .find(|store| store.store == "npm.cache")
-        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
+    let cursor = cursor_of_stores(
+        settings.roots.clone(),
+        vec!["npm.cache".to_owned()],
+        777,
+        vec![earlier, uv],
+    );
+    let report = resume_the_pass(&fixture, &settings, &cursor);
+    let store = unscheduled(&report, "npm.cache");
     assert_eq!(store.state, suds_core::stores::TrimState::NotScheduled);
     assert_eq!(store.measured_bytes, Some(777));
     assert_eq!(store.budget_bytes, Some(100));
@@ -1238,11 +1217,7 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
         reason.contains("an earlier slice measured the store at 2096-10-02T07:06:40Z"),
         "{reason}"
     );
-    let uv = report
-        .unscheduled_stores
-        .iter()
-        .find(|store| store.store == "uv.cache")
-        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
+    let uv = unscheduled(&report, "uv.cache");
     assert_eq!(uv.state, suds_core::stores::TrimState::NotMeasured);
     assert_eq!(uv.measured_bytes, None);
     assert_eq!(uv.budget_bytes, Some(200));
@@ -1416,21 +1391,11 @@ fn a_cursor_with_a_contradictory_store_resets() {
     let path = fixture.directories.maintain_cursor();
     for (allocated_bytes, unmeasured_reason) in [(None, None), (Some(7), Some("unread".to_owned()))]
     {
-        let cursor = suds_core::state::MaintainCursor {
-            schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
-            mode: suds_core::state::MaintainCursorMode::Reclaim,
-            roots: Vec::new(),
-            completed_checkouts: Vec::new(),
-            pending_checkouts: Vec::new(),
-            completed_stores: Vec::new(),
-            discovered_machine_paths: Vec::new(),
-            accumulated_usage_bytes: 0,
-            workspaces_counted: false,
-            had_errors: false,
-            measurement_invalidated: false,
-            dedup: suds_core::state::CursorDedup::default(),
-            updated_at: "2096-10-02T07:06:40Z".to_owned(),
-            store_measures: vec![suds_core::state::StoreMeasure {
+        let cursor = cursor_of_stores(
+            Vec::new(),
+            Vec::new(),
+            0,
+            vec![suds_core::state::StoreMeasure {
                 id: "npm.cache".to_owned(),
                 path: suds_core::organize::native::NativePath::new(PathBuf::from("/stores/npm")),
                 allocated_bytes,
@@ -1438,8 +1403,81 @@ fn a_cursor_with_a_contradictory_store_resets() {
                 budget_bytes: None,
                 measured_at: "2096-10-02T07:06:40Z".to_owned(),
             }],
-        };
+        );
         suds_core::state::write_maintain_cursor(&path, &cursor).unwrap();
         assert!(suds_core::state::read_maintain_cursor(&path).is_none());
     }
+}
+
+/// A cursor that holds only the stores of earlier slices continues a pass, so the next run trims no store and
+/// reports each store that an earlier slice found.
+#[test]
+fn a_cursor_of_stores_alone_continues_the_pass() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    let machine = suds_core::state::StoreMeasure {
+        id: "lima.machine".to_owned(),
+        path: suds_core::organize::native::NativePath::new(PathBuf::from("/stores/gone-machine")),
+        allocated_bytes: Some(64),
+        unmeasured_reason: None,
+        budget_bytes: Some(1),
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let cursor = cursor_of_stores(settings.roots.clone(), Vec::new(), 0, vec![machine]);
+    let report = resume_the_pass(&fixture, &settings, &cursor);
+    let machine = unscheduled(&report, "lima.machine");
+    assert_eq!(machine.deficit_bytes, Some(63));
+}
+
+/// A cursor of a pass in the reclaiming mode, with the stores that its earlier slices completed and found.
+fn cursor_of_stores(
+    roots: Vec<PathBuf>,
+    completed_stores: Vec<String>,
+    accumulated_usage_bytes: u64,
+    store_measures: Vec<suds_core::state::StoreMeasure>,
+) -> suds_core::state::MaintainCursor {
+    suds_core::state::MaintainCursor {
+        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+        mode: suds_core::state::MaintainCursorMode::Reclaim,
+        roots,
+        completed_checkouts: Vec::new(),
+        pending_checkouts: Vec::new(),
+        completed_stores,
+        discovered_machine_paths: Vec::new(),
+        accumulated_usage_bytes,
+        workspaces_counted: false,
+        had_errors: false,
+        measurement_invalidated: false,
+        dedup: suds_core::state::CursorDedup::default(),
+        updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures,
+    }
+}
+
+/// Runs maintenance over `cursor`, and checks that the pass that it continues trims no store.
+fn resume_the_pass(
+    fixture: &Fixture,
+    settings: &Settings,
+    cursor: &suds_core::state::MaintainCursor,
+) -> suds_core::maintain::MaintenanceReport {
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), cursor)
+        .unwrap();
+    let git = Git::default();
+    let report = maintain(settings, &fixture.context(&git)).unwrap();
+    assert!(report.stores.is_none());
+    let reason = report.stores_skipped.as_deref().unwrap();
+    assert!(reason.contains("more than one slice"), "{reason}");
+    report
+}
+
+/// The outcome of the store `id` in a run that trimmed no store.
+fn unscheduled<'a>(
+    report: &'a suds_core::maintain::MaintenanceReport,
+    id: &str,
+) -> &'a suds_core::stores::StoreOutcome {
+    report
+        .unscheduled_stores
+        .iter()
+        .find(|store| store.store == id)
+        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores))
 }

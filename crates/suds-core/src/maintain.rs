@@ -1086,18 +1086,21 @@ fn maintain_locked(
         && !had_errors_any
         && !prior_invalidated
         && inspection.status == ReportStatus::Complete;
+    // A cursor that holds only the stores of earlier slices still continues a pass, so the pass trims no store.
     let single_pass_complete = full_scan_complete
         && skip_set.is_empty()
         && seed_pending.is_empty()
         && skip_stores.is_empty()
-        && !prior_workspaces_counted;
+        && !prior_workspaces_counted
+        && prior_store_measures.is_empty();
     // A pass that resumed a cursor, met its slice's cap, or met its budget's stop spans slices. A single scan that
     // read short for another cause, such as an entry that it could not read, is incomplete, so each names its own
     // reason for an untrimmed store.
     let resumed_pass = !skip_set.is_empty()
         || !seed_pending.is_empty()
         || !skip_stores.is_empty()
-        || prior_workspaces_counted;
+        || prior_workspaces_counted
+        || !prior_store_measures.is_empty();
     let completed_checkout_set: HashSet<PathBuf> = completed_this_run.iter().cloned().collect();
     let completed_store_set: HashSet<String> = completed_stores_this_run.iter().cloned().collect();
     let count_workspaces = !prior_workspaces_counted && slice.workspaces_complete;

@@ -2279,12 +2279,19 @@ fn a_native_program_that_is_not_node_blocks_the_trim() {
     assert!(reason.contains("did not state its own path"), "{reason}");
 }
 
-/// The host's real Node, which the search path finds, by the path that it states for itself, or none where the host
-/// has no Node. A qualification run sets `SUDS_REQUIRE_REAL_NODE`, and then a host without Node fails the test.
+/// The host's real Node, by the path that it states for itself: the Node that `SUDS_REAL_NODE` names, or else the
+/// first that the search path finds, or none where the host has no Node. A qualification run sets
+/// `SUDS_REQUIRE_REAL_NODE`, and then a host without Node fails the test.
 fn real_node() -> Option<PathBuf> {
+    let named = std::env::var_os("SUDS_REAL_NODE").map(PathBuf::from);
     let search = std::env::var_os("PATH").unwrap_or_default();
-    for directory in std::env::split_paths(&search) {
-        let candidate = directory.join("node");
+    let candidates: Vec<PathBuf> = match named {
+        Some(node) => vec![node],
+        None => std::env::split_paths(&search)
+            .map(|directory| directory.join("node"))
+            .collect(),
+    };
+    for candidate in candidates {
         if !candidate.is_file() {
             continue;
         }

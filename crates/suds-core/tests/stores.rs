@@ -12,9 +12,9 @@ use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, re
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, LARGEST_ENTRIES, Programs, StoreOutcome,
-    StoresPlan, StoresReport, TrimState, apply, apply_with_tracker, builder_budget_option,
-    measure_after, plan_stores,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoreOutcome, StoresPlan,
+    StoresReport, TrimState, apply, apply_with_tracker, builder_budget_option, measure_after,
+    plan_stores,
 };
 use tempfile::TempDir;
 
@@ -766,44 +766,8 @@ fn reports_each_stores_state_apart() {
     // budget states none, and a failed trim leaves the size unknown, so it states none either.
     let uv = outcome(&report, "uv.cache");
     assert_eq!(uv.deficit_bytes, Some(11 * GIB - uv.budget_bytes.unwrap()));
-    // The fixture's store holds no directory, so its ranking reads as partial.
-    assert_eq!(uv.largest_complete, Some(false));
     assert_eq!(outcome(&report, "npm.cache").deficit_bytes, None);
     assert_eq!(outcome(&report, "pnpm.store").deficit_bytes, None);
-}
-
-/// A store that stays beyond its budget names its largest entries at its top level, from the largest.
-#[test]
-fn ranks_the_largest_entries_of_a_store_beyond_its_budget() {
-    let stubs = Stubs::new();
-    let root = TempDir::new().unwrap();
-    let store_dir = root.path().join("uv-cache");
-    let mebibyte = 1024 * 1024;
-    fs::create_dir_all(store_dir.join("a")).unwrap();
-    fs::write(store_dir.join("a").join("wheel"), vec![b'a'; 3 * mebibyte]).unwrap();
-    fs::create_dir_all(store_dir.join("b")).unwrap();
-    fs::write(store_dir.join("b").join("wheel"), vec![b'b'; mebibyte]).unwrap();
-    fs::write(store_dir.join("c.bin"), vec![b'c'; 2 * mebibyte]).unwrap();
-    for index in 0..6 {
-        fs::write(store_dir.join(format!("small-{index}")), "s").unwrap();
-    }
-    let report = untrimmed(&stubs, &store_dir);
-
-    let uv = outcome(&report, "uv.cache");
-    assert_eq!(uv.largest_complete, Some(true));
-    assert_eq!(uv.largest.len(), LARGEST_ENTRIES);
-    let first: Vec<PathBuf> = uv.largest[..3]
-        .iter()
-        .map(|entry| entry.path.as_path().to_path_buf())
-        .collect();
-    assert_eq!(
-        first,
-        [
-            store_dir.join("a"),
-            store_dir.join("c.bin"),
-            store_dir.join("b")
-        ]
-    );
 }
 
 /// A run that trims no store through a program outside Suds starts none, and each such store reads as not
@@ -831,40 +795,6 @@ fn a_run_without_external_trims_reads_them_as_not_scheduled() {
     }
 }
 
-/// A file that two top-level entries share by a hard link counts once, toward the first of them by name, as the
-/// store's own measure counts it.
-#[test]
-fn a_linked_file_counts_once_in_the_ranking() {
-    let stubs = Stubs::new();
-    let root = TempDir::new().unwrap();
-    let store_dir = root.path().join("uv-cache");
-    let mebibyte = 1024 * 1024;
-    for name in ["x", "y", "z"] {
-        fs::create_dir_all(store_dir.join(name)).unwrap();
-    }
-    fs::write(store_dir.join("x").join("wheel"), vec![b'x'; 4 * mebibyte]).unwrap();
-    fs::hard_link(
-        store_dir.join("x").join("wheel"),
-        store_dir.join("y").join("wheel"),
-    )
-    .unwrap();
-    fs::write(store_dir.join("z").join("wheel"), vec![b'z'; mebibyte]).unwrap();
-    let report = untrimmed(&stubs, &store_dir);
-    let ranked: Vec<PathBuf> = outcome(&report, "uv.cache")
-        .largest
-        .iter()
-        .map(|entry| entry.path.as_path().to_path_buf())
-        .collect();
-    assert_eq!(
-        ranked,
-        [
-            store_dir.join("x"),
-            store_dir.join("z"),
-            store_dir.join("y")
-        ]
-    );
-}
-
 /// A store that Suds could not examine states no size, and reads as not measured.
 #[test]
 fn an_unreadable_store_reads_as_not_measured() {
@@ -884,18 +814,6 @@ fn an_unreadable_store_reads_as_not_measured() {
     let uv = outcome(&report, "uv.cache");
     assert_eq!(uv.state, TrimState::NotMeasured);
     assert_eq!(uv.measured_bytes, None);
-}
-
-/// The report of a trim that leaves uv's store at `store_dir` as large as before, beyond its budget.
-fn untrimmed(stubs: &Stubs, store_dir: &Path) -> StoresReport {
-    let mut uv = store("uv.cache", Ecosystem::Uv, 11, StoreStatus::Present);
-    uv.path = store_dir.to_path_buf();
-    let plan = plan(&scan(vec![uv]), &stubs.programs(), NOW);
-    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        Ok(entry.measured_bytes.unwrap())
-    })
-    .unwrap()
 }
 
 /// The report of Conan's trim through a stand-in at `shims/conan` that prints mise's refusal for the shim of
@@ -945,30 +863,4 @@ fn a_forwarded_shim_refusal_reads_as_a_failed_run() {
     let stubs = Stubs::new();
     let report = trim_through_shim(&stubs, "node");
     assert_eq!(outcome(&report, "conan.cache").state, TrimState::Failed);
-}
-
-/// A ranking names the entry that it could not read, and only that entry, with the count of such entries.
-#[test]
-fn a_ranking_names_the_entry_that_it_could_not_read() {
-    use std::os::unix::fs::MetadataExt;
-    let stubs = Stubs::new();
-    let root = TempDir::new().unwrap();
-    let store_dir = root.path().join("uv-cache");
-    let locked = store_dir.join("a").join("private");
-    fs::create_dir_all(&locked).unwrap();
-    fs::create_dir_all(store_dir.join("b")).unwrap();
-    fs::write(store_dir.join("b").join("wheel"), "b").unwrap();
-    // The superuser reads every directory, so the test holds only for an ordinary user.
-    if fs::symlink_metadata(&locked).unwrap().uid() == 0 {
-        return;
-    }
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let report = untrimmed(&stubs, &store_dir);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-    let uv = outcome(&report, "uv.cache");
-    assert_eq!(uv.largest_complete, Some(false));
-    assert_eq!(uv.ranking_error_count, 1);
-    assert_eq!(uv.ranking_errors.len(), 1, "{:?}", uv.ranking_errors);
-    let named = uv.ranking_errors[0].contains(&*locked.to_string_lossy());
-    assert!(named, "{:?}", uv.ranking_errors);
 }

@@ -154,8 +154,7 @@ fn state_label(state: TrimState) -> &'static str {
     }
 }
 
-/// Prints each store's state in a table, and for each store that stays beyond its budget, its largest entries or
-/// the reason that Suds ranked none.
+/// Prints each store's state in a table, with the deficit of each store that stays beyond its budget.
 pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io::Result<()> {
     if stores.is_empty() {
         return Ok(());
@@ -188,37 +187,5 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
         }))
         .collect();
     writeln!(out)?;
-    write_rows(out, "", &rows, &[false, false, true, true, true, false])?;
-    for store in stores.iter().filter(|store| store.deficit_bytes.is_some()) {
-        if let Some(unranked) = &store.unranked {
-            writeln!(
-                out,
-                "{} names no largest entries: {}.",
-                label(store),
-                escape(unranked)
-            )?;
-            continue;
-        }
-        if store.largest.is_empty() {
-            continue;
-        }
-        let partial = if store.largest_complete == Some(false) {
-            ", from a partial reading"
-        } else {
-            ""
-        };
-        writeln!(out, "The largest entries of {}{partial}:", label(store))?;
-        for entry in &store.largest {
-            writeln!(
-                out,
-                "  {:>10}  {}",
-                format_bytes(entry.allocated_bytes),
-                escape(&entry.path.display())
-            )?;
-        }
-        for error in &store.ranking_errors {
-            writeln!(out, "  {}", escape(error))?;
-        }
-    }
-    Ok(())
+    write_rows(out, "", &rows, &[false, false, true, true, true, false])
 }

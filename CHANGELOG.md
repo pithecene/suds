@@ -11,7 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **A run states what became of each store**: the reports of `suds stores --apply` and `suds maintain` give each store a state, from a program that could not start to a trim that freed nothing. A store that stays beyond its budget states its deficit and its largest entries. A maintenance pass that trims no store states why, with each deficit that its slices measured. `suds pressure` stays unchanged. Before this change a trim that never started read as a trim that freed nothing.
+- **A run states what became of each store**: the reports of `suds stores --apply` and `suds maintain` give each store a state, from a program that could not start to a trim that freed nothing. A store that stays beyond its budget states its deficit. A maintenance pass that trims no store states why, with each deficit that its slices measured. `suds pressure` stays unchanged. Before this change a trim that never started read as a trim that freed nothing.
 
 ### Fixed
 

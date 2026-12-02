@@ -1225,7 +1225,6 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
         reason.contains("an earlier slice measured the store at 2096-10-02T07:06:40Z"),
         "{reason}"
     );
-    assert!(store.unranked.is_some());
 }
 
 /// A first scan that reads short trims no store and names the incomplete scan, not a pass in slices.

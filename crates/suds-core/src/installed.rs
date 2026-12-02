@@ -329,6 +329,38 @@ fn ask_mise(
     Ok(output.stdout)
 }
 
+/// The executables in the `bin` directory and at the top of each installed version, by their metadata alone, as an
+/// earlier mise that offers no `bin-paths --json` holds them. An absent directory holds none, and every other failure
+/// of a reading refuses the listing with its reason.
+fn conventional_exports(tools: &BTreeMap<String, Vec<Listed>>) -> Result<Vec<Exported>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut exported = Vec::new();
+    for listed in tools.values().flatten().filter(|listed| listed.installed) {
+        for place in [listed.install_path.join("bin"), listed.install_path.clone()] {
+            let entries = match fs::read_dir(&place) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(format!("could not read {}: {err}", place.display())),
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|err| format!("could not read {}: {err}", place.display()))?;
+                let path = entry.path();
+                let Ok(metadata) = fs::metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                    exported.push(Exported {
+                        name: entry.file_name().to_string_lossy().into_owned(),
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    Ok(exported)
+}
+
 /// mise's listing of the versions that it installed or that its configuration names, as mise states it from the
 /// root directory, with the programs that each installed version exports.
 #[derive(Debug, Clone)]
@@ -350,9 +382,16 @@ impl Listing {
             }
         }
         let exported = if arguments.len() > 2 {
-            let output = ask_mise(mise, arguments, runner)?;
-            serde_json::from_slice(&output)
-                .map_err(|err| format!("could not read mise's programs: {err}"))?
+            match ask_mise(mise, arguments, runner) {
+                Ok(output) => serde_json::from_slice(&output)
+                    .map_err(|err| format!("could not read mise's programs: {err}"))?,
+                // An earlier mise offers no `bin-paths --json`, so Suds lists the programs that each installed
+                // version holds where mise puts them. Each still meets the selection's qualification.
+                Err(reason) if reason.contains("unexpected argument '--json'") => {
+                    conventional_exports(&tools)?
+                }
+                Err(reason) => return Err(reason),
+            }
         } else {
             Vec::new()
         };

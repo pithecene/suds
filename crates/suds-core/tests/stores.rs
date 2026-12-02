@@ -30,6 +30,12 @@ fn native_node() -> &'static Path {
     NODE.get_or_init(|| compile_native("node", &[]))
 }
 
+/// A native program that prints its arguments, which stands in for a native pnpm whatever name it runs under.
+fn native_echo() -> &'static Path {
+    static ECHO: OnceLock<PathBuf> = OnceLock::new();
+    ECHO.get_or_init(|| compile_native("echo", &["--cfg", "echo"]))
+}
+
 /// A native launcher that states the shell as the Node that runs, as a launcher that hands its work to another Node
 /// does.
 fn native_launcher() -> &'static Path {
@@ -499,7 +505,7 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
         [
             format!("go clean -modcache | GOMODCACHE={stores}/go.module-cache | /"),
             format!(
-                "pnpm store prune --store-dir {} | | /",
+                "pnpm store prune --store-dir {} --config.use-node-version= --config.update-notifier=false | | /",
                 stubs.pnpm_store().display()
             ),
             format!("ccache --trim-dir {stores}/ccache.cache --trim-max-size 10485760Ki | | /"),
@@ -1139,7 +1145,7 @@ impl FakeMise {
         fs::write(root.join("exported.json"), "[]").unwrap();
         // Run through a shim, mise names no version outside a project and refuses, like the real shim.
         let script = format!(
-            "#!/bin/sh\nname=$(basename \"$0\")\nif [ \"$name\" != mise ]; then echo \"mise ERROR No version is set for shim: $name\" >&2; exit 1; fi\necho \"$MISE_OFFLINE $*\" >> \"{root}/calls\"\nif [ \"$1\" = ls ]; then cat \"{root}/listing.json\"; else cat \"{root}/exported.json\"; fi\n",
+            "#!/bin/sh\nname=$(basename \"$0\")\nif [ \"$name\" != mise ]; then echo \"mise ERROR No version is set for shim: $name\" >&2; exit 1; fi\necho \"$MISE_OFFLINE $*\" >> \"{root}/calls\"\nif [ \"$1\" = bin-paths ] && [ -f \"{root}/without-json\" ]; then echo \"error: unexpected argument '--json' found\" >&2; exit 2; fi\nif [ \"$1\" = ls ]; then cat \"{root}/listing.json\"; else cat \"{root}/exported.json\"; fi\n",
             root = root.display()
         );
         program(&root.join("bin/mise"), &script, "755");
@@ -1602,6 +1608,23 @@ fn a_go_cache_without_a_recorded_identity_plans_no_eviction() {
     assert!(reason.contains("recorded no identity"), "{reason}");
 }
 
+/// An earlier mise offers no `bin-paths --json`, so the selection finds the installation's programs where mise puts
+/// them, and the trim runs the sole compatible installation as it does with a later mise.
+#[test]
+fn an_earlier_mise_without_json_programs_still_selects_the_installation() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    fs::write(mise.root().join("without-json"), "").unwrap();
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    assert_eq!(
+        bound_program(&plan, "pnpm.store"),
+        installation.join("pnpm")
+    );
+}
+
 /// An installation that disappears after the plan refuses the trim, and no program runs.
 #[test]
 fn an_installation_that_disappears_refuses_the_trim() {
@@ -1946,9 +1969,9 @@ fn a_native_pnpm_answers_without_node() {
     let mise = FakeMise::new();
     let installation = mise.root().join("installs/pnpm/12.15.0");
     fs::create_dir_all(&installation).unwrap();
-    // A link to the system's `echo` stands for a native pnpm, and it answers with its own arguments. macOS refuses a
-    // copy of a system program, and the link resolves to the native file itself.
-    std::os::unix::fs::symlink("/bin/echo", installation.join("pnpm")).unwrap();
+    // A native program that answers with its own arguments stands for a native pnpm. A system's `echo` may refuse to
+    // run under another name, so the test compiles its own.
+    copy_native(native_echo(), &installation.join("pnpm"));
     mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
     let programs = Programs {
         node: PathBuf::from("absent-node"),
@@ -1956,7 +1979,8 @@ fn a_native_pnpm_answers_without_node() {
     };
     let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
     assert!(reason.contains("which the store lacks"), "{reason}");
-    assert!(!reason.contains("node"), "{reason}");
+    // A selection that asked for Node would name the Node that it lacks.
+    assert!(!reason.contains("absent-node"), "{reason}");
 }
 
 /// A launcher script that starts its runtime by itself proves no Node, so the selection refuses it.

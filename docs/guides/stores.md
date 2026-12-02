@@ -19,7 +19,7 @@ would run, and changes nothing.
 | :--- | :--- | :--- | :--- |
 | `go.build-cache` | 10 GiB | Suds evicts entries itself | The least recently used entries beyond the budget |
 | `go.module-cache` | 10 GiB | `go clean -modcache` | Every downloaded module |
-| `pnpm.store` | 10 GiB | `pnpm store prune --store-dir DIR` | Each package file that no project holds by a hard link |
+| `pnpm.store` | 10 GiB | `pnpm store prune --store-dir DIR --config.use-node-version= --config.update-notifier=false` | Each package file that no project holds by a hard link |
 | `ccache.cache` | 10 GiB | `ccache --trim-dir DIR --trim-max-size SIZE` | The least recently used results beyond the budget |
 | `mise.installs` | 20 GiB | `mise prune --yes` | Each tool version that no tracked configuration names |
 | `conan.cache` | 20 GiB | `conan cache clean "*" --build --temp` | The build folders and the temporaries of every package |

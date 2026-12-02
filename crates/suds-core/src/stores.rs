@@ -505,6 +505,8 @@ impl Trim {
             word("path"),
             word("--store-dir"),
             native(store),
+            word(PNPM_NO_DOWNLOAD[0]),
+            word(PNPM_NO_DOWNLOAD[1]),
         ];
         // The question runs under the run's own budget, so a cancellation or a deadline stops it.
         let runner = HelperRunner::new(HelperPolicy {
@@ -691,6 +693,8 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
                 word("prune"),
                 word("--store-dir"),
                 native(path?),
+                word(PNPM_NO_DOWNLOAD[0]),
+                word(PNPM_NO_DOWNLOAD[1]),
             ],
             "each package file that no project holds by a hard link",
         ),
@@ -1150,6 +1154,14 @@ fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String>
     }
     Ok(None)
 }
+
+/// The settings that keep pnpm from fetching anything: a `use-node-version` in the user's configuration would
+/// download Node before any command answers, and the update notifier asks the registry. A setting on the command
+/// line overrides every configuration file, where an empty variable does not.
+const PNPM_NO_DOWNLOAD: [&str; 2] = [
+    "--config.use-node-version=",
+    "--config.update-notifier=false",
+];
 
 /// The variables through which Node loads a project's code or writes outside the store. `NODE_OPTIONS` preloads a
 /// module, and `NODE_PATH` adds modules. The others name files that Node writes: coverage, a compile cache, and
@@ -1801,6 +1813,8 @@ fn serves_layout(
                 OsStr::new("path"),
                 OsStr::new("--store-dir"),
                 store.as_os_str(),
+                OsStr::new(PNPM_NO_DOWNLOAD[0]),
+                OsStr::new(PNPM_NO_DOWNLOAD[1]),
             ];
             let answer = answered_path(&ask(runner, program, &arguments, variables)?);
             layout_within(store, &answer).map(Some)

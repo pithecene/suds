@@ -2,8 +2,9 @@
 # run with a published tag. Each platform's job runs on that platform, checks
 # the archive against its published checksum, and runs the archive's command.
 # The notes job compares the release's body on GitHub with the notes that the
-# tag holds, as the release published them. The run's token writes nothing, so
-# the run changes no release.
+# tag holds, as the release published them, or with the correction that
+# `release-notes/<tag>.md` holds. The run's token writes nothing, so the run
+# changes no release.
 
 name: 🩺 Verify Published
 
@@ -94,14 +95,22 @@ jobs:
         with:
           persist-credentials: false
 
-      # The release published the notes that release-notes.sh extracts from the tag, so the body must match them.
-      - name: 🔎 Compare the Published Body with the Tag's Notes
+      # The release published the notes that release-notes.sh extracts from the tag, so the body must match them. A
+      # correction in `release-notes/<tag>.md` replaces them, as the links of each reference did for 0.1.11 and
+      # 0.1.12. It may only give each bare reference its link, line for line, so every other line stays the checked one.
+      - name: 🔎 Compare the Published Body with the Release's Notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |-
           git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
-          sh .github/scripts/release-notes.sh "${TAG}" "$RUNNER_TEMP/expected.md"
+          sh .github/scripts/release-notes.sh "${TAG}" "$RUNNER_TEMP/tagged.md"
+          cp "$RUNNER_TEMP/tagged.md" "$RUNNER_TEMP/expected.md"
+          correction="release-notes/${TAG}.md"
+          if [ -f "$correction" ]; then
+            sh .github/scripts/check-correction.sh "$RUNNER_TEMP/tagged.md" "$correction"
+            cp "$correction" "$RUNNER_TEMP/expected.md"
+          fi
           gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/body.md"
           # GitHub keeps no trailing newline of a body, so both sides lose theirs before the comparison.
           expected="$(cat "$RUNNER_TEMP/expected.md")"
@@ -110,7 +119,7 @@ jobs:
             printf '%s\n' "$expected" > "$RUNNER_TEMP/expected.trimmed.md"
             printf '%s\n' "$published" > "$RUNNER_TEMP/published.trimmed.md"
             diff "$RUNNER_TEMP/expected.trimmed.md" "$RUNNER_TEMP/published.trimmed.md" || true
-            echo "the published body of ${TAG} differs from the notes that the tag holds" >&2
+            echo "the published body of ${TAG} differs from the release's notes" >&2
             exit 1
           fi
-          echo "the published body of ${TAG} matches the tag's notes"
+          echo "the published body of ${TAG} matches the release's notes"

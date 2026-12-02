@@ -359,12 +359,17 @@ impl Listing {
         Ok(Listing { tools, exported })
     }
 
-    /// Each installed version that exports a program named `name`, and each refusal of a program that Suds could not
-    /// read. Last come the versions that mise's global configuration names but that cannot supply the program.
-    fn installations(&self, name: &str) -> (Vec<Installation>, Vec<String>, Vec<String>) {
+    /// Each installed version that exports a program named `name`, each refusal of a program apart from the
+    /// configured version's, and each configured version that cannot supply the program. Last come the refusals of
+    /// the configured version's own programs, which its outcome keeps.
+    fn installations_with_configured(
+        &self,
+        name: &str,
+    ) -> (Vec<Installation>, Vec<String>, Vec<String>, Vec<String>) {
         let mut found = Vec::new();
         let mut refusals = Vec::new();
         let mut missing = Vec::new();
+        let mut configured_refusals = Vec::new();
         let tool = tool_of(name);
         for (listed_tool, versions) in &self.tools {
             for listed in versions {
@@ -422,12 +427,14 @@ impl Listing {
                         listed.version,
                         refused.join("; ")
                     ));
+                } else if provider {
+                    configured_refusals.extend(refused);
                 } else {
                     refusals.extend(refused);
                 }
             }
         }
-        (found, refusals, missing)
+        (found, refusals, missing, configured_refusals)
     }
 }
 
@@ -470,7 +477,8 @@ pub fn select<T>(
     name: &str,
     serves: &mut dyn FnMut(&Installation) -> Result<T, String>,
 ) -> Result<(Installation, T), String> {
-    let (mut found, mut refusals, missing) = listing.installations(name);
+    let (mut found, mut refusals, missing, configured_refusals) =
+        listing.installations_with_configured(name);
     if !missing.is_empty() {
         return Err(format!(
             "mise's global configuration names {}",
@@ -500,7 +508,8 @@ pub fn select<T>(
         // Exports of one version count in the order of their paths, like the selection's tie between equals.
         let mut active = active;
         active.sort_by(|a, b| a.program.cmp(&b.program));
-        let mut reasons = Vec::new();
+        // The configured version's own refused programs keep their reasons beside those of the programs tried.
+        let mut reasons = configured_refusals;
         for selected in &active {
             match serves(selected) {
                 Ok(carried) => return Ok((selected.clone(), carried)),

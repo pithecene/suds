@@ -124,6 +124,7 @@ fn store(id: &str, ecosystem: Ecosystem, gib: u64, status: StoreStatus) -> Store
         },
         owner: None,
         identity: None,
+        marker_identity: None,
     }
 }
 
@@ -190,8 +191,28 @@ fn engine() -> Result<EngineUsage, String> {
     })
 }
 
-/// A plan of `scan` at `now`, before the binding of its programs.
+/// The device and inode of the directory at `path`, where one stands.
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+/// A plan of `scan` at `now`, before the binding of its programs. As the scan does, the plan records the identity
+/// of each store directory that stands, and of npm's marker, where a test sets none itself.
 fn plan_unbound(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
+    let mut scan = scan.clone();
+    for store in &mut scan.stores {
+        if store.identity.is_none() {
+            store.identity = directory_identity(&store.path);
+        }
+        if store.marker_identity.is_none() && store.id == "npm.cache" {
+            store.marker_identity = directory_identity(&store.path.join("_cacache"));
+        }
+    }
+    let scan = &scan;
     let budgets = Budgets::default();
     let engine = engine();
     plan_stores(
@@ -2127,4 +2148,52 @@ fn a_store_that_changed_since_the_scan_blocks_the_trim() {
         reason.contains("changed since the scan measured it"),
         "{reason}"
     );
+}
+
+/// An npm whose answer reads as no npm version cannot serve the store, although its leading number passes npm 5.
+#[test]
+fn an_npm_with_a_malformed_version_blocks_the_trim() {
+    let (_stubs, _mise, _node, programs) = npm_distribution("#!/bin/sh\necho 6.not-a-version\n");
+    let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
+    let reason = blocked_reason(&plan, "npm.cache");
+    assert!(reason.contains("no version of npm"), "{reason}");
+}
+
+/// A mise named by a path relative to the caller's directory reads no listing, so a program that only mise would
+/// supply stays without a tool and mise never runs.
+#[test]
+fn a_relative_path_to_mise_reads_no_listing() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let programs = Programs {
+        pnpm: PathBuf::from("pnpm"),
+        mise: PathBuf::from("./mise"),
+        ..mise.programs(&stubs)
+    };
+    let plan = mise.plan_pnpm(&programs);
+    assert!(!matches!(
+        decision(&plan, "pnpm.store"),
+        Decision::Trim { .. }
+    ));
+    assert_eq!(mise.calls(), "");
+}
+
+/// A program that mise lists but that leads to a shim of mise names no installation, so the selection refuses it.
+#[test]
+fn an_export_that_leads_to_a_shim_is_refused() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.root().join("installs/pnpm/12.15.0");
+    fs::create_dir_all(&installation).unwrap();
+    std::os::unix::fs::symlink(mise.shim("pnpm"), installation.join("pnpm")).unwrap();
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let exported =
+        serde_json::json!([{"name": "pnpm", "path": installation.join("pnpm"), "symlink": true}]);
+    fs::write(mise.root().join("exported.json"), exported.to_string()).unwrap();
+    let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
+    assert!(reason.contains("shim of mise"), "{reason}");
 }

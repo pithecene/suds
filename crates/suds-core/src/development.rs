@@ -179,16 +179,33 @@ pub struct Store {
     /// The device and inode of the directory that the scan measured, where
     /// it stood, so a plan binds the directory that supplied the measure.
     pub identity: Option<(u64, u64)>,
+    /// The device and inode of the store's first marker, where it is a
+    /// directory, as npm's `_cacache` is.
+    pub marker_identity: Option<(u64, u64)>,
 }
 
 /// The device and inode of the directory at `path`, without following a
 /// link, or none where no directory stands there.
-fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+fn directory_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|metadata| metadata.is_dir())
-        .map(|metadata| (metadata.dev(), metadata.ino()))
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some((metadata.dev(), metadata.ino()))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The identity of the directory at `path`, recording a failure of the
+/// reading in `scan`, so a store whose identity is unknown states why.
+fn recorded_identity(scan: &mut SharedScan, path: &Path) -> Option<(u64, u64)> {
+    match directory_identity(path) {
+        Ok(identity) => identity,
+        Err(err) => {
+            scan.record_error(path, &err);
+            None
+        }
+    }
 }
 
 /// One directory that the caller named as a place to look for checkouts.
@@ -1042,6 +1059,8 @@ pub(crate) fn inspect_with_tracker(
                 continue;
             }
             let deferred_before = scan.directories_deferred();
+            // The identity before the walk and after it must agree, so the measure belongs to one directory.
+            let identity_before = recorded_identity(&mut scan, &path);
             let examined = examine_store(&path, environment.home.as_deref());
             if let Err(err) = &examined {
                 scan.record_error(&path, err);
@@ -1079,7 +1098,24 @@ pub(crate) fn inspect_with_tracker(
                 scan.discard_dedup();
                 remaining_stores = true;
             }
-            let identity = present.then(|| directory_identity(&path)).flatten();
+            let identity_after = recorded_identity(&mut scan, &path);
+            let identity = if present && identity_before == identity_after {
+                identity_after
+            } else {
+                if present {
+                    scan.record_error(
+                        &path,
+                        &io::Error::other(
+                            "another directory took the store's place during its walk",
+                        ),
+                    );
+                }
+                None
+            };
+            let marker_identity = spec
+                .markers
+                .first()
+                .and_then(|marker| recorded_identity(&mut scan, &path.join(marker)));
             found.stores.push(Store {
                 id: spec.id.to_owned(),
                 class: spec.class,
@@ -1089,6 +1125,7 @@ pub(crate) fn inspect_with_tracker(
                 measure,
                 owner: None,
                 identity,
+                marker_identity,
             });
             let errors = scan.error_count();
             report_stores(&mut report, &found.stores, &mut stores_reported, errors);
@@ -1343,7 +1380,7 @@ impl Found {
             }
             Claim::Toolchain(ecosystem) => {
                 let measure = measure_whole(scan, &path);
-                let identity = directory_identity(&path);
+                let identity = recorded_identity(scan, &path);
                 self.stores.push(Store {
                     id: format!("{}.checkout", ecosystem.label()),
                     class: StoreClass::Toolchain,
@@ -1353,11 +1390,12 @@ impl Found {
                     measure,
                     owner: owner.map(Path::to_path_buf),
                     identity,
+                    marker_identity: None,
                 });
             }
             Claim::Machine => {
                 let measure = measure_whole(scan, &path);
-                let identity = directory_identity(&path);
+                let identity = recorded_identity(scan, &path);
                 self.stores.push(Store {
                     id: "lima.machine".to_owned(),
                     class: StoreClass::Machine,
@@ -1367,6 +1405,7 @@ impl Found {
                     measure,
                     owner: owner.map(Path::to_path_buf),
                     identity,
+                    marker_identity: None,
                 });
             }
             // Build state outside a checkout has no owner, so the profile

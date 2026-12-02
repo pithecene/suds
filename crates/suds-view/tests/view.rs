@@ -205,6 +205,7 @@ fn store(id: &str, bytes: u64) -> Store {
         measure: measure(bytes, "2026-11-01T00:00:00Z"),
         owner: None,
         identity: None,
+        marker_identity: None,
     }
 }
 

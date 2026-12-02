@@ -493,7 +493,7 @@ impl Trim {
 
     /// The reason a run must not act, where the program now names another layout of the store than the plan bound,
     /// as after a change of its configuration. The question reads state and changes none.
-    fn layout_refusal(&self) -> Option<String> {
+    fn layout_refusal(&self, tracker: &Arc<BudgetTracker>) -> Option<String> {
         let layout = self.layout.as_ref()?;
         let program = self.bound.first()?;
         let store = layout.as_path().parent()?;
@@ -503,7 +503,11 @@ impl Trim {
             word("--store-dir"),
             native(store),
         ];
-        let runner = HelperRunner::new(HelperPolicy::default());
+        // The question runs under the run's own budget, so a cancellation or a deadline stops it.
+        let runner = HelperRunner::new(HelperPolicy {
+            tracker: Some(Arc::clone(tracker)),
+            ..HelperPolicy::default()
+        });
         let output = runner.run(HelperSpec {
             operation: "layout check".to_owned(),
             program: program.lookup.as_path().to_path_buf(),
@@ -552,21 +556,26 @@ impl Trim {
             .any(|line| line.trim_end().ends_with(&refusal))
     }
 
-    fn run(&self, stopped: &dyn Fn() -> bool) -> Result<(), TrimFailure> {
+    fn run(&self, tracker: &Arc<BudgetTracker>) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
-        if let Some(reason) = self.refusal().or_else(|| self.layout_refusal()) {
-            return Err(TrimFailure::Refused(reason));
-        }
-        // The layout's question ran a program of its own, so the files and directories must still stand after it,
-        // and a stop of the run's budget during the question holds the trim.
         if let Some(reason) = self.refusal() {
             return Err(TrimFailure::Refused(reason));
         }
-        if stopped() {
+        // A stop of the run's budget during the layout's question holds the trim as stopped, whatever the question
+        // answered.
+        let layout = self.layout_refusal(tracker);
+        if tracker.is_stopped() {
             return Err(TrimFailure::Stopped(
                 "the run's budget stopped before the trim started".to_owned(),
             ));
+        }
+        if let Some(reason) = layout {
+            return Err(TrimFailure::Refused(reason));
+        }
+        // The layout's question ran a program of its own, so the files and directories must still stand after it.
+        if let Some(reason) = self.refusal() {
+            return Err(TrimFailure::Refused(reason));
         }
         // The run starts the bound program, which the check above found unchanged, and a plan that bound no program
         // starts none.
@@ -800,6 +809,9 @@ pub struct Entry {
     /// its measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<(u64, u64)>,
+    /// The device and inode of the store's first marker directory as the scan saw it, such as npm's `_cacache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_identity: Option<(u64, u64)>,
     #[serde(flatten)]
     pub decision: Decision,
 }
@@ -1043,6 +1055,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             measured_bytes: (store.status != StoreStatus::Unreadable).then_some(measured),
             budget_bytes: budget,
             identity: store.identity,
+            marker_identity: store.marker_identity,
             decision,
         });
     }
@@ -1054,6 +1067,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             measured_bytes: None,
             budget_bytes: None,
             identity: None,
+            marker_identity: None,
             decision: Decision::Audit {
                 reason: reason.clone(),
             },
@@ -1091,6 +1105,14 @@ fn inherited_search(programs: &Programs) -> Vec<PathBuf> {
 /// The file that `program` names: itself where it is a path, or the first program of that name on `search`. A
 /// failure to read a place other than its absence refuses the search with its reason.
 fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    // A relative path names a place in the caller's directory, and each trim runs from the root, so no search
+    // stands in for it.
+    if !program.is_absolute() && program.components().count() > 1 {
+        return Err(format!(
+            "{} names a path relative to the caller's directory",
+            program.display()
+        ));
+    }
     let holds =
         |path: &Path| runs(path).map_err(|err| format!("could not read {}: {err}", path.display()));
     if program.is_absolute() {
@@ -1105,10 +1127,13 @@ fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String>
     Ok(None)
 }
 
-/// The variables through which Node loads code before a program's own, such as a project's module that
-/// `NODE_OPTIONS` names. A probe and a trim run without them, so no discovery runs a project's script.
+/// The variables through which Node loads a project's code or writes outside the store: a module that
+/// `NODE_OPTIONS` preloads, the modules that `NODE_PATH` adds, and the coverage that `NODE_V8_COVERAGE` writes. A
+/// probe and a trim run without them, so no discovery runs a project's script or writes a file.
 fn preloads() -> Vec<OsString> {
-    vec![OsString::from("NODE_OPTIONS")]
+    ["NODE_OPTIONS", "NODE_PATH", "NODE_V8_COVERAGE"]
+        .map(OsString::from)
+        .to_vec()
 }
 
 /// The search path of a command that the selected Node runs: Node's directory first, for any program that the
@@ -1418,9 +1443,15 @@ impl ProgramSelection {
     ) -> Result<(PathBuf, T), String> {
         let listing = self.listing(origin, target)?;
         let (selected, carried) = installed::select(&listing, name, &mut |candidate| {
-            // A program that mise lists may itself lead to another manager's dispatcher.
+            // A program that mise lists may itself lead to a dispatcher, of mise or of another manager.
             if let Some(reason) = dispatcher(&candidate.program) {
                 return Err(reason);
+            }
+            if self.shim_target(&candidate.program).is_some() {
+                return Err(format!(
+                    "{} leads to a shim of mise, not to an installation",
+                    candidate.program.display()
+                ));
             }
             serves(self, &candidate.program)
         })?;
@@ -1433,14 +1464,6 @@ impl ProgramSelection {
         program: &Path,
         serves: &mut dyn FnMut(&mut Self, &Path) -> Result<T, String>,
     ) -> Result<(PathBuf, T), String> {
-        // A relative path names a place in the caller's directory, and each trim runs from the root, so the
-        // selection refuses it rather than search for it.
-        if !program.is_absolute() && program.components().count() > 1 {
-            return Err(format!(
-                "{} names a path relative to the caller's directory",
-                program.display()
-            ));
-        }
         if let Some(found) = locate(program, &self.inherited)? {
             return self.candidate(&found, serves);
         }
@@ -1494,7 +1517,10 @@ impl ProgramSelection {
                 continue;
             };
             let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
-            let measured = entry.identity;
+            let measured = Measured {
+                store: entry.identity,
+                marker: entry.marker_identity,
+            };
             entry.decision =
                 match bind_trim(self, programs, trim, &entry.id, store.as_deref(), measured) {
                     Ok(trim) => Decision::Trim { trim },
@@ -1580,6 +1606,20 @@ fn stated_version(text: &[u8], prefix: &str) -> Option<installed::Version> {
     Some(installed::Version::parse(version))
 }
 
+/// The version that npm states, which must read as three release numbers with an optional prerelease, as npm
+/// writes it.
+fn npm_version(answer: &[u8]) -> Option<installed::Version> {
+    let text = String::from_utf8_lossy(answer);
+    let line = text.lines().next()?.trim();
+    let release = line.split(['-', '+']).next()?;
+    let parts: Vec<&str> = release.split('.').collect();
+    let numeric = parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    numeric.then(|| installed::Version::parse(line))
+}
+
 /// The path that `answer` names, as native bytes without the line's end.
 fn answered_path(answer: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -1655,7 +1695,7 @@ fn serves_layout(
         ("npm.cache", _) => {
             let answer = ask(runner, program, &[OsStr::new("--version")], variables)?;
             let version =
-                stated_version(&answer, "").ok_or_else(|| "it states no version".to_owned())?;
+                npm_version(&answer).ok_or_else(|| "it states no version of npm".to_owned())?;
             if version.at_least(&[5]) {
                 Ok(None)
             } else {
@@ -1725,6 +1765,13 @@ fn other_layouts(store: &Path, layout: &Path) -> Result<Vec<String>, String> {
     Ok(others)
 }
 
+/// The identities of the directories that the scan measured for a store: its own and its first marker's.
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    store: Option<(u64, u64)>,
+    marker: Option<(u64, u64)>,
+}
+
 /// What one candidate carries out of the selection's question: the files that answered, the entry point that Node
 /// ran, the search path that it answered under, and the directory of the store's layout.
 struct Served {
@@ -1770,8 +1817,12 @@ fn bind_trim(
     trim: &Trim,
     id: &str,
     store: Option<&Path>,
-    measured: Option<(u64, u64)>,
+    measured: Measured,
 ) -> Result<Trim, String> {
+    let Measured {
+        store: measured,
+        marker,
+    } = measured;
     let inherited = selection.inherited.clone();
     let name = trim
         .program
@@ -1807,8 +1858,14 @@ fn bind_trim(
             }
             Launch::Entry { entry, node } => (entry, node),
         };
-        // The entry point that Node runs must be no proxy of Corepack, which may download its program.
-        if installed::corepack_proxy(&entry, &name)? {
+        // The plan binds the entry point once, and that bound file must be no proxy of Corepack, which may download
+        // its program.
+        let bound_entry = if entry == program.lookup.as_path() {
+            program.clone()
+        } else {
+            Executable::bind(&entry)?
+        };
+        if installed::corepack_proxy(bound_entry.path.as_path(), &name)? {
             return Err(format!(
                 "{} is a proxy of Corepack, which may download its program",
                 entry.display()
@@ -1833,11 +1890,8 @@ fn bind_trim(
             }
             // The plan binds Node, the entry point by the path that found it, and the launcher where it is
             // another file. Node receives the entry's exact resolved file.
-            let mut bound = vec![runtime];
-            if entry == program.lookup.as_path() {
-                bound.push(program.clone());
-            } else {
-                bound.push(Executable::bind(&entry)?);
+            let mut bound = vec![runtime, bound_entry.clone()];
+            if entry != program.lookup.as_path() {
                 bound.push(program.clone());
             }
             let exact = bound[1].path.as_path().to_path_buf();
@@ -1895,18 +1949,25 @@ fn bind_trim(
     // removal outside the store.
     if let Some(store) = store {
         let bound = BoundDirectory::bind(store)?;
-        // The store that the plan binds must be the directory whose measure the plan carries.
-        if measured.is_some() && bound.identity != measured {
+        // The store that the plan binds must be the directory whose measure the plan carries. A present store whose
+        // identity the scan could not record proves no measure.
+        if bound.identity.is_some() && bound.identity != measured {
             return Err(format!(
-                "{} changed since the scan measured it",
+                "{} changed since the scan measured it, or the scan recorded no identity of it",
                 store.display()
             ));
         }
         trim.directories.push(bound);
-        // The trim of npm removes `_cacache`, which is also its marker, so that directory binds too.
+        // The trim of npm removes `_cacache`, which is also its marker, so that directory binds as the scan saw it.
         if id == "npm.cache" {
-            trim.directories
-                .push(BoundDirectory::bind(&store.join("_cacache"))?);
+            let cache = BoundDirectory::bind(&store.join("_cacache"))?;
+            if cache.identity.is_some() && cache.identity != marker {
+                return Err(format!(
+                    "{} is not the directory that the scan found as npm's marker",
+                    store.join("_cacache").display()
+                ));
+            }
+            trim.directories.push(cache);
         }
     }
     if let (Some(store), Some(layout)) = (store, served.layout) {
@@ -1946,6 +2007,7 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             measured_bytes: Some(measured),
             budget_bytes: budget,
             identity: None,
+            marker_identity: None,
             decision,
         });
     }
@@ -1962,6 +2024,7 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             ),
             budget_bytes: None,
             identity: None,
+            marker_identity: None,
             decision: Decision::AwaitsPerson {
                 names: usage
                     .unused_named_volumes
@@ -1978,6 +2041,7 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             measured_bytes: Some(usage.volumes_in_use.iter().map(|(_, bytes)| bytes).sum()),
             budget_bytes: None,
             identity: None,
+            marker_identity: None,
             decision: Decision::Audit {
                 reason: volumes_in_use_reason(&usage.volumes_in_use),
             },
@@ -2229,7 +2293,7 @@ fn run_trim(
             crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
             crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
         }),
-        Decision::Trim { trim } => trim.run(&|| tracker.is_stopped()),
+        Decision::Trim { trim } => trim.run(tracker),
         _ => Ok(()),
     };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.
@@ -2450,9 +2514,11 @@ mod launch_tests {
         let mut trim = Trim::new(&node, vec![word("store")], "test");
         trim.bound = vec![Executable::bind(&node).unwrap()];
         let command = trim.command().unwrap();
-        let removed = command
-            .get_envs()
-            .any(|(name, value)| name == "NODE_OPTIONS" && value.is_none());
-        assert!(removed);
+        for variable in ["NODE_OPTIONS", "NODE_PATH", "NODE_V8_COVERAGE"] {
+            let removed = command
+                .get_envs()
+                .any(|(name, value)| name == variable && value.is_none());
+            assert!(removed, "{variable}");
+        }
     }
 }

@@ -66,6 +66,7 @@ fn plan_row(entry: &Entry) -> Vec<String> {
         Decision::Evict { eviction } => ("evict", eviction.display()),
         Decision::Audit { reason } => ("audit", reason.clone()),
         Decision::Keep { reason } => ("keep", reason.clone()),
+        Decision::Blocked { reason } => ("blocked", reason.clone()),
         Decision::AwaitsPerson { names } => (
             "awaits a person",
             format!("{} named volumes that no container uses", names.len()),

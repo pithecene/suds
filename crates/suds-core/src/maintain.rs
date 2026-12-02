@@ -423,49 +423,122 @@ const SLICED_PASS: &str = "the scan of this pass spans more than one slice, so i
 /// Why a pass whose single scan read short trims no store.
 const INCOMPLETE_SCAN: &str = "the scan of this pass is incomplete, so it trimmed no store";
 
-/// The stores of `scan` that this slice measured whole, by the rule that counts them toward the pass's usage.
-fn completed_stores_of<'a>(
+/// What stopped a scan that left nothing for a later slice to resume.
+fn stop_of_scan(cause: StopCause) -> &'static str {
+    match cause {
+        StopCause::Cancelled => "a cancellation stopped the scan before it measured any work whole",
+        StopCause::EntryLimit => {
+            "the scan met its limit of entries before it measured any work whole"
+        }
+        StopCause::Deadline => "the scan met its deadline before it measured any work whole",
+    }
+}
+
+/// The stores that a slice found: those that it measured whole, and the others.
+struct SliceStores<'a> {
+    measured: Vec<&'a Store>,
+    unmeasured: Vec<&'a Store>,
+}
+
+/// Splits the stores of `scan` that exist by the rule that counts a store toward the pass's usage, so only a store
+/// that this slice measured whole states a measure.
+fn slice_stores<'a>(
     scan: &'a DevelopmentScan,
-    completed_checkouts: &'a HashSet<PathBuf>,
-    completed_stores: &'a HashSet<String>,
+    completed_checkouts: &HashSet<PathBuf>,
+    completed_stores: &HashSet<String>,
     count_workspaces: bool,
-) -> impl Iterator<Item = &'a Store> {
-    scan.stores.iter().filter(move |store| {
-        store_counted_in_completed(
+) -> SliceStores<'a> {
+    let mut slice = SliceStores {
+        measured: Vec::new(),
+        unmeasured: Vec::new(),
+    };
+    for store in &scan.stores {
+        if store.status == StoreStatus::Absent {
+            continue;
+        }
+        if store_counted_in_completed(
             store,
             completed_checkouts,
             completed_stores,
             count_workspaces,
-        )
-    })
+        ) {
+            slice.measured.push(store);
+        } else {
+            slice.unmeasured.push(store);
+        }
+    }
+    slice
 }
 
-/// Records in `report` why this run trimmed no store, and the outcome of each store that the pass measured.
-fn report_skipped_stores(
-    report: &mut MaintenanceReport,
-    reason: &str,
-    prior: &[state::StoreMeasure],
-    current: Vec<state::StoreMeasure>,
-    settings: &Settings,
-) {
+/// The budget of each store under `settings`.
+fn budgets_of(settings: &Settings) -> Budgets {
     let mut budgets = Budgets::default();
     for (id, bytes) in &settings.budgets {
         budgets.set(id, *bytes);
     }
-    report.unscheduled_stores = unscheduled_outcomes(prior, current, &budgets, reason);
+    budgets
+}
+
+/// Records in `report` why this run trimmed no store, and the outcome of each store that the pass found.
+fn report_skipped_stores(
+    report: &mut MaintenanceReport,
+    reason: &str,
+    prior: &[state::StoreMeasure],
+    slice: &SliceStores<'_>,
+    settings: &Settings,
+    now: i64,
+) {
+    let current = slice_store_measures(&slice.measured, &budgets_of(settings), now);
+    let mut outcomes = unscheduled_outcomes(prior, current, reason);
+    outcomes.extend(unmeasured_outcomes(prior, &slice.unmeasured));
+    report.unscheduled_stores = outcomes;
     report.stores_skipped = Some(reason.to_owned());
 }
 
-/// The measures of the stores that this slice measured whole, at `now`.
-fn slice_store_measures<'a>(
-    stores: impl Iterator<Item = &'a Store>,
+/// The outcome of each store that this slice found but did not measure whole, and that no earlier slice measured.
+fn unmeasured_outcomes(
+    prior: &[state::StoreMeasure],
+    stores: &[&Store],
+) -> Vec<stores::StoreOutcome> {
+    let measured_before: HashSet<(String, NativePath)> = prior.iter().map(store_key).collect();
+    let mut outcomes = Vec::new();
+    for store in stores {
+        let path = NativePath::new(store.path.clone());
+        if measured_before.contains(&(store.id.clone(), path.clone())) {
+            continue;
+        }
+        let reason = if store.status == StoreStatus::Unreadable {
+            "Suds could not examine the store"
+        } else {
+            "this slice did not measure the store whole"
+        };
+        outcomes.push(stores::StoreOutcome {
+            store: store.id.clone(),
+            path: Some(path),
+            state: stores::TrimState::NotMeasured,
+            reason: Some(reason.to_owned()),
+            measured_bytes: None,
+            after_bytes: None,
+            budget_bytes: None,
+            deficit_bytes: None,
+        });
+    }
+    outcomes
+}
+
+/// The measures of the stores that this slice measured whole, each with the budget that applied, at `now`.
+fn slice_store_measures(
+    stores: &[&Store],
+    budgets: &Budgets,
     now: i64,
 ) -> Vec<state::StoreMeasure> {
     stores
+        .iter()
         .map(|store| state::StoreMeasure {
             id: store.id.clone(),
             path: NativePath::new(store.path.clone()),
             allocated_bytes: store.measure.allocated_bytes,
+            budget_bytes: budgets.of(&store.id),
             measured_at: timestamp::format_utc(now),
         })
         .collect()
@@ -503,7 +576,6 @@ fn store_measures_after(
 fn unscheduled_outcomes(
     prior: &[state::StoreMeasure],
     current: Vec<state::StoreMeasure>,
-    budgets: &Budgets,
     reason: &str,
 ) -> Vec<stores::StoreOutcome> {
     let measured_now: HashSet<(String, NativePath)> = current.iter().map(store_key).collect();
@@ -519,7 +591,9 @@ fn unscheduled_outcomes(
     known
         .into_iter()
         .map(|measure| {
-            let budget_bytes = budgets.of(&measure.id);
+            // The budget that applied when the slice measured the store, so an edit of the settings between
+            // slices neither erases a deficit nor states one that no slice measured.
+            let budget_bytes = measure.budget_bytes;
             let deficit_bytes = budget_bytes
                 .filter(|budget| measure.allocated_bytes > *budget)
                 .map(|budget| measure.allocated_bytes - budget);
@@ -1021,15 +1095,24 @@ fn maintain_locked(
         || !seed_pending.is_empty()
         || !skip_stores.is_empty()
         || prior_workspaces_counted;
-    let unfinished_reason = if resumed_pass || slice.slice_capped || tracker.stop_cause().is_some()
-    {
-        SLICED_PASS
-    } else {
-        INCOMPLETE_SCAN
-    };
     let completed_checkout_set: HashSet<PathBuf> = completed_this_run.iter().cloned().collect();
     let completed_store_set: HashSet<String> = completed_stores_this_run.iter().cloned().collect();
     let count_workspaces = !prior_workspaces_counted && slice.workspaces_complete;
+    // A stop leaves the rest of the pass to a later slice only when the cursor records progress that the next run
+    // resumes. Otherwise the next run starts a fresh pass, so the reason names the stop itself.
+    let resumable = !completed_this_run.is_empty()
+        || !remaining_pending.is_empty()
+        || !completed_stores_this_run.is_empty()
+        || count_workspaces;
+    let stop_cause = tracker.stop_cause();
+    let unfinished_reason =
+        if resumed_pass || ((slice.slice_capped || stop_cause.is_some()) && resumable) {
+            SLICED_PASS.to_owned()
+        } else if let Some(cause) = stop_cause {
+            format!("{}, so it trimmed no store", stop_of_scan(cause))
+        } else {
+            INCOMPLETE_SCAN.to_owned()
+        };
     let empty_reclaimed = HashSet::new();
     let slice_completed_bytes = completed_slice_usage(
         &scan,
@@ -1129,12 +1212,14 @@ fn maintain_locked(
                     store_measures: store_measures_after(
                         &prior_store_measures,
                         slice_store_measures(
-                            completed_stores_of(
+                            &slice_stores(
                                 &scan,
                                 &completed_now_set,
                                 &completed_store_set,
                                 count_workspaces,
-                            ),
+                            )
+                            .measured,
+                            &budgets_of(settings),
                             initial_now,
                         ),
                     ),
@@ -1224,16 +1309,14 @@ fn maintain_locked(
             &mut report,
             reason,
             &prior_store_measures,
-            slice_store_measures(
-                completed_stores_of(
-                    &scan,
-                    &completed_checkout_set,
-                    &completed_store_set,
-                    count_workspaces,
-                ),
-                initial_now,
+            &slice_stores(
+                &scan,
+                &completed_checkout_set,
+                &completed_store_set,
+                count_workspaces,
             ),
             settings,
+            initial_now,
         );
         conclude(
             &mut report,
@@ -1266,18 +1349,16 @@ fn maintain_locked(
         )?;
         report_skipped_stores(
             &mut report,
-            unfinished_reason,
+            &unfinished_reason,
             &prior_store_measures,
-            slice_store_measures(
-                completed_stores_of(
-                    &scan,
-                    &completed_checkout_set,
-                    &completed_store_set,
-                    count_workspaces,
-                ),
-                initial_now,
+            &slice_stores(
+                &scan,
+                &completed_checkout_set,
+                &completed_store_set,
+                count_workspaces,
             ),
             settings,
+            initial_now,
         );
         conclude(
             &mut report,
@@ -1381,22 +1462,20 @@ fn maintain_locked(
         let reason = if single_pass_complete {
             "the run's budget stopped before the stores"
         } else {
-            unfinished_reason
+            unfinished_reason.as_str()
         };
         report_skipped_stores(
             &mut report,
             reason,
             &prior_store_measures,
-            slice_store_measures(
-                completed_stores_of(
-                    &scan,
-                    &completed_checkout_set,
-                    &completed_store_set,
-                    count_workspaces,
-                ),
-                initial_now,
+            &slice_stores(
+                &scan,
+                &completed_checkout_set,
+                &completed_store_set,
+                count_workspaces,
             ),
             settings,
+            initial_now,
         );
     }
     if stores_allowed {

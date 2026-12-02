@@ -293,7 +293,7 @@ fn leaves_a_store_within_its_budget_and_one_that_a_build_may_write() {
 }
 
 #[test]
-fn keeps_a_build_cache_inside_a_checkout_and_audits_one_that_it_cannot_read() {
+fn keeps_a_build_cache_inside_a_checkout_and_blocks_one_that_it_cannot_read() {
     let stubs = Stubs::new();
     let present = StoreStatus::Present;
     let mut inside = scan(vec![store("go.build-cache", Ecosystem::Go, 82, present)]);
@@ -310,7 +310,7 @@ fn keeps_a_build_cache_inside_a_checkout_and_audits_one_that_it_cannot_read() {
     absent.stores[0].path = PathBuf::from("/stores/absent");
     assert!(matches!(
         decision(&plan(&absent, &stubs.programs(), NOW), "go.build-cache"),
-        Decision::Audit { .. }
+        Decision::Blocked { .. }
     ));
 }
 
@@ -768,6 +768,32 @@ fn reports_each_stores_state_apart() {
     assert_eq!(uv.deficit_bytes, Some(11 * GIB - uv.budget_bytes.unwrap()));
     assert_eq!(outcome(&report, "npm.cache").deficit_bytes, None);
     assert_eq!(outcome(&report, "pnpm.store").deficit_bytes, None);
+    // A trim that never started left the store as the plan measured it, so the plan's measure states its deficit.
+    for id in ["conan.cache", "go.build-cache"] {
+        let store = outcome(&report, id);
+        let beyond = store.measured_bytes.unwrap() - store.budget_bytes.unwrap();
+        assert_eq!(store.deficit_bytes, Some(beyond), "{id}");
+    }
+}
+
+/// A Go cache that the eviction's check cannot read blocks the eviction in the plan, and the run reads it as
+/// blocked with its deficit, not as a store without a trim.
+#[test]
+fn a_failed_check_of_an_eviction_reads_as_blocked() {
+    let stubs = Stubs::new();
+    let mut absent = scan(vec![store(
+        "go.build-cache",
+        Ecosystem::Go,
+        82,
+        StoreStatus::Present,
+    )]);
+    absent.stores[0].path = PathBuf::from("/stores/absent");
+    let plan = plan(&absent, &stubs.programs(), NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let go = outcome(&report, "go.build-cache");
+    assert_eq!(go.state, TrimState::Blocked);
+    assert_eq!(go.deficit_bytes, Some(82 * GIB - go.budget_bytes.unwrap()));
 }
 
 /// A run that trims no store through a program outside Suds starts none, and each such store reads as not

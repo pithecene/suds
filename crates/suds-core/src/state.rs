@@ -269,6 +269,8 @@ pub struct StoreMeasure {
     /// name that is no UTF-8.
     pub path: crate::organize::native::NativePath,
     pub allocated_bytes: u64,
+    /// The store's budget when the slice measured it, so a later slice states the deficit that this slice measured.
+    pub budget_bytes: Option<u64>,
     /// When the slice measured the store, in RFC 3339 form and UTC.
     pub measured_at: String,
 }

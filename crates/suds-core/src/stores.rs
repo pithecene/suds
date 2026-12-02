@@ -608,6 +608,9 @@ pub enum Decision {
     Audit { reason: String },
     /// The store exceeds its budget, and a rule keeps it for now.
     Keep { reason: String },
+    /// The store exceeds its budget and Suds trims it, but a check that the
+    /// trim needs failed, so the trim waits for a later plan.
+    Blocked { reason: String },
     /// The entries hold data that no program can regenerate, so they wait
     /// for a person.
     AwaitsPerson { names: Vec<String> },
@@ -830,7 +833,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
                         reason: "the cache lies inside a checkout".to_owned(),
                     },
                     Ok((eviction, false)) => Decision::Evict { eviction },
-                    Err(reason) => Decision::Audit { reason },
+                    Err(reason) => Decision::Blocked { reason },
                 }
             }
             (StoreStatus::Present, Some(budget)) => {
@@ -1105,6 +1108,7 @@ pub fn apply_with_tracker(
             }
             Decision::Audit { reason } => (TrimState::Unsupported, Some(reason.clone())),
             Decision::Keep { reason } => (TrimState::Protected, Some(reason.clone())),
+            Decision::Blocked { reason } => (TrimState::Blocked, Some(reason.clone())),
             Decision::AwaitsPerson { names } => (
                 TrimState::Protected,
                 Some(format!(
@@ -1231,13 +1235,11 @@ fn store_outcome(
     reason: Option<String>,
     after_bytes: Option<u64>,
 ) -> StoreOutcome {
-    // A trim that failed leaves the store's size unknown, so only a measure after the trim or the plan's own
-    // measure of an untrimmed store states a deficit.
+    // A program that ran and failed may have changed the store, so its size is unknown. A trim that never started
+    // left the store as the plan measured it, so that measure still states the deficit.
     let latest = match state {
         TrimState::Freed | TrimState::FreedNothing => after_bytes,
-        TrimState::Failed | TrimState::FailedToLaunch | TrimState::Blocked | TrimState::Stopped => {
-            None
-        }
+        TrimState::Failed => None,
         _ => entry.measured_bytes,
     };
     let deficit_bytes = match (latest, entry.budget_bytes) {

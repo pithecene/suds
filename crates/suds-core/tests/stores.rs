@@ -398,7 +398,8 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
     assert_eq!(summaries[0].trims[1].command, {
         let go = fs::canonicalize(stubs.programs().go).unwrap();
         format!(
-            "GOMODCACHE=/stores/go.module-cache {} clean -modcache",
+            "GOMODCACHE=/stores/go.module-cache PATH={} {} clean -modcache",
+            stubs.dir.path().display(),
             go.display()
         )
     });

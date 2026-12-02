@@ -106,12 +106,21 @@ struct Stubs {
 impl Stubs {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
-        // A stub compares each variable with the fixture's stores as data, so no path enters the script's source.
-        fs::write(
-            dir.path().join("stores-root"),
-            stores_root().as_os_str().as_encoded_bytes(),
-        )
-        .unwrap();
+        // A stub reads the fixture's stores and its log from files beside it, so no path enters the script's source.
+        // The entry points of npm and pnpm stand in `lib`.
+        for place in [dir.path().to_path_buf(), dir.path().join("lib")] {
+            fs::create_dir_all(&place).unwrap();
+            fs::write(
+                place.join("stores-root"),
+                stores_root().as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            fs::write(
+                place.join("log-path"),
+                dir.path().join("log").as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+        }
         for name in [
             "go", "pnpm", "ccache", "mise", "docker", "conan", "uv", "pip", "npm", "node",
         ] {
@@ -126,9 +135,7 @@ impl Stubs {
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nroot=$(/bin/cat \"{}\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
-                dir.path().join("stores-root").display(),
-                dir.path().join("log").display(),
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nhere=$(/usr/bin/dirname \"$0\")\nroot=$(/bin/cat \"$here/stores-root\")\nlog=$(/bin/cat \"$here/log-path\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"$log\"\necho refused >&2\nexit {status}\n",
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
@@ -1538,6 +1545,28 @@ fn a_store_without_a_directory_binds_no_trim() {
     let reason = blocked_reason(&plan(&scanned, &stubs.programs(), NOW), "npm.cache");
     assert!(
         reason.contains("the scan recorded no identity of it"),
+        "{reason}"
+    );
+}
+
+/// A Go build cache that is not the directory whose identity the scan recorded plans no eviction, since the
+/// eviction would bind whatever directory stands there now.
+#[test]
+fn a_go_cache_without_the_scans_identity_plans_no_eviction() {
+    let stubs = Stubs::new();
+    let cache = stubs.dir.path().join("go-build");
+    fs::create_dir_all(&cache).unwrap();
+    let mut scanned = scan(vec![store(
+        "go.build-cache",
+        Ecosystem::Go,
+        30,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path = cache;
+    scanned.stores[0].identity = Some((0, 0));
+    let reason = blocked_reason(&plan(&scanned, &stubs.programs(), NOW), "go.build-cache");
+    assert!(
+        reason.contains("not the directory that the scan measured"),
         "{reason}"
     );
 }

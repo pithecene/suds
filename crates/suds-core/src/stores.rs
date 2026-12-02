@@ -1021,9 +1021,23 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
                 let since = inputs
                     .now
                     .saturating_sub(i64::try_from(kept).unwrap_or(i64::MAX));
-                match Eviction::of(&store.path, budget, since).and_then(|eviction| {
-                    inside_checkout(&store.path).map(|inside| (eviction, inside))
-                }) {
+                // The eviction binds the directory that the scan measured, so a store whose identity the scan could
+                // not record, or that another directory replaced since, plans no removal.
+                let measured_identity = |eviction: Eviction| {
+                    if store.identity == Some((eviction.device, eviction.inode)) {
+                        Ok(eviction)
+                    } else {
+                        Err(format!(
+                            "{} is not the directory that the scan measured, or the scan recorded no identity of it",
+                            store.path.display()
+                        ))
+                    }
+                };
+                match Eviction::of(&store.path, budget, since)
+                    .and_then(measured_identity)
+                    .and_then(|eviction| {
+                        inside_checkout(&store.path).map(|inside| (eviction, inside))
+                    }) {
                     // A trim removes nothing beneath a checkout that a client
                     // may hold.
                     Ok((_, true)) => Decision::Keep {

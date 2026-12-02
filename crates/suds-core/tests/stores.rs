@@ -1180,7 +1180,7 @@ fn trim_of_plan<'a>(plan: &'a StoresPlan, id: &str) -> &'a suds_core::stores::Tr
 fn bound_program(plan: &StoresPlan, id: &str) -> PathBuf {
     let trim = trim_of_plan(plan, id);
     match &trim.entry {
-        Some(entry) => entry.as_path().to_path_buf(),
+        Some(_) => trim.bound[1].lookup.as_path().to_path_buf(),
         None => trim.bound[0].path.as_path().to_path_buf(),
     }
 }
@@ -1546,8 +1546,13 @@ fn the_selected_node_runs_the_entry_point_by_its_path() {
         &format!("#!/bin/sh\necho helper ran >> \"{}\"\n", log.display()),
         "755",
     );
-    let script = "#!/bin/sh\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v11\"; exit 0; fi\nhelper\n";
-    let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", script);
+    // The entry point starts a program of the fixture's directory and `basename`, which the system keeps in
+    // `/usr/bin` on Linux and macOS alike, so a search path without `/usr/bin` fails the test.
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v11\"; exit 0; fi\nhelper\necho \"utility $(basename /a/system)\" >> \"{}\"\n",
+        log.display()
+    );
+    let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", &script);
     let node = mise.root().join("installs/node/24.22.1");
     mise.node(&node.join("bin/node"));
     mise.list(&[
@@ -1563,10 +1568,12 @@ fn the_selected_node_runs_the_entry_point_by_its_path() {
     let plan = mise.plan_pnpm(&programs);
     let trim = trim_of_plan(&plan, "pnpm.store");
     assert_eq!(trim.bound[0].path.as_path(), node.join("bin/node"));
+    // Node receives the exact entry file, so its own search for a module chooses no other.
     assert_eq!(
         trim.entry.as_ref().unwrap().as_path(),
-        pnpm.join("bin/pnpm")
+        pnpm.join("lib/pnpm.cjs")
     );
+    assert_eq!(trim.bound[1].lookup.as_path(), pnpm.join("bin/pnpm"));
     let (_, search) = trim
         .environment
         .iter()
@@ -1583,14 +1590,13 @@ fn the_selected_node_runs_the_entry_point_by_its_path() {
         "{ran}"
     );
     assert!(ran.contains("helper ran"), "{ran}");
+    assert!(ran.contains("utility system"), "{ran}");
     assert!(!ran.contains("ambient node"), "{ran}");
 
-    // The selected Node disappears between the plan and the run, while another stands on the search path. The
-    // command that the run starts names Node by its path, so it fails, and the other Node never runs.
+    // The selected Node disappears after the plan, while another stands on the search path. The run refuses, and
+    // the other Node never runs. A unit test covers the disappearance between the run's check and its start.
     fs::remove_file(node.join("bin/node")).unwrap();
     fs::remove_file(&log).unwrap();
-    let started = trim.command().unwrap().output();
-    assert!(started.is_err(), "{started:?}");
     assert_eq!(mise.log(), "");
     assert_eq!(
         mise.apply(&stubs, &plan, "journal-again").state,
@@ -1731,4 +1737,21 @@ fn a_launcher_that_starts_its_own_runtime_blocks_the_trim() {
     mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
     let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
     assert!(reason.contains("starts its runtime by itself"), "{reason}");
+}
+
+/// A dispatcher of Volta or asdf chooses its program at each run, so the selection refuses it.
+#[test]
+fn a_dispatcher_of_another_version_manager_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let shims = mise.root().join("home/.asdf/shims");
+    fs::create_dir_all(&shims).unwrap();
+    program(&shims.join("pnpm"), "#!/bin/sh\nexit 0\n", "755");
+    let programs = Programs {
+        pnpm: shims.join("pnpm"),
+        ..mise.programs(&stubs)
+    };
+    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    assert!(reason.contains("dispatcher of asdf"), "{reason}");
 }

@@ -387,7 +387,10 @@ impl Listing {
                         listed.version
                     ));
                 }
-                for exported in exports {
+                // A configured installation blocks only when none of its programs can serve.
+                let mut usable = false;
+                let mut refused = Vec::new();
+                for exported in exports.iter().copied() {
                     let refusal = match corepack_proxy(&exported.path, name) {
                         Ok(false) => None,
                         Ok(true) => Some(format!(
@@ -397,20 +400,26 @@ impl Listing {
                         Err(reason) => Some(reason),
                     };
                     match refusal {
-                        None => found.push(Installation {
-                            tool: listed_tool.clone(),
-                            version: listed.version.clone(),
-                            program: exported.path.clone(),
-                            active: listed.configured(),
-                        }),
-                        // The operator's selection that cannot supply the program blocks the trim, and no older
-                        // version stands in.
-                        Some(reason) if provider => missing.push(format!(
-                            "{listed_tool} {}, whose {name} cannot serve: {reason}",
-                            listed.version
-                        )),
-                        Some(reason) => refusals.push(reason),
+                        None => {
+                            usable = true;
+                            found.push(Installation {
+                                tool: listed_tool.clone(),
+                                version: listed.version.clone(),
+                                program: exported.path.clone(),
+                                active: listed.configured(),
+                            });
+                        }
+                        Some(reason) => refused.push(reason),
                     }
+                }
+                if provider && !usable && !refused.is_empty() {
+                    missing.push(format!(
+                        "{listed_tool} {}, whose {name} cannot serve: {}",
+                        listed.version,
+                        refused.join("; ")
+                    ));
+                } else {
+                    refusals.extend(refused);
                 }
             }
         }

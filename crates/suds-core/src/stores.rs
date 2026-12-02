@@ -406,7 +406,7 @@ impl Trim {
     /// The command that the run starts once its checks pass: the bound program through the path that answered the
     /// selection's question, with the bound entry point first where the program is Node. None where the plan bound
     /// no program. The command names Node by its path, so no search for `node` chooses the runtime.
-    pub fn command(&self) -> Option<Command> {
+    fn command(&self) -> Option<Command> {
         let program = self.bound.first()?;
         let mut command = Command::new(program.lookup.as_path());
         if let Some(entry) = &self.entry {
@@ -992,6 +992,11 @@ const NATIVE_MAGIC: [[u8; 4]; 6] = [
 fn native_program(path: &Path) -> Result<bool, String> {
     use std::io::Read;
     let failed = |err: std::io::Error| format!("could not read {}: {err}", path.display());
+    // A special file such as a pipe could hold the opening open, so only a regular file is read.
+    let regular = fs::symlink_metadata(path).map_err(failed)?.is_file();
+    if !regular {
+        return Ok(false);
+    }
     let mut file = fs::File::open(path).map_err(failed)?;
     let mut magic = [0u8; 4];
     match file.read_exact(&mut magic) {
@@ -1029,55 +1034,111 @@ enum Launch {
     },
 }
 
-/// How the program `name` at `candidate` starts, as its installation proves it. Node's distribution keeps npm's entry
-/// point beside its own Node, so its launcher in `bin`, a script, need not run. A program whose file is JavaScript
-/// is an entry point. Any other launcher starts its runtime by means that no binding proves, so the selection
-/// refuses it.
-fn launch_of(candidate: &Path, name: &str) -> Result<Launch, String> {
-    if name == "npm"
-        && let Some(bin) = candidate.parent()
-        && let Some(installation) = bin.parent()
-    {
-        let entry = installation.join("lib/node_modules/npm/bin/npm-cli.js");
-        let node = bin.join("node");
-        let holds_node =
-            runs(&node).map_err(|err| format!("could not read {}: {err}", node.display()))?;
-        if file_stands(&entry)? && holds_node {
-            return Ok(Launch::Entry {
-                entry,
-                node: Some(node),
-            });
-        }
+/// The reason that `path` is a version manager's dispatcher, which chooses the program that it starts at each run, so
+/// starting it binds no program. Suds resolves only mise's dispatchers, through mise's listing, and refuses Volta's
+/// and asdf's.
+fn dispatcher(path: &Path) -> Option<String> {
+    let parts: Vec<&OsStr> = path.iter().collect();
+    let beneath = |first: &str, second: &str| {
+        parts
+            .windows(2)
+            .any(|pair| pair[0] == OsStr::new(first) && pair[1] == OsStr::new(second))
+    };
+    let resolved = fs::canonicalize(path).ok();
+    let named = |name: &str| {
+        resolved
+            .as_ref()
+            .and_then(|resolved| resolved.file_name())
+            .is_some_and(|file| file == OsStr::new(name))
+    };
+    if beneath(".volta", "bin") || named("volta-shim") {
+        return Some(format!(
+            "{} is a dispatcher of Volta, which chooses its program at each run",
+            path.display()
+        ));
     }
-    let resolved = fs::canonicalize(candidate)
-        .map_err(|err| format!("could not resolve {}: {err}", candidate.display()))?;
-    let javascript = resolved
+    if beneath(".asdf", "shims") {
+        return Some(format!(
+            "{} is a dispatcher of asdf, which chooses its program at each run",
+            path.display()
+        ));
+    }
+    None
+}
+
+/// How the program `name` at `candidate` starts, as its own file shows it, and the binding of that file. Suds binds
+/// the candidate first and classifies the bound file, so the classification and the binding name one file.
+///
+/// A program whose file is JavaScript is an entry point, and Node receives that exact file. Node's distribution
+/// keeps npm's entry point beside its own Node, so its `bin/npm` launcher, a script, need not run. Only pnpm comes as
+/// a native program that carries its own runtime. Any other launcher starts its runtime by means that no binding
+/// proves, so the selection refuses it.
+fn launch_of(candidate: &Path, name: &str) -> Result<(Launch, Executable), String> {
+    if let Some(reason) = dispatcher(candidate) {
+        return Err(reason);
+    }
+    let bound = Executable::bind(candidate)?;
+    let file = bound.path.as_path().to_path_buf();
+    let javascript = file
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| matches!(extension, "js" | "cjs" | "mjs"));
-    if javascript {
-        let beside = candidate.parent().map(|own| own.join("node"));
-        let node = match beside {
-            Some(beside)
-                if runs(&beside)
-                    .map_err(|err| format!("could not read {}: {err}", beside.display()))? =>
-            {
-                Some(beside)
-            }
-            _ => None,
-        };
-        return Ok(Launch::Entry {
-            entry: candidate.to_path_buf(),
-            node,
-        });
+    let launch = if javascript {
+        Launch::Entry {
+            entry: file.clone(),
+            node: beside_node(candidate)?,
+        }
+    } else if let Some(distribution) = npm_of_distribution(candidate, name)? {
+        distribution
+    } else if name == "pnpm" && native_program(&file)? {
+        Launch::Native
+    } else {
+        return Err(format!(
+            "{} is a launcher that starts its runtime by itself, so no binding proves which Node it runs",
+            candidate.display()
+        ));
+    };
+    // The file that the classification read must be the file that the plan binds.
+    if let Some(reason) = bound.refusal() {
+        return Err(format!("it changed while Suds read it: {reason}"));
     }
-    if native_program(&resolved)? {
-        return Ok(Launch::Native);
+    Ok((launch, bound))
+}
+
+/// The Node beside `candidate`, which a launcher's own installation holds, where one stands.
+fn beside_node(candidate: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(own) = candidate.parent() else {
+        return Ok(None);
+    };
+    let node = own.join("node");
+    let stands = runs(&node).map_err(|err| format!("could not read {}: {err}", node.display()))?;
+    Ok(stands.then_some(node))
+}
+
+/// npm's entry point and Node in the distribution of Node that holds `candidate` as its `bin/npm`.
+fn npm_of_distribution(candidate: &Path, name: &str) -> Result<Option<Launch>, String> {
+    if name != "npm" {
+        return Ok(None);
     }
-    Err(format!(
-        "{} is a launcher that starts its runtime by itself, so no binding proves which Node it runs",
-        candidate.display()
-    ))
+    let Some(bin) = candidate.parent() else {
+        return Ok(None);
+    };
+    let Some(installation) = bin.parent() else {
+        return Ok(None);
+    };
+    let entry = installation.join("lib/node_modules/npm/bin/npm-cli.js");
+    let Some(node) = beside_node(candidate)? else {
+        return Ok(None);
+    };
+    if !file_stands(&entry)? {
+        return Ok(None);
+    }
+    let entry = fs::canonicalize(&entry)
+        .map_err(|err| format!("could not resolve {}: {err}", entry.display()))?;
+    Ok(Some(Launch::Entry {
+        entry,
+        node: Some(node),
+    }))
 }
 
 /// The selection of the programs of one command: the search path, the mise that the search finds, mise's listing,
@@ -1090,7 +1151,8 @@ pub struct ProgramSelection {
     runner: Arc<HelperRunner>,
     /// mise's listing, with the mise file that wrote it.
     listing: Option<(Executable, installed::Listing)>,
-    resolved: Vec<Executable>,
+    /// Each program that the command resolved before its plan, by the path that it requested.
+    resolved: Vec<(PathBuf, Executable)>,
 }
 
 impl ProgramSelection {
@@ -1144,6 +1206,12 @@ impl ProgramSelection {
         }
         let writer = Executable::bind(&mise)?;
         let listing = installed::Listing::read(&mise, &self.runner)?;
+        // The listing takes two calls, and both must come from the same mise.
+        if let Some(reason) = writer.refusal() {
+            return Err(format!(
+                "mise changed while it listed its installations: {reason}"
+            ));
+        }
         self.listing = Some((writer, listing.clone()));
         Ok(listing)
     }
@@ -1203,7 +1271,8 @@ impl ProgramSelection {
         }
         let (found, ()) = self.program(program, &mut |_, _| Ok(()))?;
         let executable = Executable::bind(&found)?;
-        self.resolved.push(executable.clone());
+        self.resolved
+            .push((program.to_path_buf(), executable.clone()));
         Ok(Some(executable))
     }
 
@@ -1405,20 +1474,17 @@ struct Served {
     layout: Option<PathBuf>,
 }
 
-/// Binds the files of `invocation`, asks the question under `search`, and checks that the same files stood through
-/// the answer, so the plan binds the files that answered.
+/// Asks the question of `invocation`, whose files `bound` holds, under `search`, and checks that the same files
+/// stood through the answer, so the plan binds the files that answered.
 fn ask_bound(
     selection: &ProgramSelection,
     trim: &Trim,
     id: &str,
     store: Option<&Path>,
     invocation: &Invocation<'_>,
+    bound: Vec<Executable>,
     search: Option<OsString>,
 ) -> Result<Served, String> {
-    let mut bound = vec![Executable::bind(invocation.program)?];
-    if let Some(entry) = invocation.entry {
-        bound.push(Executable::bind(entry)?);
-    }
     let variables = variables_with_search(trim, search.as_ref());
     let layout = serves_layout(&selection.runner, id, store, invocation, variables)?;
     for executable in &bound {
@@ -1459,10 +1525,24 @@ fn bind_trim(
                 entry: None,
             };
             if !runs_on_node(id) {
-                return ask_bound(selection, trim, id, store, &alone, None);
+                let bound = vec![Executable::bind(candidate)?];
+                return ask_bound(selection, trim, id, store, &alone, bound, None);
             }
-            let (entry, beside) = match launch_of(candidate, &name)? {
-                Launch::Native => return ask_bound(selection, trim, id, store, &alone, None),
+            let (launch, program) = launch_of(candidate, &name)?;
+            let (entry, beside) = match launch {
+                // A native pnpm keeps the search path without its relative directories, as every trim does.
+                Launch::Native => {
+                    let search = search_with(None, &inherited)?;
+                    return ask_bound(
+                        selection,
+                        trim,
+                        id,
+                        store,
+                        &alone,
+                        vec![program],
+                        Some(search),
+                    );
+                }
                 Launch::Entry { entry, node } => (entry, node),
             };
             let node = match beside {
@@ -1474,12 +1554,23 @@ fn bind_trim(
                     selection.program(&programs.node, &mut |_, _| Ok(()))?.0
                 }
             };
+            // A dispatcher of another version manager chooses its Node at each run, so it binds no runtime.
+            if let Some(reason) = dispatcher(&node) {
+                return Err(reason);
+            }
+            // The plan binds Node and the exact entry file, which Node receives by its resolved path.
+            let bound_entry = if entry == program.path.as_path() {
+                program
+            } else {
+                Executable::bind(&entry)?
+            };
+            let bound = vec![Executable::bind(&node)?, bound_entry];
             let search = search_with(node.parent(), &inherited)?;
             let invocation = Invocation {
                 program: &node,
                 entry: Some(&entry),
             };
-            ask_bound(selection, trim, id, store, &invocation, Some(search))
+            ask_bound(selection, trim, id, store, &invocation, bound, Some(search))
         };
     let (_, served) = selection.program(&trim.program, &mut serves)?;
     // A program that the command resolved before its plan, as Docker for the engine's reading, must be the file that
@@ -1487,7 +1578,10 @@ fn bind_trim(
     let earlier = selection
         .resolved
         .iter()
-        .find(|earlier| earlier.lookup.as_path() == trim.program);
+        .find(|(requested, earlier)| {
+            requested == &trim.program || earlier.lookup.as_path() == trim.program
+        })
+        .map(|(_, earlier)| earlier);
     if let Some(earlier) = earlier
         && served.bound.first() != Some(earlier)
     {
@@ -1986,5 +2080,47 @@ mod tests {
                 ("bbb".to_owned(), 900_000_000),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    /// A Node that disappears after the run's last check leaves the command without a program, and no other Node
+    /// that the search path holds stands in.
+    #[test]
+    fn a_node_that_disappears_before_its_start_starts_no_other() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let log = root.join("log");
+        let write = |path: &Path, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let node = root.join("selected/node");
+        write(&node, "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        write(
+            &root.join("ambient/node"),
+            &format!("#!/bin/sh\necho ambient >> \"{}\"\n", log.display()),
+        );
+        let entry = root.join("entry.cjs");
+        write(&entry, "#!/bin/sh\nexit 0\n");
+        let mut trim = Trim::new(&root.join("selected/pnpm"), vec![word("store")], "test");
+        trim.bound = vec![
+            Executable::bind(&node).unwrap(),
+            Executable::bind(&entry).unwrap(),
+        ];
+        trim.entry = Some(NativePath::new(entry.clone()));
+        trim.environment
+            .push(("PATH".to_owned(), NativePath::new(root.join("ambient"))));
+        assert!(trim.refusal().is_none());
+        // The disappearance falls between the run's check and its start.
+        fs::remove_file(&node).unwrap();
+        let started = trim.command().unwrap().output();
+        assert!(started.is_err(), "{started:?}");
+        assert!(!log.exists());
     }
 }

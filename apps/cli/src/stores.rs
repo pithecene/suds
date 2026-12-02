@@ -73,14 +73,17 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     let directory = journal_directory(&args.journal)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
     let report = stores::apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        // The engine's measure after a trim comes from the Docker that the plan bound, or from none.
-        if entry.path.is_none()
-            && let Ok(found) = &docker
-            && let Some(reason) = found.refusal()
-        {
-            return Err(reason);
-        }
-        measure_after(entry, &programs.docker)
+        // The engine's measure after a trim comes from the Docker that the plan bound, or from none, so the binding
+        // must hold before and after the measure.
+        let engine_entry = entry.path.is_none();
+        let check = || match &docker {
+            Ok(found) if engine_entry => found.refusal().map_or(Ok(()), Err),
+            _ => Ok(()),
+        };
+        check()?;
+        let measured = measure_after(entry, &programs.docker)?;
+        check()?;
+        Ok(measured)
     })
     .map_err(|err| err.to_string())?;
     let failed = report.trims.iter().any(|trim| trim.failure.is_some());

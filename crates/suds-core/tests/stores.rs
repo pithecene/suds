@@ -141,7 +141,7 @@ impl Stubs {
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nhere=$(/usr/bin/dirname \"$0\")\nroot=$(/bin/cat \"$here/stores-root\")\nlog=$(/bin/cat \"$here/log-path\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"$log\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then if [ \"$5\" = --config.use-node-version= ] && [ \"$6\" = --config.update-notifier=false ]; then echo \"$4/v10\"; exit 0; fi; echo 'a layout question without the settings that keep pnpm from fetching' >&2; exit 1; fi\nhere=$(/usr/bin/dirname \"$0\")\nroot=$(/bin/cat \"$here/stores-root\")\nlog=$(/bin/cat \"$here/log-path\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"$log\"\necho refused >&2\nexit {status}\n",
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
@@ -1145,7 +1145,7 @@ impl FakeMise {
         fs::write(root.join("exported.json"), "[]").unwrap();
         // Run through a shim, mise names no version outside a project and refuses, like the real shim.
         let script = format!(
-            "#!/bin/sh\nname=$(basename \"$0\")\nif [ \"$name\" != mise ]; then echo \"mise ERROR No version is set for shim: $name\" >&2; exit 1; fi\necho \"$MISE_OFFLINE $*\" >> \"{root}/calls\"\nif [ \"$1\" = bin-paths ] && [ -f \"{root}/without-json\" ]; then echo \"error: unexpected argument '--json' found\" >&2; exit 2; fi\nif [ \"$1\" = ls ]; then cat \"{root}/listing.json\"; else cat \"{root}/exported.json\"; fi\n",
+            "#!/bin/sh\nname=$(basename \"$0\")\nif [ \"$name\" != mise ]; then echo \"mise ERROR No version is set for shim: $name\" >&2; exit 1; fi\necho \"$MISE_OFFLINE $*\" >> \"{root}/calls\"\nif [ \"$1\" = bin-paths ] && [ -f \"{root}/without-json\" ]; then if [ \"$2\" = --json ]; then echo \"error: unexpected argument '--json' found\" >&2; exit 2; fi; cat \"{root}/bin-dirs.txt\"; exit 0; fi\nif [ \"$1\" = ls ]; then cat \"{root}/listing.json\"; else cat \"{root}/exported.json\"; fi\n",
             root = root.display()
         );
         program(&root.join("bin/mise"), &script, "755");
@@ -1188,6 +1188,7 @@ impl FakeMise {
         let mut tools: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
             std::collections::BTreeMap::new();
         let mut exported = Vec::new();
+        let mut directories = String::new();
         for entry in entries {
             // As mise does, a configured version names its configuration file, and only an installed one is active.
             let mut row = serde_json::json!({
@@ -1208,6 +1209,7 @@ impl FakeMise {
                 let Ok(children) = fs::read_dir(&place) else {
                     continue;
                 };
+                directories.push_str(&format!("{}\n", place.display()));
                 for child in children {
                     let child = child.unwrap().path();
                     if child.is_file() {
@@ -1230,6 +1232,7 @@ impl FakeMise {
             serde_json::to_string(&exported).unwrap(),
         )
         .unwrap();
+        fs::write(self.root().join("bin-dirs.txt"), directories).unwrap();
     }
 
     /// Installs `script` as the JavaScript entry point `name` in `place` of the installation of `tool` at `version`,
@@ -1259,7 +1262,7 @@ impl FakeMise {
     /// A pnpm entry point that keeps its packages in the store's directory `layout`, and logs each other command.
     fn pnpm(&self, version: &str, layout: &str) -> PathBuf {
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/{layout}\"; exit 0; fi\necho \"pnpm {version} $*\" >> \"{}\"\n",
+            "#!/bin/sh\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then if [ \"$5\" = --config.use-node-version= ] && [ \"$6\" = --config.update-notifier=false ]; then echo \"$4/{layout}\"; exit 0; fi; echo 'a layout question without the settings that keep pnpm from fetching' >&2; exit 1; fi\necho \"pnpm {version} $*\" >> \"{}\"\n",
             self.root().join("log").display()
         );
         self.entry("pnpm", version, "", "pnpm", &script)
@@ -1608,20 +1611,27 @@ fn a_go_cache_without_a_recorded_identity_plans_no_eviction() {
     assert!(reason.contains("recorded no identity"), "{reason}");
 }
 
-/// An earlier mise offers no `bin-paths --json`, so the selection finds the installation's programs where mise puts
-/// them, and the trim runs the sole compatible installation as it does with a later mise.
+/// An earlier mise offers no `bin-paths --json`, so the selection asks it for the directories that it exports and
+/// finds the program there. Such a directory may stand apart from `bin`, as aqua's Docker keeps its program in
+/// `docker`.
 #[test]
 fn an_earlier_mise_without_json_programs_still_selects_the_installation() {
     let stubs = Stubs::new();
     let mise = FakeMise::new();
     fs::create_dir(mise.root().join("store/v11")).unwrap();
-    let installation = mise.pnpm("12.15.0", "v11");
+    let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let installation = mise.entry("pnpm", "12.15.0", "tool", "pnpm", script);
     mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
     fs::write(mise.root().join("without-json"), "").unwrap();
+    fs::write(
+        mise.root().join("bin-dirs.txt"),
+        format!("{}\n", installation.join("tool").display()),
+    )
+    .unwrap();
     let plan = mise.plan_pnpm(&mise.programs(&stubs));
     assert_eq!(
         bound_program(&plan, "pnpm.store"),
-        installation.join("pnpm")
+        installation.join("tool/pnpm")
     );
 }
 

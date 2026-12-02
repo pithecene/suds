@@ -329,32 +329,43 @@ fn ask_mise(
     Ok(output.stdout)
 }
 
-/// The executables in the `bin` directory and at the top of each installed version, by their metadata alone, as an
-/// earlier mise that offers no `bin-paths --json` holds them. An absent directory holds none, and every other failure
-/// of a reading refuses the listing with its reason.
-fn conventional_exports(tools: &BTreeMap<String, Vec<Listed>>) -> Result<Vec<Exported>, String> {
+/// The call `bin-paths` with each installed version, as `tool@version`.
+fn arguments_without_json(tools: &BTreeMap<String, Vec<Listed>>) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = vec!["bin-paths".into()];
+    for (tool, versions) in tools {
+        for listed in versions.iter().filter(|listed| listed.installed) {
+            arguments.push(format!("{tool}@{}", listed.version).into());
+        }
+    }
+    arguments
+}
+
+/// The executables in each directory of `directories`, which mise's `bin-paths` reported, by their metadata alone. A
+/// link whose target is absent is no program, and every other failure of a reading refuses the listing with the path
+/// and its cause.
+fn exports_in(directories: &[PathBuf]) -> Result<Vec<Exported>, String> {
     use std::os::unix::fs::PermissionsExt;
     let mut exported = Vec::new();
-    for listed in tools.values().flatten().filter(|listed| listed.installed) {
-        for place in [listed.install_path.join("bin"), listed.install_path.clone()] {
-            let entries = match fs::read_dir(&place) {
-                Ok(entries) => entries,
+    for place in directories {
+        let entries = match fs::read_dir(place) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("could not read {}: {err}", place.display())),
+        };
+        for entry in entries {
+            let entry =
+                entry.map_err(|err| format!("could not read {}: {err}", place.display()))?;
+            let path = entry.path();
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => return Err(format!("could not read {}: {err}", place.display())),
+                Err(err) => return Err(format!("could not read {}: {err}", path.display())),
             };
-            for entry in entries {
-                let entry =
-                    entry.map_err(|err| format!("could not read {}: {err}", place.display()))?;
-                let path = entry.path();
-                let Ok(metadata) = fs::metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
-                    exported.push(Exported {
-                        name: entry.file_name().to_string_lossy().into_owned(),
-                        path,
-                    });
-                }
+            if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                exported.push(Exported {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    path,
+                });
             }
         }
     }
@@ -376,19 +387,23 @@ impl Listing {
         let tools: BTreeMap<String, Vec<Listed>> = serde_json::from_slice(&listing)
             .map_err(|err| format!("could not read mise's listing: {err}"))?;
         let mut arguments: Vec<OsString> = vec!["bin-paths".into(), "--json".into()];
-        for (tool, versions) in &tools {
-            for listed in versions.iter().filter(|listed| listed.installed) {
-                arguments.push(format!("{tool}@{}", listed.version).into());
-            }
-        }
+        arguments.extend(arguments_without_json(&tools).into_iter().skip(1));
         let exported = if arguments.len() > 2 {
             match ask_mise(mise, arguments, runner) {
                 Ok(output) => serde_json::from_slice(&output)
                     .map_err(|err| format!("could not read mise's programs: {err}"))?,
-                // An earlier mise offers no `bin-paths --json`, so Suds lists the programs that each installed
-                // version holds where mise puts them. Each still meets the selection's qualification.
+                // An earlier mise offers no `bin-paths --json`, so Suds asks it for the directories that it exports
+                // and lists their programs. Each still meets the selection's qualification.
                 Err(reason) if reason.contains("unexpected argument '--json'") => {
-                    conventional_exports(&tools)?
+                    let plain: Vec<OsString> = arguments_without_json(&tools);
+                    let output = ask_mise(mise, plain, runner)?;
+                    let directories: Vec<PathBuf> = String::from_utf8_lossy(&output)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                    exports_in(&directories)?
                 }
                 Err(reason) => return Err(reason),
             }

@@ -265,6 +265,8 @@ pub struct MaintainCursor {
 #[serde(deny_unknown_fields)]
 pub struct StoreMeasure {
     pub id: String,
+    /// The store's directory, which names it beside another store of the same identifier.
+    pub path: PathBuf,
     pub allocated_bytes: u64,
     /// When the slice measured the store, in RFC 3339 form and UTC.
     pub measured_at: String,

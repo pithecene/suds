@@ -1170,71 +1170,86 @@ fn a_cancellation_after_the_final_measurement_stops_nothing() {
     );
 }
 
-/// A pass whose scan takes more than one slice trims no store and states why. Its reports keep the deficit of a
-/// store beyond its budget, from the slice that measured it, and no trim of an earlier run reads as this pass's.
+/// A pass that resumes a cursor trims no store and states why. A store that an earlier slice measured, and that this
+/// slice does not measure again, keeps that slice's measure, its time, and its deficit.
 #[test]
-fn a_sliced_pass_states_why_it_trimmed_no_store_and_keeps_each_deficit() {
+fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
     let fixture = Fixture::new();
     let npm = fixture.environment.home.as_ref().unwrap().join(".npm");
     fs::create_dir_all(npm.join("_cacache")).unwrap();
-    fs::write(npm.join("_cacache").join("entry"), vec![b'n'; 64 * 1024]).unwrap();
+    fs::write(npm.join("_cacache").join("entry"), "n").unwrap();
     let mut settings = fixture.settings(true);
     settings.budgets.insert("npm.cache".to_owned(), 1);
+    // The cursor states that an earlier slice measured npm's store whole, at a size that no walk of this fixture
+    // reads, so only the cursor can supply it.
+    let earlier = suds_core::state::StoreMeasure {
+        id: "npm.cache".to_owned(),
+        path: npm.clone(),
+        allocated_bytes: 777,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let cursor = suds_core::state::MaintainCursor {
+        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+        mode: suds_core::state::MaintainCursorMode::Reclaim,
+        roots: settings.roots.clone(),
+        completed_checkouts: Vec::new(),
+        pending_checkouts: Vec::new(),
+        completed_stores: vec!["npm.cache".to_owned()],
+        discovered_machine_paths: Vec::new(),
+        accumulated_usage_bytes: 777,
+        workspaces_counted: false,
+        had_errors: false,
+        measurement_invalidated: false,
+        dedup: suds_core::state::CursorDedup::default(),
+        updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures: vec![earlier],
+    };
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
+        .unwrap();
+
     let git = Git::default();
-    // The search finds a cap of entries that splits the pass into slices and still lets it finish, since the
-    // scanner's own entries shift with the fixture.
-    let mut reports = Vec::new();
-    for max_entries in 4..=512 {
-        let state = &fixture.directories.state;
-        if state.exists() {
-            fs::remove_dir_all(state).unwrap();
-        }
-        let budget = suds_core::budget::Budget {
-            max_entries: Some(max_entries),
-            pace_every: 0,
-            background_priority: false,
-            ..suds_core::budget::Budget::for_maintenance()
-        };
-        let mut now = LATER;
-        reports.clear();
-        for _ in 0..32 {
-            let mut clock = || {
-                now += 1;
-                now
-            };
-            let report = suds_core::maintain::maintain_with_budget(
-                &settings,
-                &fixture.context(&git),
-                &budget,
-                &mut clock,
-            )
-            .unwrap();
-            let complete = report.pressure.complete;
-            reports.push(report);
-            if complete {
-                break;
-            }
-        }
-        if reports.len() >= 2 && reports.last().unwrap().pressure.complete {
-            break;
-        }
-    }
-    assert!(reports.len() >= 2, "the pass took {} slices", reports.len());
-    assert!(reports.last().unwrap().pressure.complete);
-    for report in &reports {
-        assert!(report.stores.is_none());
-        let reason = report.stores_skipped.as_deref().unwrap();
-        assert!(reason.contains("more than one slice"), "{reason}");
-    }
-    // The last slice reports the store's deficit, whichever slice measured it.
-    let last = reports.last().unwrap();
-    let store = last
+    let report = maintain(&settings, &fixture.context(&git)).unwrap();
+    assert!(report.stores.is_none());
+    let reason = report.stores_skipped.as_deref().unwrap();
+    assert!(reason.contains("more than one slice"), "{reason}");
+    let store = report
         .unscheduled_stores
         .iter()
         .find(|store| store.store == "npm.cache")
-        .unwrap_or_else(|| panic!("{:?}", last.unscheduled_stores));
+        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
     assert_eq!(store.state, suds_core::stores::TrimState::NotScheduled);
-    let measured = store.measured_bytes.unwrap();
-    assert!(measured > 1, "{measured}");
-    assert_eq!(store.deficit_bytes, Some(measured - 1));
+    assert_eq!(store.measured_bytes, Some(777));
+    assert_eq!(store.deficit_bytes, Some(776));
+    let reason = store.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("an earlier slice measured the store at 2096-10-02T07:06:40Z"),
+        "{reason}"
+    );
+    assert!(store.unranked.is_some());
+}
+
+/// A first scan that reads short trims no store and names the incomplete scan, not a pass in slices.
+#[test]
+fn an_incomplete_first_scan_names_its_own_reason_for_no_trim() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let hidden = fixture.repo.join("private");
+    fs::create_dir(&hidden).unwrap();
+    // The superuser reads every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&hidden).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let git = Git::default();
+    let report = maintain(&fixture.settings(true), &fixture.context(&git));
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = report.unwrap();
+    assert!(report.stores.is_none());
+    let reason = report.stores_skipped.as_deref().unwrap();
+    assert!(
+        reason.contains("is incomplete"),
+        "{reason}: {:?} {:?}",
+        report.incomplete,
+        report.outcome
+    );
 }

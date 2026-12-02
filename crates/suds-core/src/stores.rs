@@ -403,17 +403,30 @@ impl Trim {
             };
             TrimFailure::Launch(format!("could not run {program}: {err}{searched}"))
         })?;
+        let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())
+        } else if errors.contains(SHIM_REFUSAL) {
+            // The shim of a version manager refused to start the program, so the program itself never ran.
+            Err(TrimFailure::Launch(format!(
+                "the shim {} started no program: {}",
+                self.program.display(),
+                errors.trim()
+            )))
         } else {
             Err(TrimFailure::Run(format!(
                 "{} failed: {}",
                 self.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
+                errors.trim()
             )))
         }
     }
 }
+
+/// What the shim that mise writes prints when it names no version of its program outside a project.
+// prose disable commitment/passive: the string quotes mise's own message, which the match must equal
+const SHIM_REFUSAL: &str = "No version is set for shim";
+// prose end
 
 /// Why a store's trim did not complete. A person acts on each kind apart: a
 /// refusal protects the store, a program that never started needs an
@@ -836,7 +849,8 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
         entries.push(Entry {
             id: store.id.clone(),
             path: Some(NativePath::new(store.path.clone())),
-            measured_bytes: Some(measured),
+            // Suds could not examine an unreadable store, so its walk states no size.
+            measured_bytes: (store.status != StoreStatus::Unreadable).then_some(measured),
             budget_bytes: budget,
             decision,
         });
@@ -1008,6 +1022,10 @@ pub enum TrimState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoreOutcome {
     pub store: String,
+    /// The store's directory, which names it beside another store of the same identifier, or none for a store of
+    /// the container engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<NativePath>,
     pub state: TrimState,
     /// Why the store reached its state, where a reason exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1028,6 +1046,9 @@ pub struct StoreOutcome {
     /// Whether Suds read each entry that `largest` ranks. A partial ranking can miss a larger entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub largest_complete: Option<bool>,
+    /// Why a store beyond its budget names no largest entries, where Suds ranked none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unranked: Option<String>,
 }
 
 /// One entry at a store's top level and its allocated bytes.
@@ -1175,7 +1196,10 @@ fn run_trim(
         command: command.clone(),
     })?;
     let ran = match &entry.decision {
-        Decision::Evict { eviction } => eviction.run().map_err(TrimFailure::Run),
+        Decision::Evict { eviction } => match eviction.refusal() {
+            Some(reason) => Err(TrimFailure::Refused(reason)),
+            None => eviction.run().map_err(TrimFailure::Run),
+        },
         Decision::Trim { trim } => trim.run(),
         _ => Ok(()),
     };
@@ -1231,15 +1255,21 @@ fn store_outcome(
         (Some(latest), Some(budget)) if latest > budget => Some(latest - budget),
         _ => None,
     };
-    let (largest, largest_complete) = match (&entry.path, deficit_bytes) {
+    let (largest, largest_complete, unranked) = match (&entry.path, deficit_bytes) {
         (Some(path), Some(_)) => {
             let (largest, complete) = largest_entries(path.as_path(), tracker);
-            (largest, Some(complete))
+            (largest, Some(complete), None)
         }
-        _ => (Vec::new(), None),
+        (None, Some(_)) => (
+            Vec::new(),
+            None,
+            Some("Suds ranks no entry of the container engine's stores".to_owned()),
+        ),
+        _ => (Vec::new(), None, None),
     };
     StoreOutcome {
         store: entry.id.clone(),
+        path: entry.path.clone(),
         state,
         reason,
         measured_bytes: entry.measured_bytes,
@@ -1248,31 +1278,36 @@ fn store_outcome(
         deficit_bytes,
         largest,
         largest_complete,
+        unranked,
     }
 }
 
 /// Ranks the top-level entries of the store at `path` by allocated bytes, keeps at most [`LARGEST_ENTRIES`], and
 /// states whether Suds read each entry. The walk follows no link and counts against `tracker`, so a run's budget
-/// bounds it.
+/// bounds it. One walk counts each file once, so a file that two entries share by a link or a clone counts toward
+/// the first of them by name.
 fn largest_entries(path: &Path, tracker: &Arc<BudgetTracker>) -> (Vec<Contributor>, bool) {
     let Ok(children) = std::fs::read_dir(path) else {
         return (Vec::new(), false);
     };
     let mut complete = true;
-    let mut ranked = Vec::new();
+    let mut names = Vec::new();
     for child in children {
-        let Ok(child) = child else {
-            complete = false;
-            continue;
-        };
-        let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
-        let (measure, survey, _) =
-            development::survey_tree_with(&child.path(), &mut scan, &mut |_, _| {});
+        match child {
+            Ok(child) => names.push(child.path()),
+            Err(_) => complete = false,
+        }
+    }
+    names.sort();
+    let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
+    let mut ranked = Vec::new();
+    for child in names {
+        let (measure, survey, _) = development::survey_tree_with(&child, &mut scan, &mut |_, _| {});
         if scan.is_stopped() || !survey.is_clear() {
             complete = false;
         }
         ranked.push(Contributor {
-            path: NativePath::new(child.path()),
+            path: NativePath::new(child),
             allocated_bytes: measure.allocated_bytes,
         });
         if scan.is_stopped() {

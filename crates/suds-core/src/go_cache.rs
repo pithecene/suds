@@ -74,6 +74,19 @@ impl Eviction {
     /// that stood unused. A failure to remove one entry leaves the others to
     /// proceed, and the result names the first.
     pub fn run(&self) -> Result<(), String> {
+        let root = self.checked_root()?;
+        self.evict_from(&root)
+    }
+
+    /// Why the eviction refuses before it removes an entry, or none when the cache still stands as the plan named
+    /// it.
+    pub fn refusal(&self) -> Option<String> {
+        self.checked_root().err()
+    }
+
+    /// Opens the planned cache and checks that it is still the directory, the layout, and the place that the plan
+    /// named.
+    fn checked_root(&self) -> Result<OwnedFd, String> {
         let path = self.directory.as_path();
         let root = open_directory(rustix::fs::CWD, path)
             .map_err(|err| format!("could not open {}: {err}", path.display()))?;
@@ -104,6 +117,12 @@ impl Eviction {
         if (now.device, now.inode) != (self.device, self.inode) {
             return Err(format!("{} changed during the run", path.display()));
         }
+        Ok(root)
+    }
+
+    /// Evicts from the checked cache `root` until it meets its budget.
+    fn evict_from(&self, root: &OwnedFd) -> Result<(), String> {
+        let root = root.try_clone().map_err(|err| err.to_string())?;
         let mut candidates = Vec::new();
         let mut total = 0u64;
         for subdirectory in 0..=u8::MAX {

@@ -752,6 +752,8 @@ fn reports_each_stores_state_apart() {
     assert_eq!(report.stores.len(), plan.entries.len());
     let state = |id: &str| outcome(&report, id).state;
     assert_eq!(state("conan.cache"), TrimState::FailedToLaunch);
+    // The fixture's directory is no cache of Go, so the eviction refuses before it removes an entry.
+    assert_eq!(state("go.build-cache"), TrimState::Blocked);
     assert_eq!(state("pnpm.store"), TrimState::Failed);
     assert_eq!(state("uv.cache"), TrimState::FreedNothing);
     assert_eq!(state("npm.cache"), TrimState::Freed);
@@ -785,14 +787,7 @@ fn ranks_the_largest_entries_of_a_store_beyond_its_budget() {
     for index in 0..6 {
         fs::write(store_dir.join(format!("small-{index}")), "s").unwrap();
     }
-    let mut uv = store("uv.cache", Ecosystem::Uv, 11, StoreStatus::Present);
-    uv.path = store_dir.clone();
-    let plan = plan(&scan(vec![uv]), &stubs.programs(), NOW);
-    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        Ok(entry.measured_bytes.unwrap())
-    })
-    .unwrap();
+    let report = untrimmed(&stubs, &store_dir);
 
     let uv = outcome(&report, "uv.cache");
     assert_eq!(uv.largest_complete, Some(true));
@@ -834,4 +829,112 @@ fn a_run_without_external_trims_reads_them_as_not_scheduled() {
         assert_eq!(store.state, TrimState::NotScheduled, "{id}");
         assert!(store.deficit_bytes.is_some(), "{id}");
     }
+}
+
+/// A file that two top-level entries share by a hard link counts once, toward the first of them by name, as the
+/// store's own measure counts it.
+#[test]
+fn a_linked_file_counts_once_in_the_ranking() {
+    let stubs = Stubs::new();
+    let root = TempDir::new().unwrap();
+    let store_dir = root.path().join("uv-cache");
+    let mebibyte = 1024 * 1024;
+    for name in ["x", "y", "z"] {
+        fs::create_dir_all(store_dir.join(name)).unwrap();
+    }
+    fs::write(store_dir.join("x").join("wheel"), vec![b'x'; 4 * mebibyte]).unwrap();
+    fs::hard_link(
+        store_dir.join("x").join("wheel"),
+        store_dir.join("y").join("wheel"),
+    )
+    .unwrap();
+    fs::write(store_dir.join("z").join("wheel"), vec![b'z'; mebibyte]).unwrap();
+    let report = untrimmed(&stubs, &store_dir);
+    let ranked: Vec<PathBuf> = outcome(&report, "uv.cache")
+        .largest
+        .iter()
+        .map(|entry| entry.path.as_path().to_path_buf())
+        .collect();
+    assert_eq!(
+        ranked,
+        [
+            store_dir.join("x"),
+            store_dir.join("z"),
+            store_dir.join("y")
+        ]
+    );
+}
+
+/// The shim of a version manager that names no version of its program outside a project starts no program, so the
+/// trim reads as a program that could not start.
+#[test]
+fn a_shim_that_starts_no_program_reads_as_a_failed_launch() {
+    let stubs = Stubs::new();
+    let shim = stubs.dir.path().join("conan-shim");
+    // prose disable commitment/passive: the script quotes mise's own message, which the adapter must recognize
+    program(
+        &shim,
+        "#!/bin/sh\necho 'mise ERROR No version is set for shim: conan' >&2\nexit 1\n",
+        "755",
+    );
+    // prose end
+    let mut programs = stubs.programs();
+    programs.conan = shim;
+    let plan = plan(
+        &scan(vec![store(
+            "conan.cache",
+            Ecosystem::Conan,
+            25,
+            StoreStatus::Present,
+        )]),
+        &programs,
+        NOW,
+    );
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.budget_bytes.unwrap_or(0))
+    })
+    .unwrap();
+    let conan = outcome(&report, "conan.cache");
+    assert_eq!(conan.state, TrimState::FailedToLaunch);
+    assert!(
+        conan
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("started no program")
+    );
+}
+
+/// A store that Suds could not examine states no size, and reads as not measured.
+#[test]
+fn an_unreadable_store_reads_as_not_measured() {
+    let stubs = Stubs::new();
+    let plan = plan(
+        &scan(vec![store(
+            "uv.cache",
+            Ecosystem::Uv,
+            0,
+            StoreStatus::Unreadable,
+        )]),
+        &stubs.programs(),
+        NOW,
+    );
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.state, TrimState::NotMeasured);
+    assert_eq!(uv.measured_bytes, None);
+}
+
+/// The report of a trim that leaves uv's store at `store_dir` as large as before, beyond its budget.
+fn untrimmed(stubs: &Stubs, store_dir: &Path) -> StoresReport {
+    let mut uv = store("uv.cache", Ecosystem::Uv, 11, StoreStatus::Present);
+    uv.path = store_dir.to_path_buf();
+    let plan = plan(&scan(vec![uv]), &stubs.programs(), NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.measured_bytes.unwrap())
+    })
+    .unwrap()
 }

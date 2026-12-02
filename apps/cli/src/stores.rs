@@ -154,51 +154,54 @@ fn state_label(state: TrimState) -> &'static str {
     }
 }
 
-/// Prints each store that stays beyond its budget, with its largest entries, and each store whose trim could not
-/// start or failed. A store within its budget prints nothing.
+/// Prints each store's state in a table, and for each store that stays beyond its budget, its largest entries or
+/// the reason that Suds ranked none.
 pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io::Result<()> {
-    for store in stores {
-        let failed = matches!(
-            store.state,
-            TrimState::FailedToLaunch | TrimState::Failed | TrimState::Blocked | TrimState::Stopped
-        );
-        if store.deficit_bytes.is_none() && !failed {
+    if stores.is_empty() {
+        return Ok(());
+    }
+    let size = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), format_bytes);
+    let header = ["STORE", "STATE", "MEASURED", "BUDGET", "BEYOND", "REASON"].map(str::to_owned);
+    let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
+        .chain(stores.iter().map(|store| {
+            vec![
+                store.store.clone(),
+                state_label(store.state).to_owned(),
+                size(store.after_bytes.or(store.measured_bytes)),
+                size(store.budget_bytes),
+                size(store.deficit_bytes),
+                escape(store.reason.as_deref().unwrap_or("")),
+            ]
+        }))
+        .collect();
+    writeln!(out)?;
+    write_rows(out, "", &rows, &[false, false, true, true, true, false])?;
+    for store in stores.iter().filter(|store| store.deficit_bytes.is_some()) {
+        if let Some(unranked) = &store.unranked {
+            writeln!(
+                out,
+                "{} names no largest entries: {}.",
+                store.store,
+                escape(unranked)
+            )?;
             continue;
         }
-        let reason = store
-            .reason
-            .as_deref()
-            .map_or_else(String::new, |reason| format!(": {}", escape(reason)));
-        match store.deficit_bytes {
-            Some(deficit) => writeln!(
-                out,
-                "{} stays {} beyond its budget, {}{reason}.",
-                store.store,
-                format_bytes(deficit),
-                state_label(store.state)
-            )?,
-            None => writeln!(
-                out,
-                "{}: {}{reason}.",
-                store.store,
-                state_label(store.state)
-            )?,
+        if store.largest.is_empty() {
+            continue;
         }
-        if !store.largest.is_empty() {
-            let partial = if store.largest_complete == Some(false) {
-                ", from a partial reading"
-            } else {
-                ""
-            };
-            writeln!(out, "  Its largest entries{partial}:")?;
-            for entry in &store.largest {
-                writeln!(
-                    out,
-                    "  {:>10}  {}",
-                    format_bytes(entry.allocated_bytes),
-                    escape(&entry.path.display())
-                )?;
-            }
+        let partial = if store.largest_complete == Some(false) {
+            ", from a partial reading"
+        } else {
+            ""
+        };
+        writeln!(out, "The largest entries of {}{partial}:", store.store)?;
+        for entry in &store.largest {
+            writeln!(
+                out,
+                "  {:>10}  {}",
+                format_bytes(entry.allocated_bytes),
+                escape(&entry.path.display())
+            )?;
         }
     }
     Ok(())

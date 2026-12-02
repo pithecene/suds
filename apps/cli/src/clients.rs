@@ -273,16 +273,18 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
     }
     write_pressure(out, &report.pressure)?;
     if !report.standing_approval {
-        return writeln!(
+        writeln!(
             out,
             "The settings hold no standing approval, so Suds measured and changed nothing."
-        );
+        )?;
+        return crate::stores::write_store_outcomes(out, &report.unscheduled_stores);
     }
     if report.reclaim.is_none() && report.stores.is_none() {
-        return writeln!(
+        writeln!(
             out,
             "Suds observed development storage and changed nothing."
-        );
+        )?;
+        return crate::stores::write_store_outcomes(out, &report.unscheduled_stores);
     }
     let reclaimed = report.reclaim.as_ref().map_or(0, |run| run.freed_bytes);
     let trimmed = report.stores.as_ref().map_or(0, |run| run.freed_bytes);
@@ -302,6 +304,7 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
     if let Some(stores) = &report.stores {
         crate::stores::write_store_outcomes(out, &stores.stores)?;
     }
+    crate::stores::write_store_outcomes(out, &report.unscheduled_stores)?;
     Ok(())
 }
 

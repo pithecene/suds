@@ -1884,3 +1884,48 @@ fn a_short_search_path_selects_as_an_interactive_one_does() {
     assert_eq!(short, installation.join("pnpm"));
     assert_eq!(interactive, short);
 }
+
+/// A program that no search finds, as on a scheduler's short search path without mise's shims, comes from mise's own
+/// listing of its installations, under the same qualification.
+#[test]
+fn a_program_that_no_search_finds_comes_from_mises_listing() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let programs = Programs {
+        pnpm: PathBuf::from("pnpm"),
+        ..mise.programs(&stubs)
+    };
+    let plan = mise.plan_pnpm(&programs);
+    assert_eq!(
+        bound_program(&plan, "pnpm.store"),
+        installation.join("pnpm")
+    );
+    assert!(mise.calls().contains("ls --json"), "{}", mise.calls());
+}
+
+/// A store whose configured location is a link to another store is no store of its own: discovery follows no link,
+/// so the store reads as unreadable and its target counts once.
+#[test]
+fn a_store_reached_through_a_link_counts_once() {
+    use suds_core::development::{self, Environment};
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    fs::create_dir_all(home.join(".npm/_cacache")).unwrap();
+    fs::write(home.join(".npm/_cacache/entry"), "n").unwrap();
+    std::os::unix::fs::symlink(home.join(".npm"), home.join("npm-alias")).unwrap();
+    let environment = Environment {
+        home: Some(home.clone()),
+        variables: [("npm_config_cache".to_owned(), home.join("npm-alias").into())].into(),
+    };
+    let scan = development::inspect(&[], &environment);
+    let npm: Vec<&Store> = scan
+        .stores
+        .iter()
+        .filter(|store| store.id == "npm.cache")
+        .collect();
+    assert_eq!(npm.len(), 1);
+    assert_ne!(npm[0].status, StoreStatus::Present);
+}

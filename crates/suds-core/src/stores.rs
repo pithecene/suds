@@ -1243,8 +1243,20 @@ impl ProgramSelection {
             .and_then(OsStr::to_str)
             .ok_or_else(|| format!("{} names no program", found.display()))?
             .to_owned();
-        let listing = self.listing(found, &target)?;
-        let (selected, carried) = installed::select(&listing, &name, &mut |candidate| {
+        self.from_mise(found, &target, &name, serves)
+    }
+
+    /// The installation of `name` that Suds selects from mise's listing, through the mise at `target`, with what
+    /// `serves` carried from its question. `origin` names the path that led the selection to mise.
+    fn from_mise<T>(
+        &mut self,
+        origin: &Path,
+        target: &Path,
+        name: &str,
+        serves: &mut dyn FnMut(&mut Self, &Path) -> Result<T, String>,
+    ) -> Result<(PathBuf, T), String> {
+        let listing = self.listing(origin, target)?;
+        let (selected, carried) = installed::select(&listing, name, &mut |candidate| {
             serves(self, &candidate.program)
         })?;
         Ok((selected.program, carried))
@@ -1256,24 +1268,38 @@ impl ProgramSelection {
         program: &Path,
         serves: &mut dyn FnMut(&mut Self, &Path) -> Result<T, String>,
     ) -> Result<(PathBuf, T), String> {
-        let found = locate(program, &self.inherited)?.ok_or_else(|| {
-            format!(
-                "{}: no program {} stands on the search path or in a version manager's directory",
-                installed::UNAVAILABLE,
-                program.display()
-            )
-        })?;
-        self.candidate(&found, serves)
+        if let Some(found) = locate(program, &self.inherited)? {
+            return self.candidate(&found, serves);
+        }
+        // No search finds the program, as a scheduler's short search path may miss each of mise's shims, so mise's
+        // own listing of its installations stands in as the place to look.
+        let missing = format!(
+            "{}: no program {} stands on the search path or in a version manager's directory",
+            installed::UNAVAILABLE,
+            program.display()
+        );
+        let mise = match &self.mise {
+            Ok(Some(mise)) => mise.clone(),
+            _ => return Err(missing),
+        };
+        let Some(name) = program.file_name().and_then(OsStr::to_str) else {
+            return Err(missing);
+        };
+        let target = fs::canonicalize(&mise)
+            .map_err(|err| format!("could not resolve {}: {err}", mise.display()))?;
+        self.from_mise(&mise, &target, name, serves)
     }
 
     /// The file that the command runs for `program`, bound: the installation that Suds selects for a shim of mise,
-    /// or the file that the search finds. None where no search finds the program. The command reads the engine's
+    /// or the file that the search finds. None where neither the search nor mise holds the program. The command reads the engine's
     /// usage through Docker before any plan, and the trims of Docker later bind the same file or refuse.
     pub fn resolve(&mut self, program: &Path) -> Result<Option<Executable>, String> {
-        if locate(program, &self.inherited)?.is_none() {
-            return Ok(None);
-        }
-        let (found, ()) = self.program(program, &mut |_, _| Ok(()))?;
+        let found = match self.program(program, &mut |_, _| Ok(())) {
+            Ok((found, ())) => found,
+            // Neither the search nor mise holds the program.
+            Err(reason) if reason.starts_with(installed::UNAVAILABLE) => return Ok(None),
+            Err(reason) => return Err(reason),
+        };
         let executable = Executable::bind(&found)?;
         self.resolved
             .push((program.to_path_buf(), executable.clone()));

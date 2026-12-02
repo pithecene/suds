@@ -76,8 +76,11 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-${{ hashFiles('mise.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-
 
+      # Each platform's check must run the tests of a real Node, which the runner's image holds.
       - name: ✅ Check
         if: matrix.part == 'core'
+        env:
+          SUDS_REQUIRE_REAL_NODE: "1"
         run: task check
 
       # The desktop application links the system's fontconfig, whose development files a runner may lack.

@@ -4,11 +4,13 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use suds_core::development::{self, Environment};
+use suds_core::installed::Executable;
 use suds_core::organize::journal::Journal;
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
-    self, Budgets, Decision, Entry, Inputs, StoreOutcome, StoresPlan, StoresReport, TrimState,
-    builder_budget_option, engine_usage, measure_after, parse_budget, plan_stores,
+    self, Budgets, Decision, EngineUsage, Entry, Inputs, ProgramSelection, StoreOutcome,
+    StoresPlan, StoresReport, TrimState, builder_budget_option, engine_usage, measure_after,
+    parse_budget, plan_stores,
 };
 
 use crate::cli::StoresArgs;
@@ -27,21 +29,42 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         let (id, bytes) = parse_budget(word)?;
         budgets.set(&id, bytes);
     }
-    let programs = crate::clients::resolved_programs();
+    let mut programs = crate::clients::resolved_programs();
+    // One selection serves the engine's reading and each trim, so one listing of mise answers the whole plan.
+    let mut selection = ProgramSelection::new(&programs);
+    // The command asks the engine before it plans, so it runs the Docker that the selection binds, and a trim of
+    // Docker later binds the same file or refuses. A Docker that the selection refuses or that no search finds
+    // reads nothing, and the engine's audit states the reason.
+    let docker = match selection.resolve(&programs.docker) {
+        Ok(Some(found)) => {
+            programs.docker = found.lookup.as_path().to_path_buf();
+            Ok(found)
+        }
+        Ok(None) => Err(format!(
+            "no program {} stands on the search path or in a version manager's directory",
+            programs.docker.display()
+        )),
+        Err(reason) => Err(reason),
+    };
     // An inspection without a workspace measures the stores alone, and each
     // root adds what its checkouts hold.
     let workspaces = crate::workspaces_of(&args.roots)?;
     let scan = development::inspect(&workspaces, &Environment::of_process());
-    let engine = engine_usage(&programs.docker);
+    let (engine, budget_option) = match &docker {
+        Err(reason) => (Err(reason.clone()), "--keep-storage"),
+        Ok(found) => read_engine(found, &programs.docker),
+    };
     let inputs = Inputs {
         budgets: &budgets,
         programs: &programs,
         engine: &engine,
-        builder_budget_option: builder_budget_option(&programs.docker),
+        builder_budget_option: budget_option,
         idle_seconds: args.idle_minutes.saturating_mul(60),
         now: now_seconds(),
     };
-    let plan = plan_stores(&scan, &inputs);
+    let mut plan = plan_stores(&scan, &inputs);
+    // A run from the command line may start each trim's program, so the plan binds the files that it starts.
+    selection.bind(&mut plan, &programs);
 
     if !args.apply {
         return planned(emit(args.format, &plan, write_plan));
@@ -50,7 +73,17 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     let directory = journal_directory(&args.journal)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
     let report = stores::apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        measure_after(entry, &programs.docker)
+        // The engine's measure after a trim comes from the Docker that the plan bound, or from none, so the binding
+        // must hold before and after the measure.
+        let engine_entry = entry.path.is_none();
+        let check = || match &docker {
+            Ok(found) if engine_entry => found.refusal().map_or(Ok(()), Err),
+            _ => Ok(()),
+        };
+        check()?;
+        let measured = measure_after(entry, &programs.docker)?;
+        check()?;
+        Ok(measured)
     })
     .map_err(|err| err.to_string())?;
     let failed = report.trims.iter().any(|trim| trim.failure.is_some());
@@ -58,15 +91,39 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     ran(written, failed)
 }
 
+/// The engine's usage and the builder's option, read through the bound Docker at `docker`. A reading counts only
+/// while the same file stood before and after it, so the plan's measures come from the Docker that its trims bind.
+fn read_engine(
+    found: &Executable,
+    docker: &std::path::Path,
+) -> (Result<EngineUsage, String>, &'static str) {
+    if let Some(reason) = found.refusal() {
+        return (Err(reason), "--keep-storage");
+    }
+    let usage = engine_usage(docker);
+    let option = builder_budget_option(docker);
+    match found.refusal() {
+        Some(reason) => (
+            Err(format!(
+                "Docker changed during the engine's reading: {reason}"
+            )),
+            "--keep-storage",
+        ),
+        None => (usage, option),
+    }
+}
+
 /// One store's row of the plan's table.
 fn plan_row(entry: &Entry) -> Vec<String> {
     let (decision, detail) = match &entry.decision {
         Decision::Within => ("within", String::new()),
-        Decision::Trim { trim } => ("trim", trim.display()),
+        // A person sees what the trim removes, such as the one layout of a pnpm store, beside its command.
+        Decision::Trim { trim } => ("trim", format!("{}: {}", trim.removes, trim.display())),
         Decision::Evict { eviction } => ("evict", eviction.display()),
         Decision::Audit { reason } => ("audit", reason.clone()),
         Decision::Keep { reason } => ("keep", reason.clone()),
         Decision::Blocked { reason } => ("blocked", reason.clone()),
+        Decision::Unavailable { reason } => ("unavailable", reason.clone()),
         Decision::AwaitsPerson { names } => (
             "awaits a person",
             format!("{} named volumes that no container uses", names.len()),

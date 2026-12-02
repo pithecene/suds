@@ -57,6 +57,14 @@ the test machine. A test that depends on one platform carries a
 condition that a test requires, such as a mount point, the test returns
 early and states the reason.
 
+The stores tests stand a native program in for Node, which the tests compile
+from `crates/suds-core/tests/native/node.rs`. Other tests run the host's real
+Node and npm, and skip where the search path holds no Node.
+`SUDS_REAL_NODE` names the Node to run instead, such as an installation
+whose distribution holds npm, and `SUDS_REAL_PNPM` names a native pnpm,
+without which its test skips. With `SUDS_REQUIRE_REAL_NODE` set, a host
+without Node or npm fails those tests, and CI sets it on macOS and Linux.
+
 ## Code Style
 
 - The `task format` command formats the Rust sources and YAML files.

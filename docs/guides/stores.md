@@ -19,7 +19,7 @@ would run, and changes nothing.
 | :--- | :--- | :--- | :--- |
 | `go.build-cache` | 10 GiB | Suds evicts entries itself | The least recently used entries beyond the budget |
 | `go.module-cache` | 10 GiB | `go clean -modcache` | Every downloaded module |
-| `pnpm.store` | 10 GiB | `pnpm store prune --store-dir DIR` | Each package file that no project holds by a hard link |
+| `pnpm.store` | 10 GiB | `pnpm store prune --store-dir DIR --config.use-node-version= --config.update-notifier=false` | Each package file that no project holds by a hard link |
 | `ccache.cache` | 10 GiB | `ccache --trim-dir DIR --trim-max-size SIZE` | The least recently used results beyond the budget |
 | `mise.installs` | 20 GiB | `mise prune --yes` | Each tool version that no tracked configuration names |
 | `conan.cache` | 20 GiB | `conan cache clean "*" --build --temp` | The build folders and the temporaries of every package |
@@ -64,10 +64,47 @@ pip cache when one of the three is a link, and the run checks the cache and
 the three again before pip starts, refusing a link above any of them. A marker that is a symbolic link proves no
 store's owner, so such a store stays unrecognized.
 
-Suds runs each program from the root directory, outside any project. A
-program that a version manager pins only in a project does not run there.
-The shim that mise writes for Conan refuses to run outside a project that
-pins Conan. The trim then fails, and the journal records mise's message.
+Suds discovers each store and measures it whether or not a tool to maintain
+it stands anywhere. The installations that can maintain the store stand on
+the search path and in the known places of version managers. mise's own
+listing, `mise ls --json` with `mise bin-paths --json`, adds its
+installations, and Suds reads it offline. Suds never runs `mise exec`,
+reads no shell's initialization, runs no project's script, and installs no
+tool. A program that the search finds is the operator's selection. A shim of
+mise is a dispatcher, so Suds selects among mise's installations in its
+place, and it does the same when no search finds the program. A version that
+mise's global configuration names is the operator's selection there too.
+Suds runs a selection that can serve the store, or it blocks the trim, and
+no other installation stands in for it. Otherwise Suds selects the newest
+installed version that handles the store's actual layout, and among
+installations of one version, the first by its path.
+
+The program states its own layout under the store's configuration: pnpm
+names its store's directory, Conan 2 alone reads the database beneath `p`,
+and ccache 4.4 brought the trim's options. A trim of pnpm acts on its own
+layout, so where a store holds `v10` and `v11`, the plan names the layout
+that no selected pnpm serves. A store without any installed tool reads as
+unavailable, with its measure and the missing tool. A tool that stands but
+cannot serve the store reads as blocked, with each version's reason.
+
+The trims of npm and pnpm run on Node. Suds starts the selected Node by its
+path, and Node receives the program's exact entry file. npm from Node's distribution runs its own
+entry point under that installation's Node. A native pnpm runs directly.
+Suds asks each candidate Node for `process.execPath`, and binds it only where
+Node states the same file, by device and inode. A native launcher that hands
+its work to another Node states that other Node, and Suds refuses it. The
+check confirms an installation that the selection trusts, and it proves
+nothing against a program that states a false path.
+Suds refuses every other launcher, since nothing shows which Node it starts,
+and it refuses the dispatchers of Volta and asdf and the proxies of
+Corepack. Installations under nvm, Volta, asdf, or another location that the
+known places do not name stay outside the discovery.
+
+The plan names the file of each program that a trim runs, and for npm and
+pnpm the Node and the entry file. The apply refuses a trim once one of those
+files no longer exists or another file stands in its place, and no other
+program stands in. A file replaced between the apply's last check and the
+program's start escapes that check, since Suds starts a program by its path.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

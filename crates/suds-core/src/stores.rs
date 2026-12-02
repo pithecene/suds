@@ -291,6 +291,9 @@ pub struct Trim {
     /// starts. The trim refuses to run once one of them no longer exists or another file stands in its place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound: Vec<Executable>,
+    /// The JavaScript entry point that the bound Node runs, where the program runs on Node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<NativePath>,
 }
 
 impl Trim {
@@ -302,6 +305,7 @@ impl Trim {
             removes: removes.to_owned(),
             unlinked: Vec::new(),
             bound: Vec::new(),
+            entry: None,
         }
     }
 
@@ -389,16 +393,36 @@ impl Trim {
             Some(executable) => executable.lookup.display(),
             None => self.program.display().to_string(),
         };
-        let command = variables
+        // A person who inspects the plan sees the Node and the entry point that the run starts.
+        let entry = self.entry.as_ref().map(NativePath::display);
+        variables
             .chain([program])
+            .chain(entry)
             .chain(arguments)
             .collect::<Vec<_>>()
-            .join(" ");
-        // A person who inspects the plan sees the runtime that the program starts, as the apply checks it.
-        match self.bound.get(1) {
-            Some(runtime) => format!("{command} (runtime {})", runtime.path.display()),
-            None => command,
+            .join(" ")
+    }
+
+    /// The command that the run starts once its checks pass: the bound program through the path that answered the
+    /// selection's question, with the bound entry point first where the program is Node. None where the plan bound
+    /// no program. The command names Node by its path, so no search for `node` chooses the runtime.
+    pub fn command(&self) -> Option<Command> {
+        let program = self.bound.first()?;
+        let mut command = Command::new(program.lookup.as_path());
+        if let Some(entry) = &self.entry {
+            command.arg(entry.as_path());
         }
+        for argument in &self.arguments {
+            match argument {
+                Argument::Word(text) => command.arg(text),
+                Argument::Path(path) => command.arg(path.as_path()),
+            };
+        }
+        for (name, path) in &self.environment {
+            command.env(name, path.as_path());
+        }
+        command.current_dir("/");
+        Some(command)
     }
 
     /// Whether the shim of mise refused to start this trim's own program. Its message names the program, so a
@@ -419,39 +443,16 @@ impl Trim {
         if let Some(reason) = self.refusal() {
             return Err(TrimFailure::Refused(reason));
         }
-        // The run starts the bound program, which the check above found unchanged, through the path that answered the
-        // selection's question, so a launcher that reads its own path behaves as it did then. A plan that bound no
-        // program starts none.
-        let program = match self.bound.first() {
-            Some(executable) => executable.lookup.as_path().to_path_buf(),
-            None => {
-                return Err(TrimFailure::Refused(
-                    "the plan bound no program to the trim, so the run starts none".to_owned(),
-                ));
-            }
+        // The run starts the bound program, which the check above found unchanged, and a plan that bound no program
+        // starts none.
+        let Some(mut command) = self.command() else {
+            return Err(TrimFailure::Refused(
+                "the plan bound no program to the trim, so the run starts none".to_owned(),
+            ));
         };
-        let mut command = Command::new(&program);
-        for argument in &self.arguments {
-            match argument {
-                Argument::Word(text) => command.arg(text),
-                Argument::Path(path) => command.arg(path.as_path()),
-            };
-        }
-        for (name, path) in &self.environment {
-            command.env(name, path.as_path());
-        }
-        let output = command.current_dir("/").output().map_err(|err| {
-            let absent = err.kind() == std::io::ErrorKind::NotFound;
-            // The reason names the search, so a person knows where a program must stand.
-            let searched = if absent && program.is_relative() {
-                ", and neither the search path nor a version manager's directory holds it"
-            } else {
-                ""
-            };
-            TrimFailure::Launch(format!(
-                "could not run {}: {err}{searched}",
-                program.display()
-            ))
+        let program = PathBuf::from(command.get_program());
+        let output = command.output().map_err(|err| {
+            TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
         })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
@@ -928,15 +929,10 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
     }
 }
 
-/// The runtime that a store's program starts through the search path, and whether the program needs it. npm is a
-/// program of Node and always starts it. A release of pnpm may stand alone or start Node, and its answer to the
-/// selection's question shows which.
-fn runtime_of(id: &str) -> Option<(&'static str, bool)> {
-    match id {
-        "npm.cache" => Some(("node", true)),
-        "pnpm.store" => Some(("node", false)),
-        _ => None,
-    }
+/// Whether a store's program runs on Node. Suds starts such a program through the selected Node by its path, so no
+/// search for `node` chooses the runtime.
+fn runs_on_node(id: &str) -> bool {
+    matches!(id, "npm.cache" | "pnpm.store")
 }
 
 /// The directories where a trim's command finds its programs: the path that Suds found beyond the process's own, or
@@ -971,57 +967,117 @@ fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String>
     Ok(None)
 }
 
-/// The directories where the system keeps the programs that a launcher itself starts, such as `env` and `bash`.
-const SYSTEM_DIRECTORIES: [&str; 2] = ["/usr/bin", "/bin"];
+/// The search path of a command that the selected Node runs: Node's directory first, for any program that the
+/// command itself starts by name, then the inherited directories, which keep the system's programs. The command
+/// starts Node by its path, so the search path decides no runtime of the trim itself.
+fn search_with(directory: Option<&Path>, inherited: &[PathBuf]) -> Result<OsString, String> {
+    let places = directory
+        .into_iter()
+        .chain(inherited.iter().map(PathBuf::as_path));
+    std::env::join_paths(places).map_err(|err| format!("could not join the search path: {err}"))
+}
 
-/// The search path of a program that starts `runtime`: the selected runtime's directory first, then each inherited
-/// directory that holds no other runtime, as `/bin` holds none beside a selected `/usr/bin`. A system directory
-/// that holds another runtime also holds the programs that a launcher needs, so the path cannot exclude it, and
-/// the selection refuses.
-fn runtime_search(
-    directory: Option<&Path>,
-    runtime: &str,
-    inherited: &[PathBuf],
-) -> Result<OsString, String> {
-    let selected = directory.and_then(|directory| fs::canonicalize(directory).ok());
-    let mut places: Vec<&Path> = directory.into_iter().collect();
-    for place in inherited {
-        if Some(place.as_path()) == directory {
-            continue;
+/// The four bytes that begin a native program: ELF, and Mach-O in each byte order and as a universal binary.
+const NATIVE_MAGIC: [[u8; 4]; 6] = [
+    [0x7f, b'E', b'L', b'F'],
+    [0xfe, 0xed, 0xfa, 0xce],
+    [0xfe, 0xed, 0xfa, 0xcf],
+    [0xce, 0xfa, 0xed, 0xfe],
+    [0xcf, 0xfa, 0xed, 0xfe],
+    [0xca, 0xfe, 0xba, 0xbe],
+];
+
+/// Whether the file at `path` is a native program, which carries its own runtime. Suds reads the four bytes that
+/// name the file's format, and only while a person's `suds stores` selects its programs.
+fn native_program(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let failed = |err: std::io::Error| format!("could not read {}: {err}", path.display());
+    let mut file = fs::File::open(path).map_err(failed)?;
+    let mut magic = [0u8; 4];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(NATIVE_MAGIC.contains(&magic)),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(failed(err)),
+    }
+}
+
+/// Whether a regular file stands at `path`, through its links. An absent file is none, and every other failure of
+/// the reading refuses with its reason.
+fn file_stands(path: &Path) -> Result<bool, String> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
         }
-        let same_place = selected.is_some() && fs::canonicalize(place).ok() == selected;
-        if same_place {
-            continue;
-        }
-        match fs::symlink_metadata(place.join(runtime)) {
-            Ok(_)
-                if SYSTEM_DIRECTORIES
-                    .iter()
-                    .any(|system| place == Path::new(system)) =>
-            {
-                return Err(format!(
-                    "{} holds another {runtime} beside the system's programs, so no search path holds the selected {runtime} alone",
-                    place.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                places.push(place);
-            }
-            Err(err) => {
-                return Err(format!(
-                    "could not read {}: {err}",
-                    place.join(runtime).display()
-                ));
-            }
+        Err(err) => Err(format!("could not read {}: {err}", path.display())),
+    }
+}
+
+/// How a program that runs on Node starts.
+enum Launch {
+    /// A native program, which carries its own runtime.
+    Native,
+    /// A JavaScript entry point that Node runs, with the Node that its own installation holds, where one stands.
+    Entry {
+        entry: PathBuf,
+        node: Option<PathBuf>,
+    },
+}
+
+/// How the program `name` at `candidate` starts, as its installation proves it. Node's distribution keeps npm's entry
+/// point beside its own Node, so its launcher in `bin`, a script, need not run. A program whose file is JavaScript
+/// is an entry point. Any other launcher starts its runtime by means that no binding proves, so the selection
+/// refuses it.
+fn launch_of(candidate: &Path, name: &str) -> Result<Launch, String> {
+    if name == "npm"
+        && let Some(bin) = candidate.parent()
+        && let Some(installation) = bin.parent()
+    {
+        let entry = installation.join("lib/node_modules/npm/bin/npm-cli.js");
+        let node = bin.join("node");
+        let holds_node =
+            runs(&node).map_err(|err| format!("could not read {}: {err}", node.display()))?;
+        if file_stands(&entry)? && holds_node {
+            return Ok(Launch::Entry {
+                entry,
+                node: Some(node),
+            });
         }
     }
-    std::env::join_paths(places).map_err(|err| format!("could not join the search path: {err}"))
+    let resolved = fs::canonicalize(candidate)
+        .map_err(|err| format!("could not resolve {}: {err}", candidate.display()))?;
+    let javascript = resolved
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| matches!(extension, "js" | "cjs" | "mjs"));
+    if javascript {
+        let beside = candidate.parent().map(|own| own.join("node"));
+        let node = match beside {
+            Some(beside)
+                if runs(&beside)
+                    .map_err(|err| format!("could not read {}: {err}", beside.display()))? =>
+            {
+                Some(beside)
+            }
+            _ => None,
+        };
+        return Ok(Launch::Entry {
+            entry: candidate.to_path_buf(),
+            node,
+        });
+    }
+    if native_program(&resolved)? {
+        return Ok(Launch::Native);
+    }
+    Err(format!(
+        "{} is a launcher that starts its runtime by itself, so no binding proves which Node it runs",
+        candidate.display()
+    ))
 }
 
 /// The selection of the programs of one command: the search path, the mise that the search finds, mise's listing,
@@ -1032,7 +1088,8 @@ pub struct ProgramSelection {
     /// The mise that the search finds, or the reason that the search failed, which only a shim of mise needs.
     mise: Result<Option<PathBuf>, String>,
     runner: Arc<HelperRunner>,
-    listing: Option<installed::Listing>,
+    /// mise's listing, with the mise file that wrote it.
+    listing: Option<(Executable, installed::Listing)>,
     resolved: Vec<Executable>,
 }
 
@@ -1076,11 +1133,18 @@ impl ProgramSelection {
                 mise.display()
             ));
         }
-        if let Some(listing) = &self.listing {
+        // The listing serves a later shim only while the mise that wrote it stands unchanged.
+        if let Some((writer, listing)) = &self.listing {
+            if let Some(reason) = writer.refusal() {
+                return Err(format!(
+                    "mise changed since it listed its installations: {reason}"
+                ));
+            }
             return Ok(listing.clone());
         }
+        let writer = Executable::bind(&mise)?;
         let listing = installed::Listing::read(&mise, &self.runner)?;
-        self.listing = Some(listing.clone());
+        self.listing = Some((writer, listing.clone()));
         Ok(listing)
     }
 
@@ -1143,30 +1207,6 @@ impl ProgramSelection {
         Ok(Some(executable))
     }
 
-    /// The runtime file that `program` starts. An installation that holds the runtime beside the program, as Node's
-    /// holds npm, provides it. Otherwise the runtime is the one that the search names. Where either is a shim of
-    /// mise, the runtime is the installation that Suds selects for it.
-    fn runtime(
-        &mut self,
-        program: &Path,
-        runtime: &str,
-        node: &Path,
-    ) -> Result<Option<PathBuf>, String> {
-        if let Some(own) = program.parent() {
-            let beside = own.join(runtime);
-            if runs(&beside).map_err(|err| format!("could not read {}: {err}", beside.display()))? {
-                return self
-                    .candidate(&beside, &mut |_, _| Ok(()))
-                    .map(|(found, ())| Some(found));
-            }
-        }
-        if locate(node, &self.inherited)?.is_none() {
-            return Ok(None);
-        }
-        self.program(node, &mut |_, _| Ok(()))
-            .map(|(found, ())| Some(found))
-    }
-
     /// Binds each trim of `plan` to the program files that it starts, so the apply runs those files or refuses. A
     /// trim whose program Suds cannot select reads as blocked, with the reason. A selection asks a program about its
     /// store, so a run that starts no program outside Suds binds no trim.
@@ -1203,22 +1243,32 @@ fn variables_with_search(trim: &Trim, search: Option<&OsString>) -> Vec<(OsStrin
     variables
 }
 
-/// Runs `program` with `arguments` from the root directory under `variables`, within the runner's deadline and
+/// How a trim starts its program: the file that the run starts, and the entry point that it runs where the file
+/// is Node.
+struct Invocation<'a> {
+    program: &'a Path,
+    entry: Option<&'a Path>,
+}
+
+/// Runs `invocation` with `arguments` from the root directory under `variables`, within the runner's deadline and
 /// output limit, and returns what it printed. Each question that a selection asks reads state and changes none.
 fn ask(
     runner: &HelperRunner,
-    program: &Path,
+    invocation: &Invocation<'_>,
     arguments: &[&OsStr],
     variables: Vec<(OsString, OsString)>,
 ) -> Result<Vec<u8>, String> {
+    let mut args: Vec<OsString> = invocation
+        .entry
+        .map(|entry| entry.as_os_str().to_os_string())
+        .into_iter()
+        .collect();
+    args.extend(arguments.iter().map(|argument| argument.to_os_string()));
     let output = runner
         .run(HelperSpec {
             operation: "program selection".to_owned(),
-            program: program.to_path_buf(),
-            args: arguments
-                .iter()
-                .map(|argument| argument.to_os_string())
-                .collect(),
+            program: invocation.program.to_path_buf(),
+            args,
             current_dir: Some(PathBuf::from("/")),
             env_set: variables,
             env_remove: Vec::new(),
@@ -1300,7 +1350,7 @@ fn serves_layout(
     runner: &HelperRunner,
     id: &str,
     store: Option<&Path>,
-    program: &Path,
+    program: &Invocation<'_>,
     variables: Vec<(OsString, OsString)>,
 ) -> Result<Option<PathBuf>, String> {
     match (id, store) {
@@ -1346,31 +1396,31 @@ fn serves_layout(
     }
 }
 
-/// What one candidate carries out of the selection's question: the files that answered, the search path that it
-/// answered under, and the directory of the store's layout.
+/// What one candidate carries out of the selection's question: the files that answered, the entry point that Node
+/// ran, the search path that it answered under, and the directory of the store's layout.
 struct Served {
     bound: Vec<Executable>,
+    entry: Option<PathBuf>,
     search: Option<OsString>,
     layout: Option<PathBuf>,
 }
 
-/// Binds `candidate` and `runtime`, asks the question under `search`, and checks that the same files stood through
+/// Binds the files of `invocation`, asks the question under `search`, and checks that the same files stood through
 /// the answer, so the plan binds the files that answered.
 fn ask_bound(
     selection: &ProgramSelection,
     trim: &Trim,
     id: &str,
     store: Option<&Path>,
-    candidate: &Path,
-    runtime: Option<&Path>,
+    invocation: &Invocation<'_>,
     search: Option<OsString>,
 ) -> Result<Served, String> {
-    let mut bound = vec![Executable::bind(candidate)?];
-    if let Some(runtime) = runtime {
-        bound.push(Executable::bind(runtime)?);
+    let mut bound = vec![Executable::bind(invocation.program)?];
+    if let Some(entry) = invocation.entry {
+        bound.push(Executable::bind(entry)?);
     }
     let variables = variables_with_search(trim, search.as_ref());
-    let layout = serves_layout(&selection.runner, id, store, candidate, variables)?;
+    let layout = serves_layout(&selection.runner, id, store, invocation, variables)?;
     for executable in &bound {
         if let Some(reason) = executable.refusal() {
             return Err(format!("it changed while it answered: {reason}"));
@@ -1378,14 +1428,16 @@ fn ask_bound(
     }
     Ok(Served {
         bound,
+        entry: invocation.entry.map(Path::to_path_buf),
         search,
         layout,
     })
 }
 
-/// Binds `trim` to the program files that it starts: the installation that Suds selects for a shim of mise, or the
-/// file that the search found. A program that starts a runtime finds the selected runtime alone on its search
-/// path, and the plan binds the files that answered the selection's question.
+/// Binds `trim` to the files that it starts: the installation that Suds selects for a shim of mise, or the file
+/// that the search found. A program that runs on Node starts as its entry point under the selected Node, by Node's
+/// path, unless it is a native program that carries its own runtime. The plan binds the files that answered the
+/// selection's question.
 fn bind_trim(
     selection: &mut ProgramSelection,
     programs: &Programs,
@@ -1394,61 +1446,55 @@ fn bind_trim(
     store: Option<&Path>,
 ) -> Result<Trim, String> {
     let inherited = selection.inherited.clone();
+    let name = trim
+        .program
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_owned();
     let mut serves =
         |selection: &mut ProgramSelection, candidate: &Path| -> Result<Served, String> {
-            let Some((runtime, required)) = runtime_of(id) else {
-                return ask_bound(selection, trim, id, store, candidate, None, None);
+            let alone = Invocation {
+                program: candidate,
+                entry: None,
             };
-            // A runtime beside the program is one that a launcher may start by its path, whatever the search path
-            // holds, so the plan binds it. Without one, a release that stands alone answers with no runtime on its
-            // search path and binds none. A release that answered states its layout, so its refusal stands.
-            let beside = candidate
-                .parent()
-                .is_some_and(|own| fs::symlink_metadata(own.join(runtime)).is_ok());
-            let mut alone = None;
-            if !required
-                && !beside
-                && let Ok(search) = runtime_search(None, runtime, &inherited)
-            {
-                match ask_bound(selection, trim, id, store, candidate, None, Some(search)) {
-                    Ok(served) => return Ok(served),
-                    Err(reason) if !reason.starts_with("it could not") => return Err(reason),
-                    Err(reason) => alone = Some(reason),
-                }
+            if !runs_on_node(id) {
+                return ask_bound(selection, trim, id, store, &alone, None);
             }
-            let Some(file) = selection.runtime(candidate, runtime, &programs.node)? else {
-                return Err(match alone {
-                    Some(reason) => format!("{reason}, and no {runtime} stands to run it"),
-                    None => format!("no {runtime} stands to run it"),
-                });
+            let (entry, beside) = match launch_of(candidate, &name)? {
+                Launch::Native => return ask_bound(selection, trim, id, store, &alone, None),
+                Launch::Entry { entry, node } => (entry, node),
             };
-            let search = runtime_search(file.parent(), runtime, &inherited)?;
-            ask_bound(
-                selection,
-                trim,
-                id,
-                store,
-                candidate,
-                Some(&file),
-                Some(search),
-            )
+            let node = match beside {
+                Some(beside) => selection.candidate(&beside, &mut |_, _| Ok(()))?.0,
+                None => {
+                    if locate(&programs.node, &inherited)?.is_none() {
+                        return Err("no node stands to run it".to_owned());
+                    }
+                    selection.program(&programs.node, &mut |_, _| Ok(()))?.0
+                }
+            };
+            let search = search_with(node.parent(), &inherited)?;
+            let invocation = Invocation {
+                program: &node,
+                entry: Some(&entry),
+            };
+            ask_bound(selection, trim, id, store, &invocation, Some(search))
         };
     let (_, served) = selection.program(&trim.program, &mut serves)?;
     // A program that the command resolved before its plan, as Docker for the engine's reading, must be the file that
-    // supplied those measures.
-    for executable in &served.bound {
-        let earlier = selection
-            .resolved
-            .iter()
-            .find(|earlier| earlier.lookup == executable.lookup);
-        if let Some(earlier) = earlier
-            && earlier != executable
-        {
-            return Err(format!(
-                "{} changed since the command read the engine through it",
-                executable.lookup.display()
-            ));
-        }
+    // supplied those measures, whatever file the selection takes now.
+    let earlier = selection
+        .resolved
+        .iter()
+        .find(|earlier| earlier.lookup.as_path() == trim.program);
+    if let Some(earlier) = earlier
+        && served.bound.first() != Some(earlier)
+    {
+        return Err(format!(
+            "{} changed since the command read the engine through it",
+            trim.program.display()
+        ));
     }
     let mut trim = trim.clone();
     if let Some(search) = served.search {
@@ -1462,6 +1508,7 @@ fn bind_trim(
         trim.unlinked.push(NativePath::new(store.to_path_buf()));
         trim.unlinked.push(NativePath::new(layout));
     }
+    trim.entry = served.entry.map(NativePath::new);
     trim.bound = served.bound;
     Ok(trim)
 }

@@ -163,13 +163,16 @@ search path, and the plan shows that path. A directory that the search
 could not read stands on the error stream, since a program may lie there
 unseen.
 
-The trims of npm and pnpm start Node by name. The search path of each such
-command starts with the selected Node's directory. The rest of the path
-keeps each inherited directory that holds no `node`. Node's installation that
-holds npm provides Node for npm. Otherwise the selected Node is the one that
-the search finds, and where that is a shim of mise, the installation that
-Suds selects for it. A Node elsewhere on the search path therefore never
-answers. Where `/usr/bin` or `/bin` holds another Node, the search path
-cannot leave that Node out and keep the system's programs, so the trim
-blocks with that reason. The plan drops each relative directory of the
-search path, since each trim runs from the root directory.
+The trims of npm and pnpm run on Node, and Suds starts the selected Node by
+its path, with the program's JavaScript entry point as its first argument.
+Node's distribution holds npm's entry point beside its own Node, so npm runs
+under that Node and its launcher script never runs. A pnpm whose file is
+JavaScript runs under the Node beside it, or else under the Node that the
+search finds, and where that is a shim of mise, under the installation that
+Suds selects. A native pnpm carries its own runtime and runs directly. Suds
+refuses any other launcher, since nothing shows which Node it starts. No
+search for `node` chooses the runtime, so a Node elsewhere on the search
+path, such as one in `/usr/bin`, never answers. The search path keeps the
+system's directories, with the selected Node's directory first for any
+program that the command itself starts by name. The plan drops each relative
+directory of the search path, since each trim runs from the root directory.

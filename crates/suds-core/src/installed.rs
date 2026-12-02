@@ -105,17 +105,24 @@ impl Executable {
 }
 
 /// The mise binary that `program` runs where `program` is a shim: a path, named for another program, whose links
-/// lead to a file of mise. A link to a shim, such as one in `~/.local/bin`, is a shim too. The file's name begins
-/// with `mise`, as a versioned binary's does, or it is the file of the mise that the search found.
+/// lead to a file of mise. A link to a shim, such as one in `~/.local/bin`, is a shim too. The file is named `mise`
+/// or a versioned `mise-<version>`, or it is the file of the mise that the search found.
 pub fn mise_of_shim(program: &Path, mise: Option<&Path>) -> Option<PathBuf> {
     if program.file_name() == Some(std::ffi::OsStr::new("mise")) {
         return None;
     }
     let resolved = fs::canonicalize(program).ok()?;
+    // A versioned binary names its version after `mise-`, as `mise-2026.10.18`, and a wrapper of another name is
+    // the operator's own program.
     let named = resolved
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("mise"));
+        .is_some_and(|name| {
+            name == "mise"
+                || name
+                    .strip_prefix("mise-")
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        });
     let found = mise.and_then(|mise| fs::canonicalize(mise).ok());
     (named || found.as_ref() == Some(&resolved)).then_some(resolved)
 }
@@ -129,12 +136,13 @@ pub fn tool_of(program: &str) -> &str {
     }
 }
 
-/// Whether mise's name of a tool names `tool`: the name after its backend, such as `pnpm` in `npm:pnpm`, or that
-/// name's last part, such as `pnpm` in `aqua:pnpm/pnpm`. A tool that only a part of a module path names, such as
-/// `go` in `go:golang.org/x/tools/cmd/stringer`, is another tool.
+/// Whether mise's name of a tool names `tool`: the name after its backend, such as `pnpm` in `npm:pnpm`, that
+/// name's last part, such as `pnpm` in `aqua:pnpm/pnpm`, or an owner's command-line tool, as `aqua:docker/cli` names
+/// Docker's. A tool that only a part of a module path names, such as `go` in
+/// `go:golang.org/x/tools/cmd/stringer`, is another tool.
 fn names_tool(listed: &str, tool: &str) -> bool {
     let name = listed.split_once(':').map_or(listed, |(_, rest)| rest);
-    name == tool || name.rsplit('/').next() == Some(tool)
+    name == tool || name.rsplit('/').next() == Some(tool) || name == format!("{tool}/cli")
 }
 
 /// A version as tools state it: release numbers, then an optional prerelease. A prerelease precedes its release,
@@ -163,9 +171,16 @@ impl Version {
                 break;
             };
             release.push(number);
+            // An attached prerelease such as Go's `rc10` counts by its number, so it splits into its word and number.
             let rest = &part[digits.len()..];
             if !rest.is_empty() {
-                prerelease = Some(vec![rest.to_owned()]);
+                let word: String = rest.chars().take_while(|c| !c.is_ascii_digit()).collect();
+                let number = &rest[word.len()..];
+                let mut identifiers = vec![word];
+                if !number.is_empty() {
+                    identifiers.push(number.to_owned());
+                }
+                prerelease = Some(identifiers);
                 break;
             }
         }
@@ -193,31 +208,14 @@ impl Version {
     }
 }
 
-/// Splits an identifier into its word and the number that follows it, as `rc10` holds `rc` and 10.
-fn word_and_number(identifier: &str) -> (&str, Option<u64>) {
-    let digits = identifier.len()
-        - identifier
-            .trim_start_matches(|c: char| !c.is_ascii_digit())
-            .len();
-    let (word, number) = identifier.split_at(digits);
-    match number.parse::<u64>() {
-        Ok(number) => (word, Some(number)),
-        Err(_) => (identifier, None),
-    }
-}
-
-/// Orders two identifiers of a prerelease: numbers by their value and before words, words by their text, and the
-/// number after a shared word by its value, so `rc10` follows `rc2`.
+/// Orders two identifiers of a prerelease as SemVer does: numbers by their value and before words, and words by
+/// their text.
 fn compare_identifier(a: &str, b: &str) -> Ordering {
     match (a.parse::<u64>(), b.parse::<u64>()) {
         (Ok(a), Ok(b)) => a.cmp(&b),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) => {
-            let (word_a, number_a) = word_and_number(a);
-            let (word_b, number_b) = word_and_number(b);
-            word_a.cmp(word_b).then(number_a.cmp(&number_b))
-        }
+        (Err(_), Err(_)) => a.cmp(b),
     }
 }
 
@@ -390,18 +388,28 @@ impl Listing {
                     ));
                 }
                 for exported in exports {
-                    match corepack_proxy(&exported.path, name) {
-                        Ok(false) => found.push(Installation {
+                    let refusal = match corepack_proxy(&exported.path, name) {
+                        Ok(false) => None,
+                        Ok(true) => Some(format!(
+                            "{} is a proxy of Corepack, which may download its program",
+                            exported.path.display()
+                        )),
+                        Err(reason) => Some(reason),
+                    };
+                    match refusal {
+                        None => found.push(Installation {
                             tool: listed_tool.clone(),
                             version: listed.version.clone(),
                             program: exported.path.clone(),
                             active: listed.configured(),
                         }),
-                        Ok(true) => refusals.push(format!(
-                            "{} is a proxy of Corepack, which may download its program",
-                            exported.path.display()
+                        // The operator's selection that cannot supply the program blocks the trim, and no older
+                        // version stands in.
+                        Some(reason) if provider => missing.push(format!(
+                            "{listed_tool} {}, whose {name} cannot serve: {reason}",
+                            listed.version
                         )),
-                        Err(reason) => refusals.push(reason),
+                        Some(reason) => refusals.push(reason),
                     }
                 }
             }
@@ -413,12 +421,14 @@ impl Listing {
 /// The package managers whose commands Corepack serves through its proxies.
 const COREPACK_COMMANDS: [&str; 6] = ["pnpm", "pnpx", "yarn", "yarnpkg", "npm", "npx"];
 
-/// Whether `path` lies in Corepack's installation, beneath `node_modules/corepack`.
+/// Whether `path` is an entry of Corepack: a script in the `dist` directory of an installation named `corepack`,
+/// wherever the installation stands, as `node_modules/corepack/dist/pnpm.js` or `/opt/corepack/dist/pnpm.js`.
 fn within_corepack(path: &Path) -> bool {
     let parts: Vec<Component<'_>> = path.components().collect();
-    parts.windows(2).any(|pair| {
-        pair[0] == Component::Normal("node_modules".as_ref())
-            && pair[1] == Component::Normal("corepack".as_ref())
+    parts.windows(3).any(|triple| {
+        triple[0] == Component::Normal("corepack".as_ref())
+            && triple[1] == Component::Normal("dist".as_ref())
+            && matches!(triple[2], Component::Normal(_))
     })
 }
 
@@ -510,6 +520,7 @@ mod tests {
         assert!(within_corepack(Path::new(
             "/n/lib/node_modules/corepack/dist/pnpm.js"
         )));
+        assert!(within_corepack(Path::new("/opt/corepack/dist/pnpm.js")));
         assert!(!within_corepack(Path::new(
             "/home/corepack/.local/bin/docker"
         )));
@@ -532,6 +543,8 @@ mod tests {
         assert!(parse("3.14.0") > parse("3.14.0rc1"));
         assert!(parse("1.25rc10") > parse("1.25rc2"));
         assert!(parse("12.0.0-rc.10") > parse("12.0.0-rc.2"));
+        // SemVer compares a hyphenated identifier by its text.
+        assert!(parse("12.0.0-rc2") > parse("12.0.0-rc10"));
     }
 
     #[test]
@@ -540,6 +553,7 @@ mod tests {
         assert!(names_tool("npm:pnpm", "pnpm"));
         assert!(names_tool("node", "node"));
         assert!(!names_tool("go:golang.org/x/tools/cmd/stringer", "go"));
+        assert!(names_tool("aqua:docker/cli", "docker"));
         assert!(!names_tool("aqua:pnpm/pnpm", "node"));
         assert_eq!(tool_of("pip"), "python");
         assert_eq!(tool_of("npm"), "node");

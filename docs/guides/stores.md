@@ -82,9 +82,9 @@ its path. When no version can serve the store, the trim reads as blocked,
 and the reason names each version and why it cannot serve. A program that
 mise did not install runs from the file that the search found, as before.
 
-The plan names the file of each program that a trim runs, and the file of the
-runtime that the program starts. A program that no search finds blocks its
-trim. The apply refuses a trim once one of those
+The plan names the file of each program that a trim runs, and for npm and
+pnpm the Node that runs the program's entry point. A program that no search
+finds blocks its trim. The apply refuses a trim once one of those
 files no longer exists or another file stands in its place, and no other
 program stands in.
 

@@ -1493,6 +1493,11 @@ pub fn parse_budget(word: &OsString) -> Result<(String, u64), String> {
     Ok((id.to_owned(), bytes))
 }
 
+/// Whether a count is zero, so a report leaves out a count of nothing.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_engine_usage, parse_size};
@@ -1542,9 +1547,4 @@ mod tests {
             ]
         );
     }
-}
-
-/// Whether a count is zero, so a report leaves out a count of nothing.
-fn is_zero(count: &u64) -> bool {
-    *count == 0
 }

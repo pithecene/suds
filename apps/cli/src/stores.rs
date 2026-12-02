@@ -7,9 +7,9 @@ use suds_core::development::{self, Environment};
 use suds_core::organize::journal::Journal;
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
-    self, Budgets, Decision, Entry, Inputs, StoreOutcome, StoresPlan, StoresReport, TrimState,
-    bind_programs, builder_budget_option, engine_usage, measure_after, parse_budget, plan_stores,
-    resolve_program,
+    self, Budgets, Decision, Entry, Inputs, ProgramSelection, StoreOutcome, StoresPlan,
+    StoresReport, TrimState, builder_budget_option, engine_usage, measure_after, parse_budget,
+    plan_stores,
 };
 
 use crate::cli::StoresArgs;
@@ -29,29 +29,36 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         budgets.set(&id, bytes);
     }
     let mut programs = crate::clients::resolved_programs();
-    // The command asks the engine before it plans, so a shim of mise that names no Docker outside a project would
-    // leave the engine unread. The command therefore runs the installation that the selection finds.
-    match resolve_program(&programs.docker, &programs) {
-        Ok(Some(docker)) => programs.docker = docker,
-        Ok(None) => {}
-        Err(reason) => eprintln!("suds: {}", escape(&reason)),
+    // One selection serves the engine's reading and each trim, so one listing of mise answers the whole plan.
+    let mut selection = ProgramSelection::new(&programs)?;
+    // The command asks the engine before it plans, so it runs the Docker that the selection finds. A Docker that the
+    // selection refuses reads nothing, and the engine's audit states the reason.
+    let docker = selection.resolve(&programs.docker);
+    if let Ok(Some(found)) = &docker {
+        programs.docker = found.clone();
     }
     // An inspection without a workspace measures the stores alone, and each
     // root adds what its checkouts hold.
     let workspaces = crate::workspaces_of(&args.roots)?;
     let scan = development::inspect(&workspaces, &Environment::of_process());
-    let engine = engine_usage(&programs.docker);
+    let (engine, budget_option) = match &docker {
+        Err(reason) => (Err(reason.clone()), "--keep-storage"),
+        Ok(_) => (
+            engine_usage(&programs.docker),
+            builder_budget_option(&programs.docker),
+        ),
+    };
     let inputs = Inputs {
         budgets: &budgets,
         programs: &programs,
         engine: &engine,
-        builder_budget_option: builder_budget_option(&programs.docker),
+        builder_budget_option: budget_option,
         idle_seconds: args.idle_minutes.saturating_mul(60),
         now: now_seconds(),
     };
     let mut plan = plan_stores(&scan, &inputs);
     // A run from the command line may start each trim's program, so the plan binds the files that it starts.
-    bind_programs(&mut plan, &programs);
+    selection.bind(&mut plan, &programs);
 
     if !args.apply {
         return planned(emit(args.format, &plan, write_plan));

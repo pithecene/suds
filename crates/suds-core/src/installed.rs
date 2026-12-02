@@ -104,14 +104,21 @@ impl Executable {
     }
 }
 
-/// Whether `program` is a shim of mise: a path that names mise itself through its links, under the name of another
-/// program. A link to a shim, such as one in `~/.local/bin`, is a shim too.
-pub fn is_mise_shim(program: &Path) -> bool {
-    let mise = std::ffi::OsStr::new("mise");
+/// Whether `program` is a shim: a path whose links lead to mise's own file, while the path names another program.
+/// A link to a shim, such as one in `~/.local/bin`, is a shim too, and so is a shim of a versioned mise binary.
+/// Without a mise to compare, a file named `mise` marks the shim.
+pub fn is_mise_shim(program: &Path, mise: Option<&Path>) -> bool {
+    let name = std::ffi::OsStr::new("mise");
+    if program.file_name() == Some(name) {
+        return false;
+    }
     let Ok(resolved) = fs::canonicalize(program) else {
         return false;
     };
-    resolved.file_name() == Some(mise) && program.file_name() != Some(mise)
+    match mise.map(fs::canonicalize) {
+        Some(Ok(mise)) => resolved == mise,
+        _ => resolved.file_name() == Some(name),
+    }
 }
 
 /// The tool whose installation provides `program`. npm stands in Node's installation.
@@ -137,22 +144,31 @@ pub struct Version {
 }
 
 impl Version {
+    /// Reads a version. A prerelease follows a hyphen, as in `12.0.0-rc.1`, or the digits of a release part
+    /// directly, as Go writes `1.25rc1` and Python writes `3.14.0rc1`.
     pub fn parse(text: &str) -> Version {
         let text = text.strip_prefix('v').unwrap_or(text);
         let text = text.split('+').next().unwrap_or(text);
-        let (release_text, prerelease) = match text.split_once('-') {
-            Some((release, prerelease)) => (
-                release,
-                Some(prerelease.split('.').map(str::to_owned).collect()),
-            ),
+        let (release_text, hyphenated) = match text.split_once('-') {
+            Some((release, prerelease)) => (release, Some(prerelease)),
             None => (text, None),
         };
         let mut release = Vec::new();
+        let mut prerelease: Option<Vec<String>> = None;
         for part in release_text.split('.') {
-            match part.parse::<u64>() {
-                Ok(number) => release.push(number),
-                Err(_) => break,
+            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+            let Ok(number) = digits.parse::<u64>() else {
+                break;
+            };
+            release.push(number);
+            let rest = &part[digits.len()..];
+            if !rest.is_empty() {
+                prerelease = Some(vec![rest.to_owned()]);
+                break;
             }
+        }
+        if let Some(hyphenated) = hyphenated {
+            prerelease = Some(hyphenated.split('.').map(str::to_owned).collect());
         }
         Version {
             release,
@@ -228,6 +244,16 @@ struct Listed {
     installed: bool,
     #[serde(default)]
     active: bool,
+    /// The configuration file that names this version. From the root directory only mise's global configuration
+    /// applies, so a source marks the operator's selection, installed or not.
+    #[serde(default)]
+    source: Option<serde_json::Value>,
+}
+
+impl Listed {
+    fn configured(&self) -> bool {
+        self.active || self.source.is_some()
+    }
 }
 
 /// One executable as `mise bin-paths --json` names it.
@@ -321,7 +347,7 @@ impl Listing {
         for (listed_tool, versions) in &self.tools {
             for listed in versions {
                 if !listed.installed {
-                    if listed.active && names_tool(listed_tool, tool) {
+                    if listed.configured() && names_tool(listed_tool, tool) {
                         missing.push(format!("{listed_tool} {}", listed.version));
                     }
                     continue;
@@ -335,7 +361,7 @@ impl Listing {
                             tool: listed_tool.clone(),
                             version: listed.version.clone(),
                             program: exported.path.clone(),
-                            active: listed.active,
+                            active: listed.configured(),
                         }),
                         Ok(true) => refusals.push(format!(
                             "{} is a proxy of Corepack, which may download its program",
@@ -352,7 +378,7 @@ impl Listing {
 
 /// Whether the program at `path` resolves into Corepack, whose proxies download a package manager on demand. An
 /// absent program is no proxy, and every other failure of the reading refuses the program with its reason.
-fn corepack_proxy(path: &Path) -> Result<bool, String> {
+pub fn corepack_proxy(path: &Path) -> Result<bool, String> {
     match fs::canonicalize(path) {
         Ok(resolved) => Ok(resolved
             .components()
@@ -443,6 +469,9 @@ mod tests {
         assert!(!parse("4.4-rc1").at_least(&[4, 4]));
         assert!(parse("4.4").at_least(&[4, 4]));
         assert!(parse("v4.14.2").at_least(&[4, 4]));
+        assert!(parse("1.25rc1") > parse("1.24.9"));
+        assert!(parse("1.25.0") > parse("1.25rc1"));
+        assert!(parse("3.14.0") > parse("3.14.0rc1"));
     }
 
     #[test]

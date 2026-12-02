@@ -12,9 +12,9 @@ use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, re
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoreOutcome, StoresPlan,
-    StoresReport, TrimState, apply, apply_with_tracker, bind_programs, builder_budget_option,
-    measure_after, plan_stores, resolve_program,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, ProgramSelection, Programs, StoreOutcome,
+    StoresPlan, StoresReport, TrimState, apply, apply_with_tracker, bind_programs,
+    builder_budget_option, measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -35,13 +35,19 @@ impl Stubs {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         for name in [
-            "go", "pnpm", "ccache", "mise", "docker", "conan", "uv", "pip", "npm",
+            "go", "pnpm", "ccache", "mise", "docker", "conan", "uv", "pip", "npm", "node",
         ] {
             let status = if name == "pnpm" { 1 } else { 0 };
+            // A stub answers the selection's questions without a line in the log: its version, and pnpm's layout.
+            let version = match name {
+                "conan" => "Conan version 2.0.0",
+                "ccache" => "ccache version 4.9.0",
+                _ => "stub",
+            };
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(env | grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | sort | tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
                 dir.path().join("log").display()
             );
             program(&dir.path().join(name), &script, "755");
@@ -75,6 +81,14 @@ impl Stubs {
     }
 }
 
+/// The directory of the fixture's pnpm store, which holds the layout `v10` that the stub of pnpm names. Its path
+/// resolves to itself, so a check of the store's links passes.
+fn pnpm_fixture_store() -> PathBuf {
+    let directory = std::env::temp_dir().join("suds-stores-fixture/pnpm.store");
+    fs::create_dir_all(directory.join("v10")).unwrap();
+    fs::canonicalize(directory).unwrap()
+}
+
 fn store(id: &str, ecosystem: Ecosystem, gib: u64, status: StoreStatus) -> Store {
     Store {
         id: id.to_owned(),
@@ -84,6 +98,8 @@ fn store(id: &str, ecosystem: Ecosystem, gib: u64, status: StoreStatus) -> Store
         // Go, so a run refuses it.
         path: if id == "go.build-cache" {
             PathBuf::from("/usr/share")
+        } else if id == "pnpm.store" {
+            pnpm_fixture_store()
         } else {
             PathBuf::from("/stores").join(id)
         },
@@ -153,10 +169,11 @@ fn engine() -> Result<EngineUsage, String> {
     })
 }
 
+/// A plan of `scan`, bound to its programs as the command binds it, since a run starts only a bound program.
 fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
     let budgets = Budgets::default();
     let engine = engine();
-    plan_stores(
+    let mut plan = plan_stores(
         scan,
         &Inputs {
             budgets: &budgets,
@@ -166,7 +183,9 @@ fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
             idle_seconds: 3600,
             now,
         },
-    )
+    );
+    bind_programs(&mut plan, programs);
+    plan
 }
 
 fn decision<'a>(plan: &'a StoresPlan, id: &str) -> &'a Decision {
@@ -334,7 +353,10 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
         stubs.log(),
         [
             "go clean -modcache | GOMODCACHE=/stores/go.module-cache | /".to_owned(),
-            "pnpm store prune --store-dir /stores/pnpm.store | | /".to_owned(),
+            format!(
+                "pnpm store prune --store-dir {} | | /",
+                pnpm_fixture_store().display()
+            ),
             "ccache --trim-dir /stores/ccache.cache --trim-max-size 10485760Ki | | /".to_owned(),
             "mise prune --yes | MISE_DATA_DIR=/stores | /".to_owned(),
             "conan cache clean * --build --temp | CONAN_HOME=/stores/conan.cache | /".to_owned(),
@@ -372,7 +394,7 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
             .starts_with("evict from /usr/share")
     );
     assert_eq!(summaries[0].trims[1].command, {
-        let go: &Path = &stubs.programs().go;
+        let go = fs::canonicalize(stubs.programs().go).unwrap();
         format!(
             "GOMODCACHE=/stores/go.module-cache {} clean -modcache",
             go.display()
@@ -605,23 +627,27 @@ fn a_program_outside_the_search_path_resolves_in_a_version_managers_directory() 
 fn a_program_beyond_the_search_path_runs_with_the_known_places_on_its_path() {
     let stubs = Stubs::new();
     let found = Programs {
-        search: Some(PathBuf::from("/known/bin:/usr/bin")),
+        search: Some(PathBuf::from("/known/bin")),
         ..stubs.programs()
     };
+    let present = StoreStatus::Present;
+    let scanned = scan(vec![store("uv.cache", Ecosystem::Uv, 30, present)]);
+    let plan_found = plan(&scanned, &found, NOW);
+    let Decision::Trim { trim } = &plan_found.entries[0].decision else {
+        panic!("the store exceeds its budget");
+    };
+    let path = trim.environment.iter().find(|(name, _)| name == "PATH");
+    assert!(path.is_some(), "{}", trim.display());
+    // A program that no search finds blocks its trim, so no search path of its own matters.
     let named = Programs {
         search: Some(PathBuf::from("/known/bin")),
         ..Programs::default()
     };
-    for (programs, carries) in [(found, true), (named, false)] {
-        let present = StoreStatus::Present;
-        let scan = scan(vec![store("pnpm.store", Ecosystem::Pnpm, 30, present)]);
-        let plan = plan(&scan, &programs, NOW);
-        let Decision::Trim { trim } = &plan.entries[0].decision else {
-            panic!("the store exceeds its budget");
-        };
-        let path = trim.environment.iter().find(|(name, _)| name == "PATH");
-        assert_eq!(path.is_some(), carries, "{}", trim.display());
-    }
+    let plan_named = plan(&scanned, &named, NOW);
+    assert!(matches!(
+        &plan_named.entries[0].decision,
+        Decision::Blocked { reason } if reason.contains("no program")
+    ));
 }
 
 /// A pip cache in a temporary directory whose `http-v2` is a real directory
@@ -738,6 +764,9 @@ fn reports_each_stores_state_apart() {
     let stubs = Stubs::new();
     let mut programs = stubs.programs();
     programs.conan = stubs.dir.path().join("absent-conan");
+    // A program whose interpreter no longer exists stands for the plan and cannot start at the run.
+    programs.go = stubs.dir.path().join("go-broken");
+    program(&programs.go, "#!/nonexistent/interpreter\n", "755");
     let plan = plan(&every_store(), &programs, NOW);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
     // The store of uv keeps its size after its trim, and every other trimmed store meets its budget.
@@ -752,7 +781,8 @@ fn reports_each_stores_state_apart() {
 
     assert_eq!(report.stores.len(), plan.entries.len());
     let state = |id: &str| outcome(&report, id).state;
-    assert_eq!(state("conan.cache"), TrimState::FailedToLaunch);
+    assert_eq!(state("conan.cache"), TrimState::Blocked);
+    assert_eq!(state("go.module-cache"), TrimState::FailedToLaunch);
     // The fixture's directory is no cache of Go, so the eviction refuses before it removes an entry.
     assert_eq!(state("go.build-cache"), TrimState::Blocked);
     assert_eq!(state("pnpm.store"), TrimState::Failed);
@@ -761,7 +791,9 @@ fn reports_each_stores_state_apart() {
     assert_eq!(state("cargo.registry"), TrimState::Unsupported);
     assert_eq!(state(DOCKER_NAMED_VOLUMES), TrimState::Protected);
     let conan = outcome(&report, "conan.cache").reason.clone().unwrap();
-    assert!(conan.contains("could not run"), "{conan}");
+    assert!(conan.contains("no program"), "{conan}");
+    let go = outcome(&report, "go.module-cache").reason.clone().unwrap();
+    assert!(go.contains("could not run"), "{go}");
 
     // A store that its trim leaves beyond its budget states its deficit. A store that its trim brought within its
     // budget states none, and a failed trim leaves the size unknown, so it states none either.
@@ -850,8 +882,9 @@ fn trim_through_shim(stubs: &Stubs, program_named: &str) -> StoresReport {
     fs::create_dir_all(&shims).unwrap();
     let conan = shims.join("conan");
     // prose disable commitment/passive: the script quotes mise's own message, which the adapter must recognize
+    // The stub answers the selection's question, as a project's Conan would, and refuses the trim itself.
     let script = format!(
-        "#!/bin/sh\necho 'mise ERROR No version is set for shim: {program_named}' >&2\nexit 1\n"
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'Conan version 2.0.0'\n  exit 0\nfi\necho 'mise ERROR No version is set for shim: {program_named}' >&2\nexit 1\n"
     );
     // prose end
     program(&conan, &script, "755");
@@ -932,16 +965,16 @@ struct Listed<'a> {
     tool: &'a str,
     version: &'a str,
     path: &'a Path,
-    active: bool,
+    configured: bool,
     installed: bool,
 }
 
-fn listed<'a>(tool: &'a str, version: &'a str, path: &'a Path, active: bool) -> Listed<'a> {
+fn listed<'a>(tool: &'a str, version: &'a str, path: &'a Path, configured: bool) -> Listed<'a> {
     Listed {
         tool,
         version,
         path,
-        active,
+        configured,
         installed: true,
     }
 }
@@ -1001,15 +1034,18 @@ impl FakeMise {
             std::collections::BTreeMap::new();
         let mut exported = Vec::new();
         for entry in entries {
-            tools
-                .entry(entry.tool.to_owned())
-                .or_default()
-                .push(serde_json::json!({
-                    "version": entry.version,
-                    "install_path": entry.path,
-                    "installed": entry.installed,
-                    "active": entry.active,
-                }));
+            // As mise does, a configured version names its configuration file, and only an installed one is active.
+            let mut row = serde_json::json!({
+                "version": entry.version,
+                "install_path": entry.path,
+                "installed": entry.installed,
+                "active": entry.configured && entry.installed,
+            });
+            if entry.configured {
+                row["source"] =
+                    serde_json::json!({"type": "mise.toml", "path": "/home/config.toml"});
+            }
+            tools.entry(entry.tool.to_owned()).or_default().push(row);
             if !entry.installed {
                 continue;
             }
@@ -1077,9 +1113,7 @@ impl FakeMise {
             StoreStatus::Present,
         )]);
         scanned.stores[0].path = self.root().join("store");
-        let mut plan = plan(&scanned, programs, NOW);
-        bind_programs(&mut plan, programs);
-        plan
+        plan(&scanned, programs, NOW)
     }
 }
 
@@ -1161,8 +1195,7 @@ fn a_sole_incompatible_version_blocks_the_trim() {
         25,
         StoreStatus::Present,
     )]);
-    let mut plan = plan(&scanned, &programs, NOW);
-    bind_programs(&mut plan, &programs);
+    let plan = plan(&scanned, &programs, NOW);
     let reason = blocked_reason(&plan, "conan.cache");
     assert!(reason.contains("only Conan 2"), "{reason}");
 }
@@ -1332,7 +1365,7 @@ fn a_runtime_link_retargeted_after_the_plan_refuses_the_trim() {
     let stubs = Stubs::new();
     let mise = FakeMise::new();
     fs::create_dir(mise.root().join("store/v11")).unwrap();
-    let launcher = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let launcher = "#!/bin/sh\ncommand -v node > /dev/null || exit 127\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
     let pnpm = mise.install("npm-pnpm", "12.15.0", "bin", "pnpm", launcher);
     let node = mise.install(
         "node",
@@ -1388,7 +1421,8 @@ fn a_program_outside_mise_keeps_its_file_and_refuses_a_replacement() {
     let mise = FakeMise::new();
     fs::create_dir(mise.root().join("store/v11")).unwrap();
     let plain = mise.root().join("ambient/pnpm");
-    program(&plain, "#!/bin/sh\nexit 0\n", "755");
+    let answers = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    program(&plain, answers, "755");
     let programs = Programs {
         pnpm: PathBuf::from("pnpm"),
         ..mise.programs(&stubs)
@@ -1398,7 +1432,7 @@ fn a_program_outside_mise_keeps_its_file_and_refuses_a_replacement() {
     assert_eq!(mise.calls(), "");
 
     fs::remove_file(&plain).unwrap();
-    program(&plain, "#!/bin/sh\necho replaced\n", "755");
+    program(&plain, answers, "755");
     let pnpm = mise.apply(&stubs, &plan, "journal");
     assert_eq!(pnpm.state, TrimState::Blocked);
     assert!(
@@ -1450,8 +1484,52 @@ fn a_shim_of_docker_resolves_to_its_installation() {
         docker: mise.shim("docker"),
         ..mise.programs(&stubs)
     };
-    let resolved = resolve_program(&programs.docker, &programs).unwrap();
+    let mut selection = ProgramSelection::new(&programs).unwrap();
+    let resolved = selection.resolve(&programs.docker).unwrap();
     assert_eq!(resolved, Some(installation.join("docker/docker")));
-    let plain = resolve_program(&stubs.programs().go, &stubs.programs()).unwrap();
-    assert_eq!(plain, None);
+    // A program that no version manager installed resolves to the file that the search found, and an absent one
+    // to none.
+    let plain = selection.resolve(&stubs.programs().go).unwrap();
+    assert_eq!(plain, Some(stubs.programs().go));
+    let absent = selection.resolve(Path::new("absent-program")).unwrap();
+    assert_eq!(absent, None);
+}
+
+/// A shim that links to a link of a versioned mise binary is a shim of mise, so the selection runs the installation
+/// and never the mise binary itself.
+#[test]
+fn a_shim_of_a_versioned_mise_runs_the_installation() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let versioned = mise.root().join("bin/mise-2026.10.18");
+    fs::rename(mise.root().join("bin/mise"), &versioned).unwrap();
+    std::os::unix::fs::symlink(&versioned, mise.root().join("bin/mise")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    assert_eq!(
+        bound_program(&plan, "pnpm.store"),
+        installation.join("pnpm")
+    );
+}
+
+/// A Node beside the launcher that is a shim of mise resolves to the installation that the selection takes, so the
+/// plan binds that Node and not mise.
+#[test]
+fn a_runtime_shim_beside_the_launcher_binds_the_installation() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let launcher = "#!/bin/sh\ncommand -v node > /dev/null || exit 127\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let pnpm = mise.install("npm-pnpm", "12.15.0", "bin", "pnpm", launcher);
+    std::os::unix::fs::symlink(mise.shim("node"), pnpm.join("bin/node")).unwrap();
+    let node = mise.install("node", "24.22.1", "bin", "node", "#!/bin/sh\nexit 0\n");
+    mise.list(&[
+        listed("npm:pnpm", "12.15.0", &pnpm, false),
+        listed("node", "24.22.1", &node, false),
+    ]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert_eq!(trim.bound[1].path.as_path(), node.join("bin/node"));
 }

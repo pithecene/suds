@@ -1408,3 +1408,38 @@ fn a_capped_slice_with_nothing_to_resume_names_the_cap() {
     let reason = stop_over_loose_files(5);
     assert!(reason.contains("the cap of its slice"), "{reason}");
 }
+
+/// A cursor whose store states neither a size nor the reason it has none, or both, resets like any damaged cursor.
+#[test]
+fn a_cursor_with_a_contradictory_store_resets() {
+    let fixture = Fixture::new();
+    let path = fixture.directories.maintain_cursor();
+    for (allocated_bytes, unmeasured_reason) in [(None, None), (Some(7), Some("unread".to_owned()))]
+    {
+        let cursor = suds_core::state::MaintainCursor {
+            schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+            mode: suds_core::state::MaintainCursorMode::Reclaim,
+            roots: Vec::new(),
+            completed_checkouts: Vec::new(),
+            pending_checkouts: Vec::new(),
+            completed_stores: Vec::new(),
+            discovered_machine_paths: Vec::new(),
+            accumulated_usage_bytes: 0,
+            workspaces_counted: false,
+            had_errors: false,
+            measurement_invalidated: false,
+            dedup: suds_core::state::CursorDedup::default(),
+            updated_at: "2096-10-02T07:06:40Z".to_owned(),
+            store_measures: vec![suds_core::state::StoreMeasure {
+                id: "npm.cache".to_owned(),
+                path: suds_core::organize::native::NativePath::new(PathBuf::from("/stores/npm")),
+                allocated_bytes,
+                unmeasured_reason,
+                budget_bytes: None,
+                measured_at: "2096-10-02T07:06:40Z".to_owned(),
+            }],
+        };
+        suds_core::state::write_maintain_cursor(&path, &cursor).unwrap();
+        assert!(suds_core::state::read_maintain_cursor(&path).is_none());
+    }
+}

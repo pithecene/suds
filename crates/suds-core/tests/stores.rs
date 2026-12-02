@@ -70,9 +70,12 @@ impl Stubs {
         Stubs { dir }
     }
 
-    /// The stubs' pnpm store, which holds the layout `v10` that the stub of pnpm names.
+    /// The stubs' pnpm store, which holds the layout `v10` that the stub of pnpm names. Its path resolves to itself,
+    /// so the check of the store's links passes.
     fn pnpm_store(&self) -> PathBuf {
-        self.dir.path().join("pnpm.store")
+        fs::canonicalize(self.dir.path())
+            .unwrap()
+            .join("pnpm.store")
     }
 
     fn programs(&self) -> Programs {
@@ -143,7 +146,7 @@ fn scan(stores: Vec<Store>) -> DevelopmentScan {
 /// Every store of the fixture, with the pnpm store in the stubs' own directory, so its layout stands.
 fn every_store(stubs: &Stubs) -> DevelopmentScan {
     let present = StoreStatus::Present;
-    scan(vec![
+    let mut scanned = scan(vec![
         store("go.build-cache", Ecosystem::Go, 82, present),
         store("go.module-cache", Ecosystem::Go, 11, present),
         store("pnpm.store", Ecosystem::Pnpm, 14, present),
@@ -162,7 +165,13 @@ fn every_store(stubs: &Stubs) -> DevelopmentScan {
         store("pip.cache", Ecosystem::Pip, 11, present),
         store("npm.cache", Ecosystem::Npm, 11, present),
         store("bazel.output-bases", Ecosystem::Bazel, 40, present),
-    ])
+    ]);
+    for store in &mut scanned.stores {
+        if store.id == "pnpm.store" {
+            store.path = stubs.pnpm_store();
+        }
+    }
+    scanned
 }
 
 fn engine() -> Result<EngineUsage, String> {
@@ -1677,7 +1686,7 @@ fn npm_runs_its_entry_point_under_its_installations_node() {
     let scanned = scan(vec![store(
         "npm.cache",
         Ecosystem::Npm,
-        9,
+        30,
         StoreStatus::Present,
     )]);
     let plan = plan(&scanned, &programs, NOW);

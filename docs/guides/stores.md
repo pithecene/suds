@@ -67,12 +67,14 @@ store's owner, so such a store stays unrecognized.
 Suds runs each program from the root directory, outside any project. The
 shim that mise writes for a tool names no version there when only a project
 pins the tool, and it refuses to run. `suds stores` then selects an
-installation from mise's own listing, `mise ls --json --installed`, and runs
-the installation's program by its path. It never runs `mise exec`, and it
-installs no tool. A version that mise's global configuration names is the
-operator's selection: Suds runs that version, or it blocks the trim when the
-version cannot serve the store. Otherwise Suds selects the newest installed
-version that handles the store's actual layout. The program states its own
+installation from mise's own listing, `mise ls --json`, and runs the program
+that `mise bin-paths --json` names for that version. It asks mise offline,
+never runs `mise exec`, and installs no tool. A proxy of Corepack may
+download pnpm, so the selection takes none. A version that mise's global
+configuration names is the operator's selection: Suds runs that version, or
+it blocks the trim when the version cannot serve the store or mise has not
+installed it. Otherwise Suds selects the newest installed version that
+handles the store's actual layout. The program states its own
 layout under the store's configuration: pnpm names its store's directory,
 Conan 2 alone reads the database beneath `p`, and ccache 4.4 brought the
 trim's options. Among installations of one version, Suds takes the first by
@@ -81,7 +83,8 @@ and the reason names each version and why it cannot serve. A program that
 mise did not install runs from the file that the search found, as before.
 
 The plan names the file of each program that a trim runs, and the file of the
-runtime that the program starts. The apply refuses a trim once one of those
+runtime that the program starts. A program that no search finds blocks its
+trim. The apply refuses a trim once one of those
 files no longer exists or another file stands in its place, and no other
 program stands in.
 

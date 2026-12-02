@@ -3,22 +3,29 @@
 //! The shim that mise writes runs the version that a configuration names for the working directory. Each trim runs
 //! from the root directory, where only mise's global configuration applies, so the shim of a tool that only a
 //! project pins names no version there and refuses. Suds then selects an installation from mise's own listing and
-//! runs the installation's program by its path. The selection never runs `mise exec`, which may install a version.
+//! runs the installation's program by its path. The selection never runs `mise exec`, which may install a version,
+//! and it asks mise in offline mode.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::helper::{HelperRunner, HelperSpec};
 use crate::organize::native::NativePath;
 
-/// A program file that a plan bound, by its path and the identity of the file at that path. A run starts the
-/// program only while the same file stands there.
+/// A program file that a plan bound: the path where the search finds it, the file that path names through each
+/// link, and that file's identity. A run starts the program only while the path still names the same file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Executable {
+    /// The path where the search finds the program, as a launcher's search path looks it up.
+    pub lookup: NativePath,
+    /// The file that the lookup path names through each link.
     pub path: NativePath,
     pub device: u64,
     pub inode: u64,
@@ -30,17 +37,17 @@ pub struct Executable {
 }
 
 impl Executable {
-    /// Binds the file that `path` names. Each link resolves, so a later run starts the file that the plan inspected
-    /// and no file that a link comes to name.
-    pub fn bind(path: &Path) -> Result<Executable, String> {
-        let resolved = fs::canonicalize(path)
-            .map_err(|err| format!("could not resolve {}: {err}", path.display()))?;
+    /// Binds the program at `lookup` and the file that it names through each link.
+    pub fn bind(lookup: &Path) -> Result<Executable, String> {
+        let resolved = fs::canonicalize(lookup)
+            .map_err(|err| format!("could not resolve {}: {err}", lookup.display()))?;
         let metadata = fs::symlink_metadata(&resolved)
             .map_err(|err| format!("could not read {}: {err}", resolved.display()))?;
         if !metadata.is_file() {
             return Err(format!("{} is no file", resolved.display()));
         }
         Ok(Executable {
+            lookup: NativePath::new(lookup.to_path_buf()),
             path: NativePath::new(resolved),
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -52,9 +59,25 @@ impl Executable {
         })
     }
 
-    /// The reason a run must not start the program: its file no longer exists, or another file stands at its path.
+    /// The reason a run must not start the program: its lookup path names another file, its file no longer exists,
+    /// or another file stands at its path.
     pub fn refusal(&self) -> Option<String> {
+        let lookup = self.lookup.display();
         let path = self.path.display();
+        match fs::canonicalize(self.lookup.as_path()) {
+            Ok(resolved) if resolved == self.path.as_path() => {}
+            Ok(resolved) => {
+                return Some(format!(
+                    "{lookup} names {} since the plan selected {path}",
+                    resolved.display()
+                ));
+            }
+            Err(err) => {
+                return Some(format!(
+                    "{lookup}, which the plan selected, no longer exists: {err}"
+                ));
+            }
+        }
         let metadata = match fs::symlink_metadata(self.path.as_path()) {
             Ok(metadata) => metadata,
             Err(err) => {
@@ -81,22 +104,137 @@ impl Executable {
     }
 }
 
-/// Whether `program` is a shim of mise: a link to mise itself that stands under the name of another program.
+/// Whether `program` is a shim of mise: a path that names mise itself through its links, under the name of another
+/// program. A link to a shim, such as one in `~/.local/bin`, is a shim too.
 pub fn is_mise_shim(program: &Path) -> bool {
-    let Ok(target) = fs::read_link(program) else {
+    let mise = std::ffi::OsStr::new("mise");
+    let Ok(resolved) = fs::canonicalize(program) else {
         return false;
     };
-    let mise = std::ffi::OsStr::new("mise");
-    target.file_name() == Some(mise) && program.file_name() != Some(mise)
+    resolved.file_name() == Some(mise) && program.file_name() != Some(mise)
+}
+
+/// The tool whose installation provides `program`. npm stands in Node's installation.
+pub fn tool_of(program: &str) -> &str {
+    match program {
+        "npm" | "npx" => "node",
+        other => other,
+    }
+}
+
+/// Whether mise's name of a tool, such as `aqua:pnpm/pnpm`, `npm:pnpm`, or `aqua:docker/cli`, names `tool` in one
+/// of its parts.
+fn names_tool(listed: &str, tool: &str) -> bool {
+    listed.split([':', '/']).any(|part| part == tool)
+}
+
+/// A version as tools state it: release numbers, then an optional prerelease. A prerelease precedes its release,
+/// and build metadata after `+` takes no part in the order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    release: Vec<u64>,
+    prerelease: Option<Vec<String>>,
+}
+
+impl Version {
+    pub fn parse(text: &str) -> Version {
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let text = text.split('+').next().unwrap_or(text);
+        let (release_text, prerelease) = match text.split_once('-') {
+            Some((release, prerelease)) => (
+                release,
+                Some(prerelease.split('.').map(str::to_owned).collect()),
+            ),
+            None => (text, None),
+        };
+        let mut release = Vec::new();
+        for part in release_text.split('.') {
+            match part.parse::<u64>() {
+                Ok(number) => release.push(number),
+                Err(_) => break,
+            }
+        }
+        Version {
+            release,
+            prerelease,
+        }
+    }
+
+    /// Whether the version is a release at or after `floor`, whose parts are release numbers.
+    pub fn at_least(&self, floor: &[u64]) -> bool {
+        *self
+            >= Version {
+                release: floor.to_vec(),
+                prerelease: None,
+            }
+    }
+
+    /// The first release number, which names a major version.
+    pub fn major(&self) -> Option<u64> {
+        self.release.first().copied()
+    }
+}
+
+/// Orders two identifiers of a prerelease: numbers by their value and before words, and words by their text.
+fn compare_identifier(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let length = self.release.len().max(other.release.len());
+        for index in 0..length {
+            let ours = self.release.get(index).copied().unwrap_or(0);
+            let theirs = other.release.get(index).copied().unwrap_or(0);
+            match ours.cmp(&theirs) {
+                Ordering::Equal => {}
+                unequal => return unequal,
+            }
+        }
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(ours), Some(theirs)) => {
+                for (a, b) in ours.iter().zip(theirs) {
+                    match compare_identifier(a, b) {
+                        Ordering::Equal => {}
+                        unequal => return unequal,
+                    }
+                }
+                ours.len().cmp(&theirs.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// One version of a tool as `mise ls --json` lists it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Listed {
     version: String,
     install_path: PathBuf,
     #[serde(default)]
+    installed: bool,
+    #[serde(default)]
     active: bool,
+}
+
+/// One executable as `mise bin-paths --json` names it.
+#[derive(Debug, Clone, Deserialize)]
+struct Exported {
+    name: String,
+    path: PathBuf,
 }
 
 /// One installation that holds a program of the name that a trim runs.
@@ -105,108 +243,149 @@ pub struct Installation {
     /// The tool, as mise names it.
     pub tool: String,
     pub version: String,
-    /// The program's file within the installation.
+    /// The program's file, as mise exports it from the installation.
     pub program: PathBuf,
     /// Whether mise's global configuration names this version, so that the shim runs it from the root directory.
     pub active: bool,
 }
 
-/// Whether `path` is a file that this user may run.
-fn runs(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+/// The variables of each call to mise: offline, so a call reaches no network and installs nothing.
+fn offline() -> Vec<(OsString, OsString)> {
+    vec![(OsString::from("MISE_OFFLINE"), OsString::from("1"))]
 }
 
-/// The program named `name` within the installation at `root`. An installation keeps its programs in `bin` or at
-/// its root, and one that holds the name in both places is ambiguous, so Suds selects neither.
-fn program_within(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
-    let beneath = root.join("bin").join(name);
-    let beside = root.join(name);
-    match (runs(&beneath), runs(&beside)) {
-        (true, true) => Err(format!(
-            "{} holds two programs named {name}, {} and {}",
-            root.display(),
-            beneath.display(),
-            beside.display()
-        )),
-        (true, false) => Ok(Some(beneath)),
-        (false, true) => Ok(Some(beside)),
-        (false, false) => Ok(None),
-    }
-}
-
-/// Reads mise's listing of its installed versions, as `mise ls` states it from the root directory.
-fn parse_listing(json: &[u8]) -> Result<BTreeMap<String, Vec<Listed>>, String> {
-    serde_json::from_slice(json).map_err(|err| format!("could not read mise's listing: {err}"))
-}
-
-/// Each installation that mise lists and that holds a program named `name`, with each installation that holds the
-/// name ambiguously. mise runs from the root directory, where only its global configuration applies.
-pub fn installations(mise: &Path, name: &str) -> Result<(Vec<Installation>, Vec<String>), String> {
-    let output = Command::new(mise)
-        .args(["ls", "--json", "--installed"])
-        .current_dir("/")
-        .output()
-        .map_err(|err| format!("could not run {}: {err}", mise.display()))?;
+/// Runs mise with `arguments` from the root directory, within the runner's deadline and output limit.
+fn ask_mise(
+    mise: &Path,
+    arguments: Vec<OsString>,
+    runner: &HelperRunner,
+) -> Result<Vec<u8>, String> {
+    let output = runner
+        .run(HelperSpec {
+            operation: "mise listing".to_owned(),
+            program: mise.to_path_buf(),
+            args: arguments,
+            current_dir: Some(PathBuf::from("/")),
+            env_set: offline(),
+            env_remove: Vec::new(),
+            stdin: None,
+        })
+        .map_err(|err| err.to_string())?;
     if !output.status.success() {
         return Err(format!(
-            "{} ls failed: {}",
+            "{} failed: {}",
             mise.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let listing = parse_listing(&output.stdout)?;
-    let mut found = Vec::new();
-    let mut ambiguous = Vec::new();
-    for (tool, versions) in listing {
-        for listed in versions {
-            match program_within(&listed.install_path, name) {
-                Ok(Some(program)) => found.push(Installation {
-                    tool: tool.clone(),
-                    version: listed.version,
-                    program,
-                    active: listed.active,
-                }),
-                Ok(None) => {}
-                Err(reason) => ambiguous.push(reason),
-            }
-        }
-    }
-    Ok((found, ambiguous))
+    Ok(output.stdout)
 }
 
-/// The numeric parts of a version, in order, up to the first part that is no number. A version that begins with
-/// no number sorts before every other.
-pub fn version_key(version: &str) -> Vec<u64> {
-    let mut key = Vec::new();
-    for part in version.split(['.', '-', '+']) {
-        match part.parse::<u64>() {
-            Ok(number) => key.push(number),
-            Err(_) => break,
+/// mise's listing of the versions that it installed or that its configuration names, as mise states it from the
+/// root directory, with the programs that each installed version exports.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    tools: BTreeMap<String, Vec<Listed>>,
+    exported: Vec<Exported>,
+}
+
+impl Listing {
+    /// Reads the listing once: the versions, then the programs of every installed version in one call.
+    pub fn read(mise: &Path, runner: &HelperRunner) -> Result<Listing, String> {
+        let listing = ask_mise(mise, vec!["ls".into(), "--json".into()], runner)?;
+        let tools: BTreeMap<String, Vec<Listed>> = serde_json::from_slice(&listing)
+            .map_err(|err| format!("could not read mise's listing: {err}"))?;
+        let mut arguments: Vec<OsString> = vec!["bin-paths".into(), "--json".into()];
+        for (tool, versions) in &tools {
+            for listed in versions.iter().filter(|listed| listed.installed) {
+                arguments.push(format!("{tool}@{}", listed.version).into());
+            }
         }
+        let exported = if arguments.len() > 2 {
+            let output = ask_mise(mise, arguments, runner)?;
+            serde_json::from_slice(&output)
+                .map_err(|err| format!("could not read mise's programs: {err}"))?
+        } else {
+            Vec::new()
+        };
+        Ok(Listing { tools, exported })
     }
-    key
+
+    /// Each installed version that exports a program named `name`, each refusal of a program that Suds could not
+    /// read, and each version that mise's global configuration names for the tool without an installation.
+    fn installations(&self, name: &str) -> (Vec<Installation>, Vec<String>, Vec<String>) {
+        let mut found = Vec::new();
+        let mut refusals = Vec::new();
+        let mut missing = Vec::new();
+        let tool = tool_of(name);
+        for (listed_tool, versions) in &self.tools {
+            for listed in versions {
+                if !listed.installed {
+                    if listed.active && names_tool(listed_tool, tool) {
+                        missing.push(format!("{listed_tool} {}", listed.version));
+                    }
+                    continue;
+                }
+                let exports = self.exported.iter().filter(|exported| {
+                    exported.name == name && exported.path.starts_with(&listed.install_path)
+                });
+                for exported in exports {
+                    match corepack_proxy(&exported.path) {
+                        Ok(false) => found.push(Installation {
+                            tool: listed_tool.clone(),
+                            version: listed.version.clone(),
+                            program: exported.path.clone(),
+                            active: listed.active,
+                        }),
+                        Ok(true) => refusals.push(format!(
+                            "{} is a proxy of Corepack, which may download its program",
+                            exported.path.display()
+                        )),
+                        Err(reason) => refusals.push(reason),
+                    }
+                }
+            }
+        }
+        (found, refusals, missing)
+    }
+}
+
+/// Whether the program at `path` resolves into Corepack, whose proxies download a package manager on demand. An
+/// absent program is no proxy, and every other failure of the reading refuses the program with its reason.
+fn corepack_proxy(path: &Path) -> Result<bool, String> {
+    match fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved
+            .components()
+            .any(|part| part == Component::Normal("corepack".as_ref()))),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(err) => Err(format!("could not read {}: {err}", path.display())),
+    }
 }
 
 /// Selects the installation of `name` that a trim runs from the root directory. A version that mise's global
-/// configuration names is the operator's selection, so Suds selects it or refuses, and selects no other in its
-/// place. Without one, Suds selects the newest installed version that `handles` accepts, and among installations
-/// of one version, the first by its path. The refusal names each version and why it cannot serve.
-pub fn select(
-    mise: &Path,
+/// configuration names is the operator's selection, so Suds selects it or refuses, also where mise lacks it.
+/// Otherwise Suds selects the newest installed version that `serves` accepts, the first by its path among equals,
+/// with what `serves` returned. The refusal names each version and why it cannot serve.
+pub fn select<T>(
+    listing: &Listing,
     name: &str,
-    handles: &mut dyn FnMut(&Installation) -> Result<(), String>,
-) -> Result<Installation, String> {
-    let (mut found, ambiguous) = installations(mise, name)?;
-    let active: Vec<&Installation> = found.iter().filter(|found| found.active).collect();
+    serves: &mut dyn FnMut(&Installation) -> Result<T, String>,
+) -> Result<(Installation, T), String> {
+    let (mut found, mut refusals, missing) = listing.installations(name);
+    if !missing.is_empty() {
+        return Err(format!(
+            "mise's global configuration names {}, which mise has not installed",
+            missing.join(", ")
+        ));
+    }
+    let active: Vec<Installation> = found.iter().filter(|found| found.active).cloned().collect();
     match active.as_slice() {
         [] => {}
         [selected] => {
-            let selected = (*selected).clone();
-            return match handles(&selected) {
-                Ok(()) => Ok(selected),
+            return match serves(selected) {
+                Ok(carried) => Ok((selected.clone(), carried)),
                 Err(reason) => Err(format!(
                     "{name} {}, which mise's global configuration names, cannot serve the store: {reason}",
                     selected.version
@@ -226,20 +405,19 @@ pub fn select(
     }
     if found.is_empty() {
         let mut reason = format!("mise installed no version of {name}");
-        if !ambiguous.is_empty() {
-            reason.push_str(&format!(", apart from {}", ambiguous.join("; ")));
+        if !refusals.is_empty() {
+            reason.push_str(&format!(", apart from {}", refusals.join("; ")));
         }
         return Err(reason);
     }
     found.sort_by(|a, b| {
-        version_key(&b.version)
-            .cmp(&version_key(&a.version))
+        Version::parse(&b.version)
+            .cmp(&Version::parse(&a.version))
             .then_with(|| a.program.cmp(&b.program))
     });
-    let mut refusals = ambiguous;
     for candidate in found {
-        match handles(&candidate) {
-            Ok(()) => return Ok(candidate),
+        match serves(&candidate) {
+            Ok(carried) => return Ok((candidate, carried)),
             Err(reason) => refusals.push(format!("{name} {}: {reason}", candidate.version)),
         }
     }
@@ -254,20 +432,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn orders_versions_by_their_numbers() {
-        assert!(version_key("12.15.0") > version_key("10.28.2"));
-        assert!(version_key("2.26.2") > version_key("2.9.10"));
-        assert!(version_key("1.0.0") > version_key("ref:main"));
-        assert_eq!(version_key("4.14.2-rc1"), vec![4, 14, 2]);
+    fn orders_versions_by_their_precedence() {
+        let parse = Version::parse;
+        assert!(parse("12.15.0") > parse("10.28.2"));
+        assert!(parse("2.26.2") > parse("2.9.10"));
+        assert!(parse("1.0.0") > parse("ref:main"));
+        assert!(parse("12.0.0-rc.2") > parse("12.0.0-rc.1"));
+        assert!(parse("12.0.0") > parse("12.0.0-rc.2"));
+        assert_eq!(parse("1.2.3+7").cmp(&parse("1.2.3")), Ordering::Equal);
+        assert!(!parse("4.4-rc1").at_least(&[4, 4]));
+        assert!(parse("4.4").at_least(&[4, 4]));
+        assert!(parse("v4.14.2").at_least(&[4, 4]));
     }
 
     #[test]
-    fn reads_the_listing_of_each_tool() {
-        let json = br#"{"pnpm": [{"version": "12.15.0", "install_path": "/i/pnpm/12.15.0", "installed": true, "active": false}],
-            "conan": [{"version": "2.26.2", "install_path": "/i/conan/2.26.2", "installed": true, "active": true}]}"#;
-        let listing = parse_listing(json).unwrap();
-        assert_eq!(listing["pnpm"][0].version, "12.15.0");
-        assert!(listing["conan"][0].active);
-        assert!(parse_listing(b"not json").is_err());
+    fn names_a_tool_by_its_short_name() {
+        assert!(names_tool("aqua:pnpm/pnpm", "pnpm"));
+        assert!(names_tool("npm:pnpm", "pnpm"));
+        assert!(names_tool("node", "node"));
+        assert!(names_tool("aqua:docker/cli", "docker"));
+        assert!(!names_tool("aqua:pnpm/pnpm", "node"));
+        assert_eq!(tool_of("npm"), "node");
     }
 }

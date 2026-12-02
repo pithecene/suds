@@ -169,4 +169,7 @@ keeps each inherited directory that holds no `node`. Node's installation that
 holds npm provides Node for npm. Otherwise the selected Node is the one that
 the search finds, and where that is a shim of mise, the installation that
 Suds selects for it. A Node elsewhere on the search path therefore never
-answers.
+answers. Where `/usr/bin` or `/bin` holds another Node, the search path
+cannot leave that Node out and keep the system's programs, so the trim
+blocks with that reason. The plan drops each relative directory of the
+search path, since each trim runs from the root directory.

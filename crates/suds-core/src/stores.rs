@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::budget::{Budget, BudgetTracker};
 use crate::development::{self, DevelopmentScan, Environment, Store, StoreClass, StoreStatus};
 use crate::go_cache::{Eviction, USE_PRECISION_SECONDS, inside_checkout};
-use crate::installed::{self, Executable, Installation};
+use crate::helper::{HelperPolicy, HelperRunner, HelperSpec};
+use crate::installed::{self, Executable};
 use crate::organize::journal::{Event, Journal, JournalError, RunStatus};
 use crate::organize::native::NativePath;
 use crate::organize::plan::new_id;
@@ -384,11 +385,20 @@ impl Trim {
             Argument::Word(text) => text.clone(),
             Argument::Path(path) => path.display(),
         });
-        variables
-            .chain([self.program.display().to_string()])
+        let program = match self.bound.first() {
+            Some(executable) => executable.path.display(),
+            None => self.program.display().to_string(),
+        };
+        let command = variables
+            .chain([program])
             .chain(arguments)
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        // A person who inspects the plan sees the runtime that the program starts, as the apply checks it.
+        match self.bound.get(1) {
+            Some(runtime) => format!("{command} (runtime {})", runtime.path.display()),
+            None => command,
+        }
     }
 
     /// Whether the shim of mise refused to start this trim's own program. Its message names the program, so a
@@ -409,7 +419,12 @@ impl Trim {
         if let Some(reason) = self.refusal() {
             return Err(TrimFailure::Refused(reason));
         }
-        let mut command = Command::new(&self.program);
+        // The run starts the file that the plan bound, which the check above found unchanged.
+        let program = match self.bound.first() {
+            Some(executable) => executable.path.as_path().to_path_buf(),
+            None => self.program.clone(),
+        };
+        let mut command = Command::new(&program);
         for argument in &self.arguments {
             match argument {
                 Argument::Word(text) => command.arg(text),
@@ -420,15 +435,17 @@ impl Trim {
             command.env(name, path.as_path());
         }
         let output = command.current_dir("/").output().map_err(|err| {
-            let program = self.program.display();
             let absent = err.kind() == std::io::ErrorKind::NotFound;
             // The reason names the search, so a person knows where a program must stand.
-            let searched = if absent && self.program.is_relative() {
+            let searched = if absent && program.is_relative() {
                 ", and neither the search path nor a version manager's directory holds it"
             } else {
                 ""
             };
-            TrimFailure::Launch(format!("could not run {program}: {err}{searched}"))
+            TrimFailure::Launch(format!(
+                "could not run {}: {err}{searched}",
+                program.display()
+            ))
         })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
@@ -905,110 +922,226 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
     }
 }
 
-/// The runtime that a store's program starts through the search path. A launcher of npm or pnpm starts Node by
-/// name, and the selected runtime must answer that name.
-fn runtime_of(id: &str) -> Option<&'static str> {
+/// The runtime that a store's program starts through the search path, and whether the program needs it. npm is a
+/// program of Node and always starts it. A release of pnpm may stand alone or start Node, and its answer to the
+/// selection's question shows which.
+fn runtime_of(id: &str) -> Option<(&'static str, bool)> {
     match id {
-        "npm.cache" | "pnpm.store" => Some("node"),
+        "npm.cache" => Some(("node", true)),
+        "pnpm.store" => Some(("node", false)),
         _ => None,
     }
 }
 
-/// The directories of the search path that a trim inherits: the path that Suds found beyond the process's own,
-/// or the process's.
+/// The directories where a trim's command finds its programs: the path that Suds found beyond the process's own, or
+/// the process's. A relative directory names a place in the caller's directory, and each trim runs from the root,
+/// so the search keeps no relative directory.
 fn inherited_search(programs: &Programs) -> Vec<PathBuf> {
     let search = match &programs.search {
         Some(search) => Some(search.as_os_str().to_owned()),
         None => std::env::var_os("PATH"),
     };
-    search.map_or_else(Vec::new, |path| std::env::split_paths(&path).collect())
+    search
+        .map_or_else(Vec::new, |path| std::env::split_paths(&path).collect())
+        .into_iter()
+        .filter(|directory: &PathBuf| directory.is_absolute())
+        .collect()
 }
 
-/// The file that `program` names: itself where it is a path, or the first program of that name on `search`.
-fn locate(program: &Path, search: &[PathBuf]) -> Option<PathBuf> {
+/// The file that `program` names: itself where it is a path, or the first program of that name on `search`. A
+/// failure to read a place other than its absence refuses the search with its reason.
+fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    let holds =
+        |path: &Path| runs(path).map_err(|err| format!("could not read {}: {err}", path.display()));
     if program.is_absolute() {
-        return runs(program)
-            .unwrap_or(false)
-            .then(|| program.to_path_buf());
+        return Ok(holds(program)?.then(|| program.to_path_buf()));
     }
-    search
-        .iter()
-        .map(|directory| directory.join(program))
-        .find(|path| runs(path).unwrap_or(false))
+    for directory in search {
+        let path = directory.join(program);
+        if holds(&path)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
+
+/// The directories where the system keeps the programs that a launcher itself starts, such as `env` and `bash`.
+const SYSTEM_DIRECTORIES: [&str; 2] = ["/usr/bin", "/bin"];
 
 /// The search path of a program that starts `runtime`: the selected runtime's directory first, then each inherited
-/// directory that holds no entry of that name, so no other place of the runtime answers.
-fn runtime_search(directory: Option<&Path>, runtime: &str, inherited: &[PathBuf]) -> OsString {
-    let others = inherited
-        .iter()
-        .filter(|place| fs::symlink_metadata(place.join(runtime)).is_err());
-    let places: Vec<&Path> = directory
-        .into_iter()
-        .chain(others.map(PathBuf::as_path))
-        .collect();
-    std::env::join_paths(places).unwrap_or_default()
+/// directory that holds no entry of that name, so no other place of the runtime answers. A system directory that
+/// holds another runtime also holds the programs that a launcher needs, so the path cannot exclude that runtime,
+/// and the selection refuses.
+fn runtime_search(
+    directory: Option<&Path>,
+    runtime: &str,
+    inherited: &[PathBuf],
+) -> Result<OsString, String> {
+    let mut places: Vec<&Path> = directory.into_iter().collect();
+    for place in inherited {
+        if Some(place.as_path()) == directory {
+            continue;
+        }
+        match fs::symlink_metadata(place.join(runtime)) {
+            Ok(_)
+                if SYSTEM_DIRECTORIES
+                    .iter()
+                    .any(|system| place == Path::new(system)) =>
+            {
+                return Err(format!(
+                    "{} holds another {runtime} beside the system's programs, so no search path holds the selected {runtime} alone",
+                    place.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                places.push(place);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "could not read {}: {err}",
+                    place.join(runtime).display()
+                ));
+            }
+        }
+    }
+    std::env::join_paths(places).map_err(|err| format!("could not join the search path: {err}"))
 }
 
-/// The directory of the runtime that `program` starts. An installation that holds the runtime beside the program,
-/// as Node's holds npm, provides it. Otherwise the runtime is the one that the search path names, and where that is
-/// a shim of mise, the installation that Suds selects for it.
-fn runtime_directory(
-    program: &Path,
-    runtime: &str,
-    programs: &Programs,
-    inherited: &[PathBuf],
-) -> Result<Option<PathBuf>, String> {
-    if let Some(own) = program.parent()
-        && runs(&own.join(runtime)).unwrap_or(false)
-    {
-        return Ok(Some(own.to_path_buf()));
+/// What one selection of programs reads once: mise's listing, read on its first use.
+struct Selection<'a> {
+    programs: &'a Programs,
+    inherited: Vec<PathBuf>,
+    runner: Arc<HelperRunner>,
+    listing: Option<installed::Listing>,
+}
+
+impl<'a> Selection<'a> {
+    fn new(programs: &'a Programs) -> Self {
+        Selection {
+            programs,
+            inherited: inherited_search(programs),
+            runner: HelperRunner::new(HelperPolicy::default()),
+            listing: None,
+        }
     }
-    let Some(found) = locate(&programs.node, inherited) else {
-        return Ok(None);
-    };
-    if !installed::is_mise_shim(&found) {
-        return Ok(found.parent().map(Path::to_path_buf));
+
+    /// mise's listing, which the selection reads once.
+    fn listing(&mut self, shim: &Path) -> Result<installed::Listing, String> {
+        if let Some(listing) = &self.listing {
+            return Ok(listing.clone());
+        }
+        let mise = locate(&self.programs.mise, &self.inherited)?.ok_or_else(|| {
+            format!(
+                "{} is a shim of mise, and Suds found no mise to list its installations",
+                shim.display()
+            )
+        })?;
+        let listing = installed::Listing::read(&mise, &self.runner)?;
+        self.listing = Some(listing.clone());
+        Ok(listing)
     }
-    let mise = locate(&programs.mise, inherited).ok_or_else(|| {
-        format!(
-            "{} is a shim of mise, and Suds found no mise to list the installations of {runtime}",
-            found.display()
-        )
-    })?;
-    let selected = installed::select(&mise, runtime, &mut |_| Ok(()))?;
-    Ok(selected.program.parent().map(Path::to_path_buf))
+
+    /// The program that `program` names: the file that the search finds, or the installation that Suds selects for
+    /// a shim of mise, with what `serves` carried from its question. The question learns whether mise installed the
+    /// candidate, since only a selection among mise's installations asks about the store's layout.
+    fn program<T>(
+        &mut self,
+        program: &Path,
+        serves: &mut dyn FnMut(&mut Self, &Path, bool) -> Result<T, String>,
+    ) -> Result<(PathBuf, T), String> {
+        let found = locate(program, &self.inherited)?.ok_or_else(|| {
+            format!(
+                "no program {} stands on the search path or in a version manager's directory",
+                program.display()
+            )
+        })?;
+        if !installed::is_mise_shim(&found) {
+            let carried = serves(self, &found, false)?;
+            return Ok((found, carried));
+        }
+        let name = found
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| format!("{} names no program", found.display()))?
+            .to_owned();
+        let listing = self.listing(&found)?;
+        let (selected, carried) = installed::select(&listing, &name, &mut |candidate| {
+            serves(self, &candidate.program, true)
+        })?;
+        Ok((selected.program, carried))
+    }
+
+    /// The directory of the runtime that `program` starts. An installation that holds the runtime beside the
+    /// program, as Node's holds npm, provides it. Otherwise the runtime is the one that the search names, and where
+    /// that is a shim of mise, the installation that Suds selects for it.
+    fn runtime_directory(
+        &mut self,
+        program: &Path,
+        runtime: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        if let Some(own) = program.parent() {
+            let beside = own.join(runtime);
+            if runs(&beside).map_err(|err| format!("could not read {}: {err}", beside.display()))? {
+                return Ok(Some(own.to_path_buf()));
+            }
+        }
+        let node = self.programs.node.clone();
+        match self.program(&node, &mut |_, _, _| Ok(())) {
+            Ok((found, ())) => Ok(found.parent().map(Path::to_path_buf)),
+            Err(reason) if locate(&node, &self.inherited)?.is_none() => {
+                // No runtime stands anywhere, and the caller decides whether the program needs one.
+                let _ = reason;
+                Ok(None)
+            }
+            Err(reason) => Err(reason),
+        }
+    }
 }
 
 /// The variables of a trim's command, with the search path that its runtime needs in place of an inherited one.
-fn variables_with_search(trim: &Trim, search: Option<&OsString>) -> Vec<(String, OsString)> {
-    let mut variables: Vec<(String, OsString)> = trim
+fn variables_with_search(trim: &Trim, search: Option<&OsString>) -> Vec<(OsString, OsString)> {
+    let mut variables: Vec<(OsString, OsString)> = trim
         .environment
         .iter()
         .filter(|(name, _)| search.is_none() || name != "PATH")
-        .map(|(name, path)| (name.clone(), path.as_path().as_os_str().to_owned()))
+        .map(|(name, path)| (OsString::from(name), path.as_path().as_os_str().to_owned()))
         .collect();
     if let Some(search) = search {
-        variables.push(("PATH".to_owned(), search.clone()));
+        variables.push((OsString::from("PATH"), search.clone()));
     }
     variables
 }
 
-/// Runs `program` with `arguments` from the root directory under `variables`, and returns what it printed. Each
-/// question that a selection asks reads state and changes none.
+/// Runs `program` with `arguments` from the root directory under `variables`, within the runner's deadline and
+/// output limit, and returns what it printed. Each question that a selection asks reads state and changes none.
 fn ask(
+    runner: &HelperRunner,
     program: &Path,
     arguments: &[&OsStr],
-    variables: &[(String, OsString)],
-) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(arguments)
-        .envs(variables.iter().map(|(name, value)| (name, value)))
-        .current_dir("/")
-        .output()
-        .map_err(|err| format!("it could not start: {err}"))?;
+    variables: Vec<(OsString, OsString)>,
+) -> Result<Vec<u8>, String> {
+    let output = runner
+        .run(HelperSpec {
+            operation: "program selection".to_owned(),
+            program: program.to_path_buf(),
+            args: arguments
+                .iter()
+                .map(|argument| argument.to_os_string())
+                .collect(),
+            current_dir: Some(PathBuf::from("/")),
+            env_set: variables,
+            env_remove: Vec::new(),
+            stdin: None,
+        })
+        .map_err(|err| format!("it could not answer: {err}"))?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
     } else {
         Err(format!(
             "it could not answer: {}",
@@ -1018,27 +1151,45 @@ fn ask(
 }
 
 /// The version that a program states in the first line of its `--version`, after `prefix`.
-fn stated_version(text: &str, prefix: &str) -> Option<String> {
+fn stated_version(text: &[u8], prefix: &str) -> Option<installed::Version> {
+    let text = String::from_utf8_lossy(text);
     let line = text.lines().next()?;
     let version = line
         .trim()
         .strip_prefix(prefix)?
         .split_whitespace()
         .next()?;
-    Some(version.to_owned())
+    Some(installed::Version::parse(version))
 }
 
-/// Whether the program at `program` handles the store's actual layout under its effective configuration. The
-/// program states its own layout, so a configuration that moves the layout moves the answer.
+/// The directory of pnpm's layout that `answer` names, as native bytes without the line's end.
+fn answered_path(answer: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = answer;
+    while let Some((last, rest)) = bytes.split_last() {
+        if *last == b'\n' || *last == b'\r' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+/// Whether the program at `program` handles the store's actual layout under its effective configuration, and the
+/// directory of that layout where the program names one. The program states its own layout, so a configuration
+/// that moves the layout moves the answer.
 fn serves_layout(
+    runner: &HelperRunner,
     id: &str,
     store: Option<&Path>,
     program: &Path,
-    variables: &[(String, OsString)],
-) -> Result<(), String> {
+    variables: Vec<(OsString, OsString)>,
+) -> Result<Option<PathBuf>, String> {
     match (id, store) {
         // Each release of pnpm keeps its packages in a directory of the store that names its layout's version, and
-        // a release that writes another version reads none of the packages that the store holds.
+        // a release that writes another version reads none of the packages that the store holds. The directory must
+        // stand in the store itself, not through a link to another place.
         ("pnpm.store", Some(store)) => {
             let arguments = [
                 OsStr::new("store"),
@@ -1046,10 +1197,11 @@ fn serves_layout(
                 OsStr::new("--store-dir"),
                 store.as_os_str(),
             ];
-            let answer = ask(program, &arguments, variables)?;
-            let layout = PathBuf::from(answer.trim());
-            if layout.parent() == Some(store) && layout.is_dir() {
-                Ok(())
+            let layout = answered_path(&ask(runner, program, &arguments, variables)?);
+            let within = layout.parent() == Some(store)
+                && fs::symlink_metadata(&layout).is_ok_and(|metadata| metadata.is_dir());
+            if within {
+                Ok(Some(layout))
             } else {
                 Err(format!(
                     "it keeps its packages in {}, which the store lacks",
@@ -1059,91 +1211,95 @@ fn serves_layout(
         }
         // The store's database beneath `p` proves Conan 2's layout, which Conan 1 does not read.
         ("conan.cache", _) => {
-            let answer = ask(program, &[OsStr::new("--version")], variables)?;
+            let answer = ask(runner, program, &[OsStr::new("--version")], variables)?;
             let version = stated_version(&answer, "Conan version ")
-                .ok_or_else(|| format!("it states no version: {}", answer.trim()))?;
-            if installed::version_key(&version).first() == Some(&2) {
-                Ok(())
+                .ok_or_else(|| "it states no version".to_owned())?;
+            if version.major() == Some(2) {
+                Ok(None)
             } else {
                 Err(format!(
-                    "it is Conan {version}, and only Conan 2 reads the database that the store holds"
+                    "it is Conan {version:?}, and only Conan 2 reads the database that the store holds"
                 ))
             }
         }
         // The trim's options `--trim-dir` and `--trim-max-size` arrived in ccache 4.4.
         ("ccache.cache", _) => {
-            let answer = ask(program, &[OsStr::new("--version")], variables)?;
+            let answer = ask(runner, program, &[OsStr::new("--version")], variables)?;
             let version = stated_version(&answer, "ccache version ")
-                .ok_or_else(|| format!("it states no version: {}", answer.trim()))?;
-            if installed::version_key(&version) >= vec![4, 4] {
-                Ok(())
+                .ok_or_else(|| "it states no version".to_owned())?;
+            if version.at_least(&[4, 4]) {
+                Ok(None)
             } else {
                 Err(format!(
-                    "it is ccache {version}, and the trim's options arrived in ccache 4.4"
+                    "it is ccache {version:?}, and the trim's options arrived in ccache 4.4"
                 ))
             }
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
-/// Binds `trim` to the program files that it starts. A program that mise installed and that only a project pins
-/// runs from the installation that Suds selects. Any other program keeps the file that the search found. A program
-/// that starts a runtime runs with a search path that holds the selected runtime's directory and no other place of
-/// that runtime.
+/// What one candidate program carried out of its question: the runtime's directory and the layout's directory.
+struct Served {
+    runtime: Option<PathBuf>,
+    layout: Option<PathBuf>,
+}
+
+/// Binds `trim` to the program files that it starts: the installation that Suds selects for a shim of mise, or
+/// the file that the search found. A program that starts a runtime finds the selected runtime alone on its search
+/// path, and the plan binds the pair of program and runtime that answered the selection's question.
 fn bind_trim(
+    selection: &mut Selection<'_>,
     trim: &Trim,
     id: &str,
     store: Option<&Path>,
-    programs: &Programs,
 ) -> Result<Trim, String> {
-    let mut trim = trim.clone();
-    let inherited = inherited_search(programs);
-    // A program that no search found stays unbound, and its run states that it could not start.
-    let Some(found) = locate(&trim.program, &inherited) else {
-        return Ok(trim);
-    };
     let runtime = runtime_of(id);
-    let program = if installed::is_mise_shim(&found) {
-        let name = found
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| format!("{} names no program", found.display()))?
-            .to_owned();
-        let mise = locate(&programs.mise, &inherited).ok_or_else(|| {
-            format!(
-                "{} is a shim of mise, and Suds found no mise to list the installations of {name}",
-                found.display()
-            )
-        })?;
-        let mut serves = |candidate: &Installation| {
-            let search = match runtime {
-                Some(runtime) => {
-                    let directory =
-                        runtime_directory(&candidate.program, runtime, programs, &inherited)?;
-                    Some(runtime_search(directory.as_deref(), runtime, &inherited))
+    let inherited = selection.inherited.clone();
+    let mut serves = |selection: &mut Selection<'_>,
+                      candidate: &Path,
+                      from_mise: bool|
+     -> Result<Served, String> {
+        let (directory, search) = match runtime {
+            Some((runtime, required)) => {
+                let directory = selection.runtime_directory(candidate, runtime)?;
+                if directory.is_none() && required {
+                    return Err(format!("no {runtime} stands to run it"));
                 }
-                None => None,
-            };
-            let variables = variables_with_search(&trim, search.as_ref());
-            serves_layout(id, store, &candidate.program, &variables)
+                let search = runtime_search(directory.as_deref(), runtime, &inherited)?;
+                (directory, Some(search))
+            }
+            None => (None, None),
         };
-        installed::select(&mise, &name, &mut serves)?.program
-    } else {
-        found
+        let layout = if from_mise {
+            let variables = variables_with_search(trim, search.as_ref());
+            serves_layout(&selection.runner, id, store, candidate, variables)?
+        } else {
+            None
+        };
+        Ok(Served {
+            runtime: directory,
+            layout,
+        })
     };
+    let (program, served) = selection.program(&trim.program, &mut serves)?;
+    let mut trim = trim.clone();
     let mut bound = vec![Executable::bind(&program)?];
-    if let Some(runtime) = runtime {
-        let directory = runtime_directory(&program, runtime, programs, &inherited)?;
-        if let Some(directory) = &directory {
+    if let Some((runtime, _)) = runtime {
+        if let Some(directory) = &served.runtime {
             bound.push(Executable::bind(&directory.join(runtime))?);
         }
-        let search = runtime_search(directory.as_deref(), runtime, &inherited);
+        let search = runtime_search(served.runtime.as_deref(), runtime, &inherited)?;
         trim.environment.retain(|(name, _)| name != "PATH");
         trim.environment
             .push(("PATH".to_owned(), NativePath::new(PathBuf::from(search))));
     }
-    trim.program = bound[0].path.as_path().to_path_buf();
+    // The run checks the store and its layout's directory again, so a link swapped in after the plan carries no
+    // removal outside the store.
+    if let (Some(store), Some(layout)) = (store, served.layout) {
+        trim.unlinked.push(NativePath::new(store.to_path_buf()));
+        trim.unlinked.push(NativePath::new(layout));
+    }
     trim.bound = bound;
     Ok(trim)
 }
@@ -1152,16 +1308,33 @@ fn bind_trim(
 /// whose program Suds cannot select reads as blocked, with the reason. A selection asks a program about its store,
 /// so a run that starts no program outside Suds binds no trim.
 pub fn bind_programs(plan: &mut StoresPlan, programs: &Programs) {
+    let mut selection = Selection::new(programs);
     for entry in &mut plan.entries {
         let Decision::Trim { trim } = &entry.decision else {
             continue;
         };
         let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
-        entry.decision = match bind_trim(trim, &entry.id, store.as_deref(), programs) {
+        entry.decision = match bind_trim(&mut selection, trim, &entry.id, store.as_deref()) {
             Ok(trim) => Decision::Trim { trim },
             Err(reason) => Decision::Blocked { reason },
         };
     }
+}
+
+/// The installation that Suds selects for `program` where the search finds a shim of mise, or none where the
+/// search finds another program or none. The command reads the engine's usage through Docker before any plan, so a
+/// shim that refuses outside a project would leave the engine unread.
+pub fn resolve_program(program: &Path, programs: &Programs) -> Result<Option<PathBuf>, String> {
+    let mut selection = Selection::new(programs);
+    let Some(found) = locate(program, &selection.inherited)? else {
+        return Ok(None);
+    };
+    if !installed::is_mise_shim(&found) {
+        return Ok(None);
+    }
+    selection
+        .program(&found, &mut |_, _, _| Ok(()))
+        .map(|(selected, ())| Some(selected))
 }
 
 fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {

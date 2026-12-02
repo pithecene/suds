@@ -359,13 +359,10 @@ impl Listing {
         Ok(Listing { tools, exported })
     }
 
-    /// Each installed version that exports a program named `name`, each refusal of a program apart from the
+    /// Each installed version that exports a program named `name`, each refusal of a program apart from a
     /// configured version's, and each configured version that cannot supply the program. Last come the refusals of
-    /// the configured version's own programs, which its outcome keeps.
-    fn installations_with_configured(
-        &self,
-        name: &str,
-    ) -> (Vec<Installation>, Vec<String>, Vec<String>, Vec<String>) {
+    /// each configured version's own programs, by its tool and version, which the outcome of that version keeps.
+    fn installations_with_configured(&self, name: &str) -> Found {
         let mut found = Vec::new();
         let mut refusals = Vec::new();
         let mut missing = Vec::new();
@@ -427,8 +424,12 @@ impl Listing {
                         listed.version,
                         refused.join("; ")
                     ));
-                } else if provider {
-                    configured_refusals.extend(refused);
+                } else if listed.configured() {
+                    // The configured version's exports may all count as active although its tool bears another
+                    // name, so its refusals stay with it.
+                    let key = (listed_tool.clone(), listed.version.clone());
+                    configured_refusals
+                        .extend(refused.into_iter().map(|reason| (key.clone(), reason)));
                 } else {
                     refusals.extend(refused);
                 }
@@ -437,6 +438,15 @@ impl Listing {
         (found, refusals, missing, configured_refusals)
     }
 }
+
+/// The installations of a program, the refusals of other versions' programs, the configured versions that cannot
+/// supply it, and the refusals of each configured version's programs by its tool and version.
+type Found = (
+    Vec<Installation>,
+    Vec<String>,
+    Vec<String>,
+    Vec<((String, String), String)>,
+);
 
 /// The package managers whose commands Corepack serves through its proxies.
 const COREPACK_COMMANDS: [&str; 6] = ["pnpm", "pnpx", "yarn", "yarnpkg", "npm", "npx"];
@@ -508,8 +518,13 @@ pub fn select<T>(
         // Exports of one version count in the order of their paths, like the selection's tie between equals.
         let mut active = active;
         active.sort_by(|a, b| a.program.cmp(&b.program));
-        // The configured version's own refused programs keep their reasons beside those of the programs tried.
-        let mut reasons = configured_refusals;
+        // The selected version's own refused programs keep their reasons beside those of the programs tried.
+        let selected_key = (active[0].tool.clone(), active[0].version.clone());
+        let mut reasons: Vec<String> = configured_refusals
+            .into_iter()
+            .filter(|(key, _)| *key == selected_key)
+            .map(|(_, reason)| reason)
+            .collect();
         for selected in &active {
             match serves(selected) {
                 Ok(carried) => return Ok((selected.clone(), carried)),
@@ -530,6 +545,8 @@ pub fn select<T>(
             reason
         });
     }
+    // No configured version stands among the installations, so its refused programs count like any other.
+    refusals.extend(configured_refusals.into_iter().map(|(_, reason)| reason));
     if found.is_empty() {
         if refusals.is_empty() {
             return Err(format!(

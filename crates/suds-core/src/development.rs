@@ -233,11 +233,20 @@ fn walk_across_identities<T>(
     marker: Option<&Path>,
     walk: impl FnOnce(&mut SharedScan) -> T,
 ) -> (T, WalkIdentities) {
+    // The scan reads the marker only through a store that is itself a directory, so a link that stands in the store's
+    // place leads no reading elsewhere, and a file there records no error.
+    let marker_within = |scan: &mut SharedScan, store_identity: Option<(u64, u64)>| match (
+        marker,
+        store_identity,
+    ) {
+        (Some(marker), Some(_)) => recorded_identity(scan, marker),
+        _ => None,
+    };
     let store_before = recorded_identity(scan, store);
-    let marker_before = marker.and_then(|marker| recorded_identity(scan, marker));
+    let marker_before = marker_within(scan, store_before);
     let walked = walk(scan);
     let store_after = recorded_identity(scan, store);
-    let marker_after = marker.and_then(|marker| recorded_identity(scan, marker));
+    let marker_after = marker_within(scan, store_after);
     let across = |before: Option<(u64, u64)>, after: Option<(u64, u64)>| {
         if before == after {
             Across::Held(after)
@@ -1149,7 +1158,21 @@ pub(crate) fn inspect_with_tracker(
                 });
             let (examined, measure) = walked;
             let present = matches!(examined, Ok(true));
-            let status = if examined.is_err() {
+            // A store or marker that another directory replaced during the walk keeps no measure of its own, and
+            // the next pass measures it again.
+            let identity = settled_identity(&mut scan, &path, present, identities.store);
+            let marker_identity = match &marker_path {
+                Some(marker) => settled_identity(&mut scan, marker, present, identities.marker),
+                None => None,
+            };
+            let replaced = present
+                && (identities.store == Across::Replaced || identities.marker == Across::Replaced);
+            let measure = if replaced {
+                Measure::default()
+            } else {
+                measure
+            };
+            let status = if examined.is_err() || replaced {
                 StoreStatus::Unreadable
             } else if !present {
                 StoreStatus::Absent
@@ -1168,7 +1191,7 @@ pub(crate) fn inspect_with_tracker(
                 StoreStatus::Present
             };
             let store_complete =
-                !scan.is_stopped() && deferred_before == scan.directories_deferred();
+                !replaced && !scan.is_stopped() && deferred_before == scan.directories_deferred();
             if store_complete {
                 scan.commit_dedup();
                 completed_stores.push(spec.id.to_owned());
@@ -1176,11 +1199,6 @@ pub(crate) fn inspect_with_tracker(
                 scan.discard_dedup();
                 remaining_stores = true;
             }
-            let identity = settled_identity(&mut scan, &path, present, identities.store);
-            let marker_identity = match &marker_path {
-                Some(marker) => settled_identity(&mut scan, marker, present, identities.marker),
-                None => None,
-            };
             found.stores.push(Store {
                 id: spec.id.to_owned(),
                 class: spec.class,
@@ -1775,6 +1793,28 @@ mod tests {
         let settled = settled_identity(&mut walked.scan, &store, true, walked.identities.store);
         assert_eq!(settled, None);
         assert!(walked.scan.errors().iter().any(|error| error.path == store));
+    }
+
+    /// A link in the store's place leads no marker reading through it, and a
+    /// file there records no error.
+    #[test]
+    fn a_store_that_is_no_directory_reads_no_marker() {
+        let directory = TempDir::new().unwrap();
+        let target = directory.path().join("target");
+        fs::create_dir_all(target.join("_cacache")).unwrap();
+        let link = directory.path().join("npm");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, "").unwrap();
+        for store in [link, file] {
+            let mut scan = SharedScan::default();
+            let marker = store.join("_cacache");
+            let ((), identities) =
+                walk_across_identities(&mut scan, &store, Some(&marker), |_scan| ());
+            assert_eq!(identities.store, Across::Held(None));
+            assert_eq!(identities.marker, Across::Held(None));
+            assert!(scan.errors().is_empty(), "{:?}", scan.errors());
+        }
     }
 
     /// A store and marker that stand through the walk bind the directories

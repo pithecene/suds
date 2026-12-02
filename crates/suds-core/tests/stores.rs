@@ -1441,6 +1441,30 @@ fn a_proxy_of_corepack_serves_no_store() {
     assert!(reason.contains("Corepack"), "{reason}");
 }
 
+/// A configured installation whose tool bears another name may export pnpm twice: once as a proxy of Corepack and
+/// once as an entry point without a Node. The proxy's refusal stays with the installation, so the store reads as
+/// blocked rather than as lacking a tool.
+#[test]
+fn a_configured_bundle_keeps_the_refusal_of_each_export() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let bundle = mise.entry("bundle", "1.0.0", "", "pnpm", script);
+    let proxy = bundle.join("corepack/dist");
+    fs::create_dir_all(&proxy).unwrap();
+    program(&proxy.join("pnpm.js"), "#!/bin/sh\nexit 0\n", "755");
+    fs::create_dir_all(bundle.join("bin")).unwrap();
+    std::os::unix::fs::symlink(proxy.join("pnpm.js"), bundle.join("bin/pnpm")).unwrap();
+    mise.list(&[listed("bundle", "1.0.0", &bundle, true)]);
+    let programs = Programs {
+        node: PathBuf::from("absent-node"),
+        ..mise.programs(&stubs)
+    };
+    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    assert!(reason.contains("Corepack"), "{reason}");
+}
+
 /// An installation that disappears after the plan refuses the trim, and no program runs.
 #[test]
 fn an_installation_that_disappears_refuses_the_trim() {
@@ -2295,9 +2319,14 @@ fn real_node() -> Option<PathBuf> {
         if !candidate.is_file() {
             continue;
         }
-        // A shim of a version manager starts the Node that it selects, and that Node states its own path.
+        // The question runs in an empty environment from a directory of its own, so neither a variable of Node nor a
+        // version manager's selection takes part, and only an installed Node answers.
+        let scratch = TempDir::new().unwrap();
         let Ok(output) = Command::new(&candidate)
             .args(["-p", "process.execPath"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(scratch.path())
             .output()
         else {
             continue;
@@ -2426,4 +2455,32 @@ fn a_real_native_pnpm_serves_its_own_layout() {
         "{}",
         trim.removes
     );
+}
+
+/// Node's questions and npm's answer under the real Node write no file: neither the compile cache nor the coverage
+/// that inherited variables name. The test runs the real-Node test again in a child process under those variables,
+/// since a test sets no variable of its own process.
+#[test]
+fn the_real_node_questions_write_no_file() {
+    if real_node().is_none() {
+        return;
+    }
+    let scratch = TempDir::new().unwrap();
+    let cache = scratch.path().join("compile-cache");
+    let coverage = scratch.path().join("coverage");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_real_node_runs_npm_through_a_link",
+            "--nocapture",
+        ])
+        .env("NODE_COMPILE_CACHE", &cache)
+        .env("NODE_V8_COVERAGE", &coverage)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+    assert!(!cache.exists(), "the compile cache holds a file");
+    assert!(!coverage.exists(), "the coverage directory holds a file");
 }

@@ -471,6 +471,9 @@ impl Trim {
         for name in preloads() {
             command.env_remove(name);
         }
+        for (name, value) in node_settings() {
+            command.env(name, value);
+        }
         for (name, path) in &self.environment {
             command.env(name, path.as_path());
         }
@@ -513,10 +516,11 @@ impl Trim {
             program: program.lookup.as_path().to_path_buf(),
             args: self.arguments_of(&question),
             current_dir: Some(PathBuf::from("/")),
-            env_set: self
-                .environment
-                .iter()
-                .map(|(name, path)| (OsString::from(name), path.as_path().as_os_str().to_owned()))
+            env_set: node_settings()
+                .into_iter()
+                .chain(self.environment.iter().map(|(name, path)| {
+                    (OsString::from(name), path.as_path().as_os_str().to_owned())
+                }))
                 .collect(),
             env_remove: preloads(),
             stdin: None,
@@ -576,6 +580,12 @@ impl Trim {
         // The layout's question ran a program of its own, so the files and directories must still stand after it.
         if let Some(reason) = self.refusal() {
             return Err(TrimFailure::Refused(reason));
+        }
+        // The final check read the filesystem, and a stop during it holds the trim before its program starts.
+        if tracker.is_stopped() {
+            return Err(TrimFailure::Stopped(
+                "the run's budget stopped before the trim started".to_owned(),
+            ));
         }
         // The run starts the bound program, which the check above found unchanged, and a plan that bound no program
         // starts none.
@@ -1128,12 +1138,27 @@ fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String>
 }
 
 /// The variables through which Node loads a project's code or writes outside the store: a module that
-/// `NODE_OPTIONS` preloads, the modules that `NODE_PATH` adds, and the coverage that `NODE_V8_COVERAGE` writes. A
-/// probe and a trim run without them, so no discovery runs a project's script or writes a file.
+/// `NODE_OPTIONS` preloads, the modules that `NODE_PATH` adds, the coverage that `NODE_V8_COVERAGE` writes, and the
+/// cache that `NODE_COMPILE_CACHE` writes. A probe and a trim run without them, so no discovery runs a project's
+/// script or writes a file.
 fn preloads() -> Vec<OsString> {
-    ["NODE_OPTIONS", "NODE_PATH", "NODE_V8_COVERAGE"]
-        .map(OsString::from)
-        .to_vec()
+    [
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_V8_COVERAGE",
+        "NODE_COMPILE_CACHE",
+    ]
+    .map(OsString::from)
+    .to_vec()
+}
+
+/// The variables that a probe and a trim set for Node. A program may enable Node's compile cache by itself, and
+/// `NODE_DISABLE_COMPILE_CACHE` keeps that cache from writing a file.
+fn node_settings() -> Vec<(OsString, OsString)> {
+    vec![(
+        OsString::from("NODE_DISABLE_COMPILE_CACHE"),
+        OsString::from("1"),
+    )]
 }
 
 /// The search path of a command that the selected Node runs: Node's directory first, for any program that the
@@ -1626,7 +1651,7 @@ fn ask(
             program: invocation.program.to_path_buf(),
             args,
             current_dir: Some(PathBuf::from("/")),
-            env_set: variables,
+            env_set: node_settings().into_iter().chain(variables).collect(),
             env_remove: preloads(),
             stdin: None,
         })
@@ -1653,18 +1678,43 @@ fn stated_version(text: &[u8], prefix: &str) -> Option<installed::Version> {
     Some(installed::Version::parse(version))
 }
 
-/// The version that npm states, which must read as three release numbers with an optional prerelease, as npm
-/// writes it.
+/// The version that npm states, which must read as a whole semantic version, as npm writes it: three release
+/// numbers, then an optional prerelease and optional build metadata.
 fn npm_version(answer: &[u8]) -> Option<installed::Version> {
     let text = String::from_utf8_lossy(answer);
     let line = text.lines().next()?.trim();
-    let release = line.split(['-', '+']).next()?;
-    let parts: Vec<&str> = release.split('.').collect();
-    let numeric = parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
-    numeric.then(|| installed::Version::parse(line))
+    strict_semantic_version(line).then(|| installed::Version::parse(line))
+}
+
+/// Whether `text` is a semantic version as SemVer 2.0.0 states one. A number has no leading zero, and each
+/// identifier of the prerelease or the build metadata holds ASCII letters, digits, and hyphens.
+fn strict_semantic_version(text: &str) -> bool {
+    let number = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|c| c.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+    };
+    let identifier = |part: &str| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    let (release_and_prerelease, build) = match text.split_once('+') {
+        Some((head, build)) => (head, Some(build)),
+        None => (text, None),
+    };
+    let (release, prerelease) = match release_and_prerelease.split_once('-') {
+        Some((release, prerelease)) => (release, Some(prerelease)),
+        None => (release_and_prerelease, None),
+    };
+    let numbers: Vec<&str> = release.split('.').collect();
+    let release_holds = numbers.len() == 3 && numbers.iter().all(|part| number(part));
+    let prerelease_holds = prerelease.is_none_or(|prerelease| {
+        prerelease.split('.').all(|part| {
+            let numeric = part.chars().all(|c| c.is_ascii_digit());
+            identifier(part) && (!numeric || number(part))
+        })
+    });
+    let build_holds = build.is_none_or(|build| build.split('.').all(identifier));
+    release_holds && prerelease_holds && build_holds
 }
 
 /// The path that `answer` names, as native bytes without the line's end.
@@ -1997,9 +2047,9 @@ fn bind_trim(
     // removal outside the store.
     if let Some(store) = store {
         let bound = BoundDirectory::bind(store)?;
-        // The store that the plan binds must be the directory whose measure the plan carries. A present store whose
-        // identity the scan could not record proves no measure.
-        if bound.identity.is_some() && bound.identity != measured {
+        // The store that the plan binds must be the directory whose measure the plan carries, and a store that
+        // disappeared since the scan, or whose identity the scan could not record, proves no measure.
+        if bound.identity != measured {
             return Err(format!(
                 "{} changed since the scan measured it, or the scan recorded no identity of it",
                 store.display()
@@ -2009,7 +2059,7 @@ fn bind_trim(
         // The trim of npm removes `_cacache`, which is also its marker, so that directory binds as the scan saw it.
         if id == "npm.cache" {
             let cache = BoundDirectory::bind(&store.join("_cacache"))?;
-            if cache.identity.is_some() && cache.identity != marker {
+            if cache.identity != marker {
                 return Err(format!(
                     "{} is not the directory that the scan found as npm's marker",
                     store.join("_cacache").display()
@@ -2553,6 +2603,32 @@ mod launch_tests {
         assert!(!log.exists());
     }
 
+    /// npm's version must read as a whole semantic version, so a malformed prerelease or build reads as none.
+    #[test]
+    fn an_npm_version_reads_only_as_a_whole_semantic_version() {
+        for good in [
+            "10.9.0",
+            "6.0.0-beta.1",
+            "6.0.0-rc.0+build.5",
+            "11.0.0-pre-1",
+        ] {
+            assert!(strict_semantic_version(good), "{good}");
+        }
+        for bad in [
+            "6.0.0+",
+            "6.0.0-",
+            "6.0.0-not a version",
+            "6.0.0-beta..1",
+            "6.0.0-01",
+            "06.0.0",
+            "6.0",
+            "6.0.0.1",
+            "v6.0.0",
+        ] {
+            assert!(!strict_semantic_version(bad), "{bad}");
+        }
+    }
+
     /// The command that a trim starts carries no variable through which Node loads a project's code first.
     #[test]
     fn a_trim_starts_without_node_preloads() {
@@ -2562,11 +2638,20 @@ mod launch_tests {
         let mut trim = Trim::new(&node, vec![word("store")], "test");
         trim.bound = vec![Executable::bind(&node).unwrap()];
         let command = trim.command().unwrap();
-        for variable in ["NODE_OPTIONS", "NODE_PATH", "NODE_V8_COVERAGE"] {
+        for variable in [
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "NODE_V8_COVERAGE",
+            "NODE_COMPILE_CACHE",
+        ] {
             let removed = command
                 .get_envs()
                 .any(|(name, value)| name == variable && value.is_none());
             assert!(removed, "{variable}");
         }
+        let disabled = command.get_envs().any(|(name, value)| {
+            name == "NODE_DISABLE_COMPILE_CACHE" && value == Some(OsStr::new("1"))
+        });
+        assert!(disabled);
     }
 }

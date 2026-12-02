@@ -12,7 +12,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **A run states what became of each store**: the reports of `suds stores --apply` and `suds maintain` give each store a state, from a program that could not start to a trim that freed nothing. A store that stays beyond its budget states its deficit. A maintenance pass that trims no store states why, with each deficit that its slices measured. `suds pressure` stays unchanged. Before this change a trim that never started read as a trim that freed nothing.
-- **A trim runs a program that only a project pins**: when mise's shim names no version outside a project, `suds stores` runs an installed version by its path, without `mise exec`. A version that mise's global configuration names stays the selection, and otherwise Suds selects the newest version that handles the store's layout. The trims of npm and pnpm run their entry point under the selected Node, by its path. The apply refuses a program file that another file replaced. Before this change such a trim failed, so the store grew without a bound.
+- **A trim runs a program that only a project pins**: when mise's shim names no version outside a project, `suds stores` runs an installed version by its path, without `mise exec`. A version that mise's global configuration names stays the selection, and otherwise Suds selects the newest version that handles the store's layout. npm and pnpm run under the selected Node by its path. A store without a tool reads as unavailable. Before this change such a trim failed, so the store grew without a bound.
 
 ### Fixed
 

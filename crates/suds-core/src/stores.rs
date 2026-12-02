@@ -995,7 +995,7 @@ const NATIVE_MAGIC: [[u8; 4]; 6] = [
 fn native_program(path: &Path) -> Result<bool, String> {
     use std::io::Read;
     let failed = |err: std::io::Error| format!("could not read {}: {err}", path.display());
-    // A special file such as a pipe could hold the opening open, so only a regular file is read.
+    // A special file such as a pipe could hold the opening open, so Suds reads a regular file alone.
     let regular = fs::symlink_metadata(path).map_err(failed)?.is_file();
     if !regular {
         return Ok(false);
@@ -1069,13 +1069,9 @@ fn dispatcher(path: &Path) -> Option<String> {
     None
 }
 
-/// How the program `name` at `candidate` starts, as its own file shows it, and the binding of that file. Suds binds
-/// the candidate first and classifies the bound file, so the classification and the binding name one file.
-///
-/// A program whose file is JavaScript is an entry point, and Node receives that exact file. Node's distribution
-/// keeps npm's entry point beside its own Node, so its `bin/npm` launcher, a script, need not run. Only pnpm comes as
-/// a native program that carries its own runtime. Any other launcher starts its runtime by means that no binding
-/// proves, so the selection refuses it.
+/// How the program `name` at `candidate` starts, and the binding of its file, which Suds binds before it reads it.
+/// A JavaScript file runs under Node as itself, npm from Node's distribution runs its own entry point, and only pnpm
+/// comes native. Any other launcher starts its runtime by means that no binding proves, so the selection refuses it.
 fn launch_of(candidate: &Path, name: &str) -> Result<(Launch, Executable), String> {
     if let Some(reason) = dispatcher(candidate) {
         return Err(reason);
@@ -1246,8 +1242,8 @@ impl ProgramSelection {
         self.select_from_mise(found, &target, &name, serves)
     }
 
-    /// The installation of `name` that Suds selects from mise's listing, through the mise at `target`, with what
-    /// `serves` carried from its question. `origin` names the path that led the selection to mise.
+    /// The installation of `name` that Suds selects from mise's listing through the mise at `target`. The result
+    /// carries what `serves` returned. The argument `origin` names the path that led the selection to mise.
     fn select_from_mise<T>(
         &mut self,
         origin: &Path,
@@ -1586,7 +1582,7 @@ fn bind_trim(
             }
             let (launch, program) = launch_of(candidate, &name)?;
             let (entry, beside) = match launch {
-                // A native pnpm keeps the search path without its relative directories, as every trim does.
+                // A native pnpm keeps the search path without its relative directories, like every other trim.
                 Launch::Native => {
                     let search = search_with(None, &inherited)?;
                     return ask_bound(

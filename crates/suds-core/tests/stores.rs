@@ -50,7 +50,7 @@ impl Stubs {
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v10\"; exit 0; fi\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=/stores' | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"{}\"\necho refused >&2\nexit {status}\n",
                 dir.path().join("log").display()
             );
-            // npm and pnpm are JavaScript entry points that the stub of Node runs, as their installations hold them.
+            // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
                 "node" => program(
                     &dir.path().join(name),
@@ -205,6 +205,16 @@ fn plan_unbound(scan: &DevelopmentScan, programs: &Programs, now: i64) -> Stores
             idle_seconds: 3600,
             now,
         },
+    )
+}
+
+/// A bound plan of one present store of `gib` GiB.
+fn plan_one(programs: &Programs, id: &str, ecosystem: Ecosystem, gib: u64) -> StoresPlan {
+    let present = StoreStatus::Present;
+    plan(
+        &scan(vec![store(id, ecosystem, gib, present)]),
+        programs,
+        NOW,
     )
 }
 
@@ -1251,13 +1261,7 @@ fn a_sole_incompatible_version_blocks_the_trim() {
         conan: mise.shim("conan"),
         ..mise.programs(&stubs)
     };
-    let scanned = scan(vec![store(
-        "conan.cache",
-        Ecosystem::Conan,
-        25,
-        StoreStatus::Present,
-    )]);
-    let plan = plan(&scanned, &programs, NOW);
+    let plan = plan_one(&programs, "conan.cache", Ecosystem::Conan, 25);
     let reason = blocked_reason(&plan, "conan.cache");
     assert!(reason.contains("only Conan 2"), "{reason}");
 }
@@ -1697,13 +1701,7 @@ fn npm_runs_its_entry_point_under_its_installations_node() {
         npm: mise.shim("npm"),
         ..mise.programs(&stubs)
     };
-    let scanned = scan(vec![store(
-        "npm.cache",
-        Ecosystem::Npm,
-        30,
-        StoreStatus::Present,
-    )]);
-    let plan = plan(&scanned, &programs, NOW);
+    let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
     let trim = trim_of_plan(&plan, "npm.cache");
     assert_eq!(trim.bound[0].path.as_path(), node.join("bin/node"));
     assert_eq!(trim.entry.as_ref().unwrap().as_path(), cli);
@@ -1887,8 +1885,8 @@ fn a_short_search_path_selects_as_an_interactive_one_does() {
     assert_eq!(interactive, short);
 }
 
-/// A program that no search finds, as on a scheduler's short search path without mise's shims, comes from mise's own
-/// listing of its installations, under the same qualification.
+/// A program that no search finds comes from mise's own listing, under the same qualification. A scheduler's short
+/// search path may miss mise's shims so.
 #[test]
 fn a_program_that_no_search_finds_comes_from_mises_listing() {
     let stubs = Stubs::new();

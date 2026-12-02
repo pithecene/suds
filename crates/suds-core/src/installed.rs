@@ -105,8 +105,8 @@ impl Executable {
 }
 
 /// The mise binary that `program` runs where `program` is a shim: a path, named for another program, whose links
-/// lead to a file of mise. A link to a shim, such as one in `~/.local/bin`, is a shim too. The file is named `mise`
-/// or a versioned `mise-<version>`, or it is the file of the mise that the search found.
+/// lead to a file of mise. A link to a shim, such as one in `~/.local/bin`, is a shim too. The file's name reads
+/// `mise` or a versioned `mise-<version>`, or the file is the one of the mise that the search found.
 pub fn mise_of_shim(program: &Path, mise: Option<&Path>) -> Option<PathBuf> {
     if program.file_name() == Some(std::ffi::OsStr::new("mise")) {
         return None;
@@ -136,8 +136,8 @@ pub fn tool_of(program: &str) -> &str {
     }
 }
 
-/// Whether mise's name of a tool names `tool`: the name after its backend, such as `pnpm` in `npm:pnpm`, that
-/// name's last part, such as `pnpm` in `aqua:pnpm/pnpm`, or an owner's command-line tool, as `aqua:docker/cli` names
+/// Whether mise's name of a tool names `tool`. The name after its backend counts, as `pnpm` in `npm:pnpm`, and so
+/// does its last part, as `pnpm` in `aqua:pnpm/pnpm`, or an owner's command-line tool, as `aqua:docker/cli` names
 /// Docker's. A tool that only a part of a module path names, such as `go` in
 /// `go:golang.org/x/tools/cmd/stringer`, is another tool.
 fn names_tool(listed: &str, tool: &str) -> bool {
@@ -359,8 +359,8 @@ impl Listing {
         Ok(Listing { tools, exported })
     }
 
-    /// Each installed version that exports a program named `name`, each refusal of a program that Suds could not
-    /// read, and each version of the tool that mise's global configuration names but that cannot supply the program.
+    /// Each installed version that exports a program named `name`, and each refusal of a program that Suds could not
+    /// read. Last come the versions that mise's global configuration names but that cannot supply the program.
     fn installations(&self, name: &str) -> (Vec<Installation>, Vec<String>, Vec<String>) {
         let mut found = Vec::new();
         let mut refusals = Vec::new();

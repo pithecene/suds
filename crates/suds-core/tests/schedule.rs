@@ -103,9 +103,10 @@ fn the_launchd_agent_runs_the_maintenance_with_the_search_path() {
     assert!(text.contains(value), "{text}");
 
     let steps = activation(Scheduler::Launchd, &agent);
-    assert!(!steps[0].required && steps[1].required);
-    assert_eq!(steps[1].command[..2], ["launchctl", "bootstrap"]);
-    assert_eq!(steps[1].command[3], place.to_string_lossy());
+    assert!(!steps[0].required && steps[1].required && steps[2].required);
+    assert_eq!(steps[1].command[..2], ["launchctl", "enable"]);
+    assert_eq!(steps[2].command[..2], ["launchctl", "bootstrap"]);
+    assert_eq!(steps[2].command[3], place.to_string_lossy());
     let steps = activation(Scheduler::Systemd, &[]);
     let enable = [
         "systemctl",
@@ -313,4 +314,87 @@ fn a_link_and_an_unreadable_file_fail_the_reading_and_follow_nowhere() {
     // A superuser reads the closed file, which then holds no unit.
     assert_eq!(matches!(standing, Standing::Unreadable(_)), denied);
     assert_ne!(standing, Standing::Absent);
+}
+
+/// The state of the maintenance agent in a fake launchd, which refuses to
+/// bootstrap a disabled agent as `launchctl` does.
+#[derive(Debug, Default)]
+struct FakeLaunchd {
+    enabled: bool,
+    loaded: bool,
+    calls: Vec<String>,
+}
+
+impl FakeLaunchd {
+    fn run(&mut self, step: &Step, service: &str) -> Result<(), String> {
+        self.calls.push(step.command[1].clone());
+        match step.command[1].as_str() {
+            "bootout" if self.loaded => {
+                self.loaded = false;
+                Ok(())
+            }
+            "bootout" => Err("Boot-out failed: 3: No such process".to_owned()),
+            "enable" => {
+                assert_eq!(step.command[2], service);
+                self.enabled = true;
+                Ok(())
+            }
+            "bootstrap" if self.enabled => {
+                self.loaded = true;
+                Ok(())
+            }
+            "bootstrap" => Err("Bootstrap failed: 5: Input/output error".to_owned()),
+            other => panic!("the plan names no launchctl command {other}"),
+        }
+    }
+}
+
+/// `launchctl bootstrap` refuses a disabled agent, so the installation enables
+/// the current user's agent first. Each run of the installation leaves the
+/// agent enabled and loaded, and the journal records the step.
+#[test]
+fn a_launchd_installation_enables_the_agent_before_its_bootstrap() {
+    let (_temp, environment, program) = home();
+    let scheduler = Scheduler::Launchd;
+    let service = format!(
+        "gui/{}/sh.pithecene.suds.maintain",
+        rustix::process::getuid().as_raw()
+    );
+    let plan = plan_install(scheduler, &unit(&program), &environment).unwrap();
+    let enable = ["launchctl", "enable", service.as_str()];
+    assert_eq!(plan.steps[1].command, enable);
+    assert!(plan.steps[1].required);
+    // Without the enable step, the bootstrap of a disabled agent fails.
+    assert!(
+        FakeLaunchd::default()
+            .run(&plan.steps[2], &service)
+            .is_err()
+    );
+
+    let mut journal = journal(&environment);
+    let mut launchd = FakeLaunchd::default();
+    let report = install(&mut journal, &plan, &mut |step| launchd.run(step, &service)).unwrap();
+    assert_eq!(report.status, RunStatus::Complete);
+    assert_eq!(launchd.calls, ["bootout", "enable", "bootstrap"]);
+    assert!(launchd.enabled && launchd.loaded);
+    let summaries = JournalState::from_records(journal.records()).summaries();
+    let enabled = enable.join(" ");
+    assert!(
+        summaries[0].units.iter().any(|unit| unit.step == enabled),
+        "{:?}",
+        summaries[0].units
+    );
+
+    // A second installation keeps the agent's file, unloads the agent, enables it
+    // again, which changes nothing, and loads it.
+    let again = plan_install(scheduler, &unit(&program), &environment).unwrap();
+    assert!(again.files.iter().all(|file| file.change == Change::Keep));
+    launchd.calls.clear();
+    let report = install(&mut journal, &again, &mut |step| {
+        launchd.run(step, &service)
+    })
+    .unwrap();
+    assert_eq!(report.status, RunStatus::Complete);
+    assert_eq!(launchd.calls, ["bootout", "enable", "bootstrap"]);
+    assert!(launchd.enabled && launchd.loaded);
 }

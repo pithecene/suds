@@ -595,6 +595,8 @@ pub fn activation(scheduler: Scheduler, files: &[UnitFile]) -> Vec<Step> {
                     false,
                     &["launchctl", "bootout", &format!("{domain}/{LABEL}")],
                 ),
+                // A bootstrap refuses a disabled agent, and enabling an enabled one changes nothing.
+                step(true, &["launchctl", "enable", &format!("{domain}/{LABEL}")]),
                 step(true, &["launchctl", "bootstrap", &domain, &agent]),
             ]
         }

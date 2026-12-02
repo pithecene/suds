@@ -104,35 +104,37 @@ impl Executable {
     }
 }
 
-/// Whether `program` is a shim: a path whose links lead to mise's own file, while the path names another program.
-/// A link to a shim, such as one in `~/.local/bin`, is a shim too, and so is a shim of a versioned mise binary.
-/// Without a mise to compare, a file named `mise` marks the shim.
-pub fn is_mise_shim(program: &Path, mise: Option<&Path>) -> bool {
-    let name = std::ffi::OsStr::new("mise");
-    if program.file_name() == Some(name) {
-        return false;
+/// The mise binary that `program` runs where `program` is a shim: a path, named for another program, whose links
+/// lead to a file of mise. A link to a shim, such as one in `~/.local/bin`, is a shim too. The file's name begins
+/// with `mise`, as a versioned binary's does, or it is the file of the mise that the search found.
+pub fn mise_of_shim(program: &Path, mise: Option<&Path>) -> Option<PathBuf> {
+    if program.file_name() == Some(std::ffi::OsStr::new("mise")) {
+        return None;
     }
-    let Ok(resolved) = fs::canonicalize(program) else {
-        return false;
-    };
-    match mise.map(fs::canonicalize) {
-        Some(Ok(mise)) => resolved == mise,
-        _ => resolved.file_name() == Some(name),
-    }
+    let resolved = fs::canonicalize(program).ok()?;
+    let named = resolved
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("mise"));
+    let found = mise.and_then(|mise| fs::canonicalize(mise).ok());
+    (named || found.as_ref() == Some(&resolved)).then_some(resolved)
 }
 
-/// The tool whose installation provides `program`. npm stands in Node's installation.
+/// The tool whose installation provides `program`. npm stands in Node's installation, and pip in Python's.
 pub fn tool_of(program: &str) -> &str {
     match program {
         "npm" | "npx" => "node",
+        "pip" | "pip3" => "python",
         other => other,
     }
 }
 
-/// Whether mise's name of a tool, such as `aqua:pnpm/pnpm`, `npm:pnpm`, or `aqua:docker/cli`, names `tool` in one
-/// of its parts.
+/// Whether mise's name of a tool names `tool`: the name after its backend, such as `pnpm` in `npm:pnpm`, or that
+/// name's last part, such as `pnpm` in `aqua:pnpm/pnpm`. A tool that only a part of a module path names, such as
+/// `go` in `go:golang.org/x/tools/cmd/stringer`, is another tool.
 fn names_tool(listed: &str, tool: &str) -> bool {
-    listed.split([':', '/']).any(|part| part == tool)
+    let name = listed.split_once(':').map_or(listed, |(_, rest)| rest);
+    name == tool || name.rsplit('/').next() == Some(tool)
 }
 
 /// A version as tools state it: release numbers, then an optional prerelease. A prerelease precedes its release,
@@ -191,13 +193,31 @@ impl Version {
     }
 }
 
-/// Orders two identifiers of a prerelease: numbers by their value and before words, and words by their text.
+/// Splits an identifier into its word and the number that follows it, as `rc10` holds `rc` and 10.
+fn word_and_number(identifier: &str) -> (&str, Option<u64>) {
+    let digits = identifier.len()
+        - identifier
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .len();
+    let (word, number) = identifier.split_at(digits);
+    match number.parse::<u64>() {
+        Ok(number) => (word, Some(number)),
+        Err(_) => (identifier, None),
+    }
+}
+
+/// Orders two identifiers of a prerelease: numbers by their value and before words, words by their text, and the
+/// number after a shared word by its value, so `rc10` follows `rc2`.
 fn compare_identifier(a: &str, b: &str) -> Ordering {
     match (a.parse::<u64>(), b.parse::<u64>()) {
         (Ok(a), Ok(b)) => a.cmp(&b),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) => a.cmp(b),
+        (Err(_), Err(_)) => {
+            let (word_a, number_a) = word_and_number(a);
+            let (word_b, number_b) = word_and_number(b);
+            word_a.cmp(word_b).then(number_a.cmp(&number_b))
+        }
     }
 }
 
@@ -338,7 +358,7 @@ impl Listing {
     }
 
     /// Each installed version that exports a program named `name`, each refusal of a program that Suds could not
-    /// read, and each version that mise's global configuration names for the tool without an installation.
+    /// read, and each version of the tool that mise's global configuration names but that cannot supply the program.
     fn installations(&self, name: &str) -> (Vec<Installation>, Vec<String>, Vec<String>) {
         let mut found = Vec::new();
         let mut refusals = Vec::new();
@@ -346,17 +366,31 @@ impl Listing {
         let tool = tool_of(name);
         for (listed_tool, versions) in &self.tools {
             for listed in versions {
+                let provider = listed.configured() && names_tool(listed_tool, tool);
                 if !listed.installed {
-                    if listed.configured() && names_tool(listed_tool, tool) {
-                        missing.push(format!("{listed_tool} {}", listed.version));
+                    if provider {
+                        missing.push(format!(
+                            "{listed_tool} {}, which mise has not installed",
+                            listed.version
+                        ));
                     }
                     continue;
                 }
-                let exports = self.exported.iter().filter(|exported| {
-                    exported.name == name && exported.path.starts_with(&listed.install_path)
-                });
+                let exports: Vec<&Exported> = self
+                    .exported
+                    .iter()
+                    .filter(|exported| {
+                        exported.name == name && exported.path.starts_with(&listed.install_path)
+                    })
+                    .collect();
+                if provider && exports.is_empty() {
+                    missing.push(format!(
+                        "{listed_tool} {}, which exports no {name}",
+                        listed.version
+                    ));
+                }
                 for exported in exports {
-                    match corepack_proxy(&exported.path) {
+                    match corepack_proxy(&exported.path, name) {
                         Ok(false) => found.push(Installation {
                             tool: listed_tool.clone(),
                             version: listed.version.clone(),
@@ -376,13 +410,27 @@ impl Listing {
     }
 }
 
-/// Whether the program at `path` resolves into Corepack, whose proxies download a package manager on demand. An
-/// absent program is no proxy, and every other failure of the reading refuses the program with its reason.
-pub fn corepack_proxy(path: &Path) -> Result<bool, String> {
+/// The package managers whose commands Corepack serves through its proxies.
+const COREPACK_COMMANDS: [&str; 6] = ["pnpm", "pnpx", "yarn", "yarnpkg", "npm", "npx"];
+
+/// Whether `path` lies in Corepack's installation, beneath `node_modules/corepack`.
+fn within_corepack(path: &Path) -> bool {
+    let parts: Vec<Component<'_>> = path.components().collect();
+    parts.windows(2).any(|pair| {
+        pair[0] == Component::Normal("node_modules".as_ref())
+            && pair[1] == Component::Normal("corepack".as_ref())
+    })
+}
+
+/// Whether the package manager `name` at `path` resolves into Corepack's installation, whose proxies download a
+/// package manager on demand. Another program is no proxy, and neither is an absent one. Every other failure of the
+/// reading refuses the program with its reason.
+pub fn corepack_proxy(path: &Path, name: &str) -> Result<bool, String> {
+    if !COREPACK_COMMANDS.contains(&name) {
+        return Ok(false);
+    }
     match fs::canonicalize(path) {
-        Ok(resolved) => Ok(resolved
-            .components()
-            .any(|part| part == Component::Normal("corepack".as_ref()))),
+        Ok(resolved) => Ok(within_corepack(&resolved)),
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(false)
         }
@@ -402,8 +450,8 @@ pub fn select<T>(
     let (mut found, mut refusals, missing) = listing.installations(name);
     if !missing.is_empty() {
         return Err(format!(
-            "mise's global configuration names {}, which mise has not installed",
-            missing.join(", ")
+            "mise's global configuration names {}",
+            missing.join(", and ")
         ));
     }
     let active: Vec<Installation> = found.iter().filter(|found| found.active).cloned().collect();
@@ -458,6 +506,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_corepack_only_in_its_installation() {
+        assert!(within_corepack(Path::new(
+            "/n/lib/node_modules/corepack/dist/pnpm.js"
+        )));
+        assert!(!within_corepack(Path::new(
+            "/home/corepack/.local/bin/docker"
+        )));
+    }
+
+    #[test]
     fn orders_versions_by_their_precedence() {
         let parse = Version::parse;
         assert!(parse("12.15.0") > parse("10.28.2"));
@@ -472,6 +530,8 @@ mod tests {
         assert!(parse("1.25rc1") > parse("1.24.9"));
         assert!(parse("1.25.0") > parse("1.25rc1"));
         assert!(parse("3.14.0") > parse("3.14.0rc1"));
+        assert!(parse("1.25rc10") > parse("1.25rc2"));
+        assert!(parse("12.0.0-rc.10") > parse("12.0.0-rc.2"));
     }
 
     #[test]
@@ -479,8 +539,9 @@ mod tests {
         assert!(names_tool("aqua:pnpm/pnpm", "pnpm"));
         assert!(names_tool("npm:pnpm", "pnpm"));
         assert!(names_tool("node", "node"));
-        assert!(names_tool("aqua:docker/cli", "docker"));
+        assert!(!names_tool("go:golang.org/x/tools/cmd/stringer", "go"));
         assert!(!names_tool("aqua:pnpm/pnpm", "node"));
+        assert_eq!(tool_of("pip"), "python");
         assert_eq!(tool_of("npm"), "node");
     }
 }

@@ -30,20 +30,28 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     }
     let mut programs = crate::clients::resolved_programs();
     // One selection serves the engine's reading and each trim, so one listing of mise answers the whole plan.
-    let mut selection = ProgramSelection::new(&programs)?;
-    // The command asks the engine before it plans, so it runs the Docker that the selection finds. A Docker that the
-    // selection refuses reads nothing, and the engine's audit states the reason.
-    let docker = selection.resolve(&programs.docker);
-    if let Ok(Some(found)) = &docker {
-        programs.docker = found.clone();
-    }
+    let mut selection = ProgramSelection::new(&programs);
+    // The command asks the engine before it plans, so it runs the Docker that the selection binds, and a trim of
+    // Docker later binds the same file or refuses. A Docker that the selection refuses or that no search finds
+    // reads nothing, and the engine's audit states the reason.
+    let docker = match selection.resolve(&programs.docker) {
+        Ok(Some(found)) => {
+            programs.docker = found.lookup.as_path().to_path_buf();
+            Ok(())
+        }
+        Ok(None) => Err(format!(
+            "no program {} stands on the search path or in a version manager's directory",
+            programs.docker.display()
+        )),
+        Err(reason) => Err(reason),
+    };
     // An inspection without a workspace measures the stores alone, and each
     // root adds what its checkouts hold.
     let workspaces = crate::workspaces_of(&args.roots)?;
     let scan = development::inspect(&workspaces, &Environment::of_process());
-    let (engine, budget_option) = match &docker {
-        Err(reason) => (Err(reason.clone()), "--keep-storage"),
-        Ok(_) => (
+    let (engine, budget_option) = match docker {
+        Err(reason) => (Err(reason), "--keep-storage"),
+        Ok(()) => (
             engine_usage(&programs.docker),
             builder_budget_option(&programs.docker),
         ),

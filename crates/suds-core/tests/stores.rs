@@ -86,9 +86,13 @@ impl Stubs {
 /// The directory of the fixture's pnpm store, which holds the layout `v10` that the stub of pnpm names. Its path
 /// resolves to itself, so a check of the store's links passes.
 fn pnpm_fixture_store() -> PathBuf {
-    let directory = std::env::temp_dir().join("suds-stores-fixture/pnpm.store");
+    // One directory serves each test of a run, beneath the target directory that Cargo gives the tests, so no run
+    // meets a store that an earlier run left.
+    static FIXTURE: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let fixture = FIXTURE.get_or_init(|| TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let directory = fs::canonicalize(fixture.path()).unwrap().join("pnpm.store");
     fs::create_dir_all(directory.join("v10")).unwrap();
-    fs::canonicalize(directory).unwrap()
+    directory
 }
 
 fn store(id: &str, ecosystem: Ecosystem, gib: u64, status: StoreStatus) -> Store {
@@ -171,11 +175,11 @@ fn engine() -> Result<EngineUsage, String> {
     })
 }
 
-/// A plan of `scan`, bound to its programs as the command binds it, since a run starts only a bound program.
-fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
+/// A plan of `scan` at `now`, before the binding of its programs.
+fn plan_unbound(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
     let budgets = Budgets::default();
     let engine = engine();
-    let mut plan = plan_stores(
+    plan_stores(
         scan,
         &Inputs {
             budgets: &budgets,
@@ -185,7 +189,12 @@ fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
             idle_seconds: 3600,
             now,
         },
-    );
+    )
+}
+
+/// A plan of `scan`, bound to its programs as the command binds it, since a run starts only a bound program.
+fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
+    let mut plan = plan_unbound(scan, programs, now);
     bind_programs(&mut plan, programs);
     plan
 }
@@ -396,7 +405,7 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
             .starts_with("evict from /usr/share")
     );
     assert_eq!(summaries[0].trims[1].command, {
-        let go = fs::canonicalize(stubs.programs().go).unwrap();
+        let go = stubs.programs().go;
         format!(
             "GOMODCACHE=/stores/go.module-cache PATH={} {} clean -modcache",
             stubs.dir.path().display(),
@@ -1487,15 +1496,89 @@ fn a_shim_of_docker_resolves_to_its_installation() {
         docker: mise.shim("docker"),
         ..mise.programs(&stubs)
     };
-    let mut selection = ProgramSelection::new(&programs).unwrap();
+    let mut selection = ProgramSelection::new(&programs);
+    let lookup = |found: Option<suds_core::installed::Executable>| {
+        found.map(|executable| executable.lookup.as_path().to_path_buf())
+    };
     let resolved = selection.resolve(&programs.docker).unwrap();
-    assert_eq!(resolved, Some(installation.join("docker/docker")));
+    assert_eq!(lookup(resolved), Some(installation.join("docker/docker")));
     // A program that no version manager installed resolves to the file that the search found, and an absent one
     // to none.
     let plain = selection.resolve(&stubs.programs().go).unwrap();
-    assert_eq!(plain, Some(stubs.programs().go));
+    assert_eq!(lookup(plain), Some(stubs.programs().go));
     let absent = selection.resolve(Path::new("absent-program")).unwrap();
     assert_eq!(absent, None);
+}
+
+/// A trim of Docker binds the file through which the command read the engine, so a Docker that another file
+/// replaced after that reading blocks the trim.
+#[test]
+fn a_docker_replaced_after_the_engine_reading_blocks_its_trims() {
+    let stubs = Stubs::new();
+    let programs = stubs.programs();
+    let mut selection = ProgramSelection::new(&programs);
+    selection.resolve(&programs.docker).unwrap().unwrap();
+    fs::remove_file(&programs.docker).unwrap();
+    program(&programs.docker, "#!/bin/sh\nexit 0\n", "755");
+    let mut plan = plan_unbound(&every_store(), &programs, NOW);
+    selection.bind(&mut plan, &programs);
+    let reason = blocked_reason(&plan, DOCKER_IMAGES);
+    assert!(
+        reason.contains("changed since the command read the engine"),
+        "{reason}"
+    );
+}
+
+/// A version that mise's global configuration names but that exports no program of the trim's name blocks the trim,
+/// although an older version exports one.
+#[test]
+fn a_configured_version_without_the_program_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let configured = mise.install("pnpm", "12.15.0", "", "pnpx", "#!/bin/sh\n");
+    let older = mise.pnpm("11.0.0", "v11");
+    mise.list(&[
+        listed("pnpm", "12.15.0", &configured, true),
+        listed("pnpm", "11.0.0", &older, false),
+    ]);
+    let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
+    assert!(reason.contains("exports no pnpm"), "{reason}");
+}
+
+/// A launcher that starts the Node beside it by its own directory binds that Node, although it also answers with no
+/// Node on its search path.
+#[test]
+fn a_node_beside_the_launcher_binds_although_the_launcher_answers_alone() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let launcher = "#!/bin/sh\n\"${0%/*}/node\" || exit 127\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let pnpm = mise.install("npm-pnpm", "12.15.0", "bin", "pnpm", launcher);
+    program(&pnpm.join("bin/node"), "#!/bin/sh\nexit 0\n", "755");
+    mise.list(&[listed("npm:pnpm", "12.15.0", &pnpm, false)]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert_eq!(trim.bound.len(), 2);
+    assert_eq!(trim.bound[1].path.as_path(), pnpm.join("bin/node"));
+}
+
+/// A standalone pnpm that answers with a layout that the store lacks keeps that reason, and the selection asks for
+/// no Node to retry it.
+#[test]
+fn a_standalone_answer_keeps_its_reason() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v10")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let programs = Programs {
+        node: PathBuf::from("absent-node"),
+        ..mise.programs(&stubs)
+    };
+    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    assert!(reason.contains("which the store lacks"), "{reason}");
+    assert!(!reason.contains("stands to run it"), "{reason}");
 }
 
 /// A shim that links to a link of a versioned mise binary is a shim of mise, so the selection runs the installation

@@ -284,7 +284,13 @@ pub struct StoreMeasure {
 pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
     let text = fs::read(path).ok()?;
     let cursor: MaintainCursor = serde_json::from_slice(&text).ok()?;
-    (cursor.schema == MAINTAIN_CURSOR_SCHEMA).then_some(cursor)
+    // A store states a size or the reason it has none, never both and never neither, so a cursor that breaks
+    // that rule resets like any damaged cursor.
+    let consistent = cursor
+        .store_measures
+        .iter()
+        .all(|measure| measure.allocated_bytes.is_some() != measure.unmeasured_reason.is_some());
+    (cursor.schema == MAINTAIN_CURSOR_SCHEMA && consistent).then_some(cursor)
 }
 
 /// Atomically writes `cursor` to `path`.

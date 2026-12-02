@@ -6,7 +6,7 @@
 //! derived state and eligible landed checkouts and trims stores under the
 //! standing approval of decision 0002. The journal records that authority.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -532,33 +532,47 @@ fn store_key(measure: &state::StoreMeasure) -> (String, NativePath) {
     (measure.id.clone(), measure.path.clone())
 }
 
-/// Orders measures by identifier, then by directory, for a stable report.
-fn sort_measures(measures: &mut [state::StoreMeasure]) {
-    measures.sort_by(|a, b| (&a.id, a.path.as_path()).cmp(&(&b.id, b.path.as_path())));
-}
-
 /// The stores that the pass found: each earlier slice's, with this slice's in place of any store, named by its
 /// identifier and its directory, that it found again. A slice that could not measure a store whole keeps an earlier
-/// slice's size of it.
+/// slice's size of it. Each store states whether its measure comes from an earlier slice.
+fn merge_store_measures(
+    prior: &[state::StoreMeasure],
+    current: Vec<state::StoreMeasure>,
+) -> Vec<(state::StoreMeasure, bool)> {
+    let mut merged: Vec<(state::StoreMeasure, bool)> = prior
+        .iter()
+        .map(|measure| (measure.clone(), true))
+        .collect();
+    let mut index: HashMap<(String, NativePath), usize> = merged
+        .iter()
+        .enumerate()
+        .map(|(position, (measure, _))| (store_key(measure), position))
+        .collect();
+    for measure in current {
+        match index.get(&store_key(&measure)) {
+            Some(&position)
+                if measure.allocated_bytes.is_none()
+                    && merged[position].0.allocated_bytes.is_some() => {}
+            Some(&position) => merged[position] = (measure, false),
+            None => {
+                index.insert(store_key(&measure), merged.len());
+                merged.push((measure, false));
+            }
+        }
+    }
+    merged.sort_by(|(a, _), (b, _)| (&a.id, a.path.as_path()).cmp(&(&b.id, b.path.as_path())));
+    merged
+}
+
+/// The stores that the pass found, as the cursor records them.
 fn store_measures_after(
     prior: &[state::StoreMeasure],
     current: Vec<state::StoreMeasure>,
 ) -> Vec<state::StoreMeasure> {
-    let mut measures: Vec<state::StoreMeasure> = prior.to_vec();
-    for measure in current {
-        let known = measures
-            .iter()
-            .position(|earlier| store_key(earlier) == store_key(&measure));
-        match known {
-            Some(index)
-                if measure.allocated_bytes.is_none()
-                    && measures[index].allocated_bytes.is_some() => {}
-            Some(index) => measures[index] = measure,
-            None => measures.push(measure),
-        }
-    }
-    sort_measures(&mut measures);
-    measures
+    merge_store_measures(prior, current)
+        .into_iter()
+        .map(|(measure, _)| measure)
+        .collect()
 }
 
 /// The outcome of each store that a pass without its stores phase found: this slice's measure, or an earlier
@@ -569,11 +583,9 @@ fn unscheduled_outcomes(
     current: Vec<state::StoreMeasure>,
     reason: &str,
 ) -> Vec<stores::StoreOutcome> {
-    let known = store_measures_after(prior, current.clone());
-    known
+    merge_store_measures(prior, current)
         .into_iter()
-        .map(|measure| {
-            let earlier = !current.contains(&measure);
+        .map(|(measure, earlier)| {
             // The budget that applied when the slice found the store, so an edit of the settings between slices
             // neither erases a deficit nor states one that no slice measured.
             let budget_bytes = measure.budget_bytes;
@@ -1074,18 +1086,21 @@ fn maintain_locked(
         && !had_errors_any
         && !prior_invalidated
         && inspection.status == ReportStatus::Complete;
+    // A cursor that holds only the stores of earlier slices still continues a pass, so the pass trims no store.
     let single_pass_complete = full_scan_complete
         && skip_set.is_empty()
         && seed_pending.is_empty()
         && skip_stores.is_empty()
-        && !prior_workspaces_counted;
+        && !prior_workspaces_counted
+        && prior_store_measures.is_empty();
     // A pass that resumed a cursor, met its slice's cap, or met its budget's stop spans slices. A single scan that
     // read short for another cause, such as an entry that it could not read, is incomplete, so each names its own
     // reason for an untrimmed store.
     let resumed_pass = !skip_set.is_empty()
         || !seed_pending.is_empty()
         || !skip_stores.is_empty()
-        || prior_workspaces_counted;
+        || prior_workspaces_counted
+        || !prior_store_measures.is_empty();
     let completed_checkout_set: HashSet<PathBuf> = completed_this_run.iter().cloned().collect();
     let completed_store_set: HashSet<String> = completed_stores_this_run.iter().cloned().collect();
     let count_workspaces = !prior_workspaces_counted && slice.workspaces_complete;
@@ -1128,6 +1143,10 @@ fn maintain_locked(
         ))
     };
     let workspaces_counted_after = prior_workspaces_counted || count_workspaces;
+    let found_store = scan
+        .stores
+        .iter()
+        .any(|store| store.status != StoreStatus::Absent);
     let persist_cursor = |completed_now: &[PathBuf],
                           pending_now: &[PathBuf],
                           reclaimed_paths: &HashSet<PathBuf>,
@@ -1140,6 +1159,8 @@ fn maintain_locked(
             || !pending_now.is_empty()
             || !completed_stores_this_run.is_empty()
             || count_workspaces
+            // A resumed pass keeps each store that this slice found, although the slice advanced no other progress.
+            || (resumed_pass && found_store)
         {
             let mut completed: Vec<PathBuf> = skip_set
                 .iter()
@@ -1207,9 +1228,11 @@ fn maintain_locked(
                     store_measures: store_measures_after(
                         &prior_store_measures,
                         slice_store_measures(
+                            // The scan's completion, not the reclamation's, states which stores this slice
+                            // measured whole.
                             &slice_stores(
                                 &scan,
-                                &completed_now_set,
+                                &completed_checkout_set,
                                 &completed_store_set,
                                 count_workspaces,
                             ),

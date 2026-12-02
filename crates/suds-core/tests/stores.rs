@@ -1720,8 +1720,9 @@ fn a_native_pnpm_answers_without_node() {
     let mise = FakeMise::new();
     let installation = mise.root().join("installs/pnpm/12.15.0");
     fs::create_dir_all(&installation).unwrap();
-    // A copy of the system's `echo` stands for a native pnpm, and it answers with its own arguments.
-    fs::copy("/bin/echo", installation.join("pnpm")).unwrap();
+    // A link to the system's `echo` stands for a native pnpm, and it answers with its own arguments. macOS refuses a
+    // copy of a system program, and the link resolves to the native file itself.
+    std::os::unix::fs::symlink("/bin/echo", installation.join("pnpm")).unwrap();
     mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
     let programs = Programs {
         node: PathBuf::from("absent-node"),

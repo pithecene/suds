@@ -1571,6 +1571,37 @@ fn a_go_cache_without_the_scans_identity_plans_no_eviction() {
     );
 }
 
+/// A Go build cache whose identity the scan could not record plans no eviction, although the directory stands.
+#[test]
+fn a_go_cache_without_a_recorded_identity_plans_no_eviction() {
+    let stubs = Stubs::new();
+    let cache = stubs.dir.path().join("go-build");
+    fs::create_dir_all(&cache).unwrap();
+    let mut scanned = scan(vec![store(
+        "go.build-cache",
+        Ecosystem::Go,
+        30,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path = cache;
+    let budgets = Budgets::default();
+    let engine = engine();
+    let programs = stubs.programs();
+    let planned = plan_stores(
+        &scanned,
+        &Inputs {
+            budgets: &budgets,
+            programs: &programs,
+            engine: &engine,
+            builder_budget_option: "--keep-storage",
+            idle_seconds: 3600,
+            now: NOW,
+        },
+    );
+    let reason = blocked_reason(&planned, "go.build-cache");
+    assert!(reason.contains("recorded no identity"), "{reason}");
+}
+
 /// An installation that disappears after the plan refuses the trim, and no program runs.
 #[test]
 fn an_installation_that_disappears_refuses_the_trim() {

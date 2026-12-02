@@ -369,14 +369,19 @@ impl SharedScan {
         self.walker.error_count
     }
 
-    /// Watches `path`, so `watched_failed` later tells whether the scan recorded an error at that path itself.
+    /// Watches `path`, so `watched_failures` later names each error that the scan recorded at that path itself.
     pub(crate) fn watch(&mut self, path: &Path) {
-        self.walker.watched = Some((path.to_path_buf(), false));
+        self.walker.watched = Some((path.to_path_buf(), Vec::new()));
     }
 
-    /// Whether the scan recorded an error at the watched path since `watch`, and ends the watch.
-    pub(crate) fn watched_failed(&mut self) -> bool {
-        self.walker.watched.take().is_some_and(|(_, failed)| failed)
+    /// The kind and text of each error that the scan recorded at the watched path since `watch`, which ends the
+    /// watch.
+    pub(crate) fn watched_failures(&mut self) -> Vec<(io::ErrorKind, String)> {
+        self.walker
+            .watched
+            .take()
+            .map(|(_, failures)| failures)
+            .unwrap_or_default()
     }
 
     /// The first traversal errors, in traversal order.
@@ -467,9 +472,9 @@ struct Walker {
     /// Monotonic counter of newly staged hardlink or shared-extent claims.
     staged_insertions: u64,
     error_count: u64,
-    /// A path whose own failure the caller asks about, and whether the walk recorded one there, whatever the
-    /// bounded sample of errors keeps.
-    watched: Option<(PathBuf, bool)>,
+    /// A path whose own failures the caller asks about, and the kind and text of each that the walk recorded
+    /// there, whatever the bounded sample of errors keeps.
+    watched: Option<(PathBuf, Vec<(io::ErrorKind, String)>)>,
     errors: Vec<ScanError>,
     mount_count: u64,
     /// The directories that belong to another user than the one who runs
@@ -801,10 +806,10 @@ impl Walker {
 
     fn record_error(&mut self, path: &Path, err: &io::Error) {
         self.error_count = self.error_count.saturating_add(1);
-        if let Some((watched, failed)) = &mut self.watched
+        if let Some((watched, failures)) = &mut self.watched
             && watched.as_path() == path
         {
-            *failed = true;
+            failures.push((err.kind(), err.to_string()));
         }
         if self.errors.len() < SAMPLE_LIMIT {
             let kind = match err.kind() {

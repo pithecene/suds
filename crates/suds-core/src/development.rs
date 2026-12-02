@@ -338,33 +338,23 @@ fn probe_identities_between(
     opened(&prefix);
     let components: Vec<_> = rest.components().collect();
     let mut walked = prefix;
-    // Each directory that the probe opened below the prefix stays open, so a `..` returns to the ancestor that the
-    // probe opened, wherever another rename moved the directory, and never climbs above the prefix.
-    let mut ancestors: Vec<std::os::fd::OwnedFd> = Vec::new();
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
+        // A `..` names a directory through the one below it, which a link or a missing permission there may
+        // change, so the probe refuses the spelling, and the store keeps its measure without binding an operation.
         let name = match component {
             std::path::Component::Normal(name) => *name,
             std::path::Component::CurDir => continue,
-            std::path::Component::ParentDir if !ancestors.is_empty() => {
-                if let Some(ancestor) = ancestors.pop() {
-                    descriptor = ancestor;
-                }
-                walked.pop();
-                opened(&walked);
-                continue;
-            }
             _ => {
                 return Err(io::Error::other(format!(
-                    "{} climbs above {} by `..`, so the probe reads no identity of it",
-                    store.display(),
-                    walked.display()
+                    "{} names its store through `..`, so the probe reads no identity of it",
+                    store.display()
                 )));
             }
         };
         walked.push(name);
         match open_component(&descriptor, name)? {
-            Ok(next) => ancestors.push(std::mem::replace(&mut descriptor, next)),
+            Ok(next) => descriptor = next,
             Err(Refused::Absent) => return Ok(nothing()),
             Err(Refused::Link) if beneath_home.is_some() => {
                 return Err(io::Error::other(format!(
@@ -379,6 +369,14 @@ fn probe_identities_between(
         opened(&walked);
     }
     let store_identity = opened_identity(&descriptor)?;
+    // The filesystem's root under any spelling proves no store, so no operation binds it.
+    let root = rustix::fs::open("/", search_flags(), Mode::empty())?;
+    if opened_identity(&root)? == store_identity {
+        return Err(io::Error::other(format!(
+            "{} is the filesystem's root, so the probe reads no identity of it",
+            store.display()
+        )));
+    }
     let marker = match marker {
         Some(marker) => marker_beneath(&descriptor, marker.strip_prefix(store).unwrap_or(marker)),
         None => Ok(None),
@@ -429,17 +427,15 @@ struct WalkIdentities {
     disagrees: bool,
 }
 
-/// What a store's walk reports beside its own result: whether it found the store, and whether it recorded a refusal
-/// of the store's path, by its examination or its measure.
+/// What a store's walk reports beside its own result: whether it found the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalkFound {
     present: bool,
-    refused: bool,
 }
 
-/// Runs `walk` between two probes of the store and its `marker`. The scan records a probe's failure only where the
-/// walk recorded no refusal of the store's path, so a refusal counts once. A reading counts only where the walk
-/// left the same directory standing.
+/// Runs `walk` between two probes of the store and its `marker`. The scan records a probe's failure unless the walk
+/// recorded the same failure at the store's path, so one refusal counts once and a distinct one still counts. A
+/// reading counts only where the walk left the same directory standing.
 fn walk_across_identities<T>(
     scan: &mut SharedScan,
     store: &Path,
@@ -450,7 +446,7 @@ fn walk_across_identities<T>(
     let before = probe_identities(store, marker, home);
     scan.watch(store);
     let (walked, found) = walk(scan);
-    let walk_refused = found.refused || scan.watched_failed();
+    let walk_failures = scan.watched_failures();
     let after = probe_identities(store, marker, home);
     let mut store_failure: Option<io::Error> = None;
     let mut marker_failure: Option<io::Error> = None;
@@ -472,7 +468,12 @@ fn walk_across_identities<T>(
     };
     let (store_before, marker_before) = samples(before);
     let (store_after, marker_after) = samples(after);
-    if let Some(err) = store_failure.filter(|_| !walk_refused) {
+    let recorded_by_walk = |err: &io::Error| {
+        walk_failures
+            .iter()
+            .any(|(kind, text)| *kind == err.kind() && *text == err.to_string())
+    };
+    if let Some(err) = store_failure.filter(|err| !recorded_by_walk(err)) {
         scan.record_error(store, &err);
     }
     if let (Some(err), Some(marker)) = (marker_failure, marker) {
@@ -1393,10 +1394,7 @@ pub(crate) fn inspect_with_tracker(
                     } else {
                         Measure::default()
                     };
-                    let found = WalkFound {
-                        present,
-                        refused: examined.is_err(),
-                    };
+                    let found = WalkFound { present };
                     ((examined, measure), found)
                 },
             );
@@ -1412,7 +1410,8 @@ pub(crate) fn inspect_with_tracker(
             // A change of either identity withholds the store's completion, whatever the walk saw between them.
             // So does a walk that disagrees with two matching readings, as when a directory left and came back.
             let walk_disagrees = identities.disagrees;
-            if walk_disagrees {
+            // A store that another directory replaced already states why, so its disagreement adds no error.
+            if walk_disagrees && identities.store != Across::Replaced {
                 scan.record_error(
                     &path,
                     &io::Error::other(
@@ -2005,13 +2004,7 @@ mod tests {
         let ((), identities) =
             walk_across_identities(&mut scan, &store, Some(&marker), None, |_scan| {
                 change(&store, &marker);
-                (
-                    (),
-                    WalkFound {
-                        present: true,
-                        refused: false,
-                    },
-                )
+                ((), WalkFound { present: true })
             });
         Walked {
             _directory: directory,
@@ -2077,13 +2070,7 @@ mod tests {
             let marker = store.join("_cacache");
             let ((), identities) =
                 walk_across_identities(&mut scan, &store, Some(&marker), None, |_scan| {
-                    (
-                        (),
-                        WalkFound {
-                            present: false,
-                            refused: false,
-                        },
-                    )
+                    ((), WalkFound { present: false })
                 });
             assert_eq!(identities.store, Across::Held(None));
             assert_eq!(identities.marker, Across::Held(None));
@@ -2106,13 +2093,7 @@ mod tests {
         let mut scan = SharedScan::default();
         let ((), identities) =
             walk_across_identities(&mut scan, &store, Some(&marker), Some(&home), |_scan| {
-                (
-                    (),
-                    WalkFound {
-                        present: false,
-                        refused: false,
-                    },
-                )
+                ((), WalkFound { present: false })
             });
         assert_eq!(identities.store, Across::Unknown);
         assert_eq!(identities.marker, Across::Unknown);
@@ -2268,15 +2249,14 @@ mod tests {
         assert_eq!((probed.store, probed.marker.unwrap()), (None, None));
     }
 
-    /// A `..` beneath home climbs from the opened directory, so a path that names its store through one reads the
-    /// store's identity, and a `..` above home refuses the probe.
+    /// A store's path that climbs by `..`, beneath home or above it, refuses the probe, so the store binds no
+    /// operation.
     #[test]
-    fn the_probe_resolves_a_parent_component_beneath_home() {
+    fn the_probe_refuses_a_parent_component() {
         let fixture = substitution();
         fs::create_dir_all(fixture.home.join("build")).unwrap();
         let spelled = fixture.home.join("build/../a/npm");
-        let probed = probe_identities(&spelled, None, Some(&fixture.home)).unwrap();
-        assert_eq!(probed.store, identity(&fixture.home.join("a/npm")));
+        assert!(probe_identities(&spelled, None, Some(&fixture.home)).is_err());
         let above = fixture.home.join("../outside/a/npm");
         assert!(probe_identities(&above, None, Some(&fixture.home)).is_err());
     }
@@ -2299,15 +2279,7 @@ mod tests {
             &store,
             Some(&nested),
             Some(&fixture.home),
-            |_scan| {
-                (
-                    (),
-                    WalkFound {
-                        present: true,
-                        refused: false,
-                    },
-                )
-            },
+            |_scan| ((), WalkFound { present: true }),
         );
         assert_eq!(identities.store, Across::Held(identity(&store)));
         assert_eq!(identities.marker, Across::Unknown);
@@ -2329,26 +2301,33 @@ mod tests {
         assert_eq!(probed.unwrap().store, expected);
     }
 
-    /// A walk that recorded an error at the store's own path keeps the probe from recording its failure again. The
-    /// walk may report the refusal itself, or a measure that could not list the store may have recorded it.
+    /// A walk that recorded the probe's own refusal at the store's path keeps the probe from recording it again, and
+    /// a distinct failure there still counts. The sample of errors is full first, so the count, not the sample, shows
+    /// the difference.
     #[test]
-    fn a_failure_that_the_walk_recorded_counts_once() {
-        for reported in [true, false] {
+    fn a_refusal_that_the_walk_recorded_counts_once() {
+        for same in [true, false] {
             let fixture = substitution();
             std::os::unix::fs::symlink(fixture.outside.join("a"), fixture.home.join("linked"))
                 .unwrap();
             let store = fixture.home.join("linked/npm");
             let mut scan = SharedScan::default();
-            let ((), _) =
-                walk_across_identities(&mut scan, &store, None, Some(&fixture.home), |scan| {
-                    scan.record_error(&store, &io::Error::other("the walk refused the path"));
-                    let found = WalkFound {
-                        present: !reported,
-                        refused: reported,
-                    };
-                    ((), found)
-                });
-            assert_eq!(scan.error_count(), 1, "{reported}");
+            for index in 0..10 {
+                let other = fixture.home.join(format!("other-{index}"));
+                scan.record_error(&other, &io::Error::other("another failure"));
+            }
+            let home = fixture.home.clone();
+            let ((), _) = walk_across_identities(&mut scan, &store, None, Some(&home), |scan| {
+                let failure = if same {
+                    super::examine_store(&store, Some(&home)).unwrap_err()
+                } else {
+                    io::Error::from(io::ErrorKind::PermissionDenied)
+                };
+                scan.record_error(&store, &failure);
+                ((), WalkFound { present: false })
+            });
+            let expected = if same { 11 } else { 12 };
+            assert_eq!(scan.error_count(), expected, "{same}");
         }
     }
 
@@ -2357,27 +2336,6 @@ mod tests {
     #[test]
     fn the_probe_reads_no_identity_of_the_root() {
         assert!(probe_identities(Path::new("/"), None, None).is_err());
-    }
-
-    /// A `..` returns to the ancestor that the probe opened, even where a rename moved the directory beneath
-    /// another parent after its opening.
-    #[test]
-    fn a_parent_component_returns_to_the_opened_ancestor() {
-        let fixture = substitution();
-        fs::create_dir_all(fixture.home.join("build")).unwrap();
-        let build = fixture.home.join("build");
-        let elsewhere = fixture.outside.join("parked");
-        fs::create_dir_all(&elsewhere).unwrap();
-        fs::create_dir_all(elsewhere.join("a/npm")).unwrap();
-        let spelled = fixture.home.join("build/../a/npm");
-        let probed = probe_identities_between(&spelled, None, Some(&fixture.home), &mut |opened| {
-            if opened == build {
-                fs::rename(&build, elsewhere.join("build")).unwrap();
-            }
-        })
-        .unwrap();
-        assert_eq!(probed.store, identity(&fixture.home.join("a/npm")));
-        assert_ne!(probed.store, identity(&elsewhere.join("a/npm")));
     }
 
     /// A probe that succeeded and contradicts the walk withholds completion, even where the other probe failed.
@@ -2392,13 +2350,7 @@ mod tests {
                 // The walk found the store, and then a link stands above it, so the second probe fails.
                 fs::rename(fixture.home.join("a"), &moved).unwrap();
                 std::os::unix::fs::symlink(&moved, fixture.home.join("a")).unwrap();
-                (
-                    (),
-                    WalkFound {
-                        present: false,
-                        refused: false,
-                    },
-                )
+                ((), WalkFound { present: false })
             });
         assert_eq!(identities.store, Across::Unknown);
         assert!(identities.disagrees);

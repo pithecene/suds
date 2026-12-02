@@ -208,6 +208,78 @@ fn recorded_identity(scan: &mut SharedScan, path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// What became of a directory's identity across a store's walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Across {
+    /// The same directory, or none, stood before the walk and after it.
+    Held(Option<(u64, u64)>),
+    /// A different directory stood after the walk than before it.
+    Replaced,
+}
+
+/// The identities of a store and of its first marker across the store's walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalkIdentities {
+    store: Across,
+    marker: Across,
+}
+
+/// Runs `walk`, which measures the store at `store`, between two readings of
+/// the identity of the store and of its `marker`. A plan binds the directory
+/// that a reading names, so a reading counts only where the same directory
+/// stood before the walk and after it.
+fn walk_across_identities<T>(
+    scan: &mut SharedScan,
+    store: &Path,
+    marker: Option<&Path>,
+    walk: impl FnOnce(&mut SharedScan) -> T,
+) -> (T, WalkIdentities) {
+    let store_before = recorded_identity(scan, store);
+    let marker_before = marker.and_then(|marker| recorded_identity(scan, marker));
+    let walked = walk(scan);
+    let store_after = recorded_identity(scan, store);
+    let marker_after = marker.and_then(|marker| recorded_identity(scan, marker));
+    let across = |before: Option<(u64, u64)>, after: Option<(u64, u64)>| {
+        if before == after {
+            Across::Held(after)
+        } else {
+            Across::Replaced
+        }
+    };
+    let identities = WalkIdentities {
+        store: across(store_before, store_after),
+        marker: across(marker_before, marker_after),
+    };
+    (walked, identities)
+}
+
+/// The identity that a plan may bind for the directory at `path`, which
+/// belongs to a store that `present` says the walk measured. A directory that
+/// another took the place of during the walk binds nothing, and the scan
+/// records why.
+fn settled_identity(
+    scan: &mut SharedScan,
+    path: &Path,
+    present: bool,
+    across: Across,
+) -> Option<(u64, u64)> {
+    if !present {
+        return None;
+    }
+    match across {
+        Across::Held(identity) => identity,
+        Across::Replaced => {
+            scan.record_error(
+                path,
+                &io::Error::other(
+                    "another directory took this one's place during the store's walk",
+                ),
+            );
+            None
+        }
+    }
+}
+
 /// One directory that the caller named as a place to look for checkouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
@@ -1059,12 +1131,24 @@ pub(crate) fn inspect_with_tracker(
                 continue;
             }
             let deferred_before = scan.directories_deferred();
-            // The identity before the walk and after it must agree, so the measure belongs to one directory.
-            let identity_before = recorded_identity(&mut scan, &path);
-            let examined = examine_store(&path, environment.home.as_deref());
-            if let Err(err) = &examined {
-                scan.record_error(&path, err);
-            }
+            // A plan binds the store and its first marker, as npm's `_cacache`, so each must be the directory that
+            // the walk measured.
+            let marker_path = spec.markers.first().map(|marker| path.join(marker));
+            let (walked, identities) =
+                walk_across_identities(&mut scan, &path, marker_path.as_deref(), |scan| {
+                    let examined = examine_store(&path, environment.home.as_deref());
+                    if let Err(err) = &examined {
+                        scan.record_error(&path, err);
+                    }
+                    let present = matches!(examined, Ok(true));
+                    let measure = if present {
+                        measure_whole(scan, &path)
+                    } else {
+                        Measure::default()
+                    };
+                    (examined, measure)
+                });
+            let (examined, measure) = walked;
             let present = matches!(examined, Ok(true));
             let status = if examined.is_err() {
                 StoreStatus::Unreadable
@@ -1084,11 +1168,6 @@ pub(crate) fn inspect_with_tracker(
             } else {
                 StoreStatus::Present
             };
-            let measure = if present {
-                measure_whole(&mut scan, &path)
-            } else {
-                Measure::default()
-            };
             let store_complete =
                 !scan.is_stopped() && deferred_before == scan.directories_deferred();
             if store_complete {
@@ -1098,24 +1177,11 @@ pub(crate) fn inspect_with_tracker(
                 scan.discard_dedup();
                 remaining_stores = true;
             }
-            let identity_after = recorded_identity(&mut scan, &path);
-            let identity = if present && identity_before == identity_after {
-                identity_after
-            } else {
-                if present {
-                    scan.record_error(
-                        &path,
-                        &io::Error::other(
-                            "another directory took the store's place during its walk",
-                        ),
-                    );
-                }
-                None
+            let identity = settled_identity(&mut scan, &path, present, identities.store);
+            let marker_identity = match &marker_path {
+                Some(marker) => settled_identity(&mut scan, marker, present, identities.marker),
+                None => None,
             };
-            let marker_identity = spec
-                .markers
-                .first()
-                .and_then(|marker| recorded_identity(&mut scan, &path.join(marker)));
             found.stores.push(Store {
                 id: spec.id.to_owned(),
                 class: spec.class,
@@ -1610,7 +1676,11 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Budget, Environment, Part, Workspace, inspect_from};
+    use super::{
+        Across, Budget, Environment, Part, Workspace, directory_identity, inspect_from,
+        settled_identity, walk_across_identities,
+    };
+    use crate::scan::SharedScan;
 
     #[test]
     fn a_cancelled_scan_reports_each_workspace_that_it_skips() {
@@ -1638,5 +1708,70 @@ mod tests {
         assert_eq!(scan.workspaces.len(), 2);
         assert!(scan.workspaces.iter().all(|workspace| !workspace.measured));
         assert_eq!(reported, scan.workspaces);
+    }
+
+    /// A store whose marker, as npm's `_cacache`, another directory replaces
+    /// during the walk binds no marker, so a plan cannot bind a directory that
+    /// the walk did not measure.
+    #[test]
+    fn a_marker_replaced_during_the_walk_binds_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = temp.path().join("npm");
+        let marker = store.join("_cacache");
+        fs::create_dir_all(&marker).unwrap();
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| {
+            fs::rename(&marker, store.join("_cacache.measured")).unwrap();
+            fs::create_dir(&marker).unwrap();
+        });
+        let store_identity = directory_identity(&store).unwrap();
+        assert_eq!(identities.store, Across::Held(store_identity));
+        assert_eq!(identities.marker, Across::Replaced);
+        assert_eq!(
+            settled_identity(&mut scan, &marker, true, identities.marker),
+            None
+        );
+        assert!(scan.errors().iter().any(|error| error.path == marker));
+    }
+
+    /// A store that another directory replaces during its walk binds nothing.
+    #[test]
+    fn a_store_replaced_during_the_walk_binds_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = temp.path().join("npm");
+        let marker = store.join("_cacache");
+        fs::create_dir_all(&marker).unwrap();
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| {
+            fs::rename(&store, temp.path().join("npm.measured")).unwrap();
+            fs::create_dir_all(&marker).unwrap();
+        });
+        assert_eq!(identities.store, Across::Replaced);
+        assert_eq!(identities.marker, Across::Replaced);
+        assert_eq!(
+            settled_identity(&mut scan, &store, true, identities.store),
+            None
+        );
+        assert!(scan.errors().iter().any(|error| error.path == store));
+    }
+
+    /// A store and marker that stand through the walk bind the directories
+    /// that the walk measured.
+    #[test]
+    fn a_store_that_stands_through_the_walk_binds_its_marker() {
+        let temp = TempDir::new().unwrap();
+        let store = temp.path().join("npm");
+        let marker = store.join("_cacache");
+        fs::create_dir_all(&marker).unwrap();
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| ());
+        let marker_identity = directory_identity(&marker).unwrap();
+        assert!(marker_identity.is_some());
+        assert_eq!(identities.marker, Across::Held(marker_identity));
+        assert_eq!(
+            settled_identity(&mut scan, &marker, true, identities.marker),
+            marker_identity
+        );
+        assert!(scan.errors().is_empty());
     }
 }

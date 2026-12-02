@@ -1856,17 +1856,19 @@ fn a_short_search_path_selects_as_an_interactive_one_does() {
     let shims = home.join(".local/share/mise/shims");
     fs::create_dir_all(&shims).unwrap();
     std::os::unix::fs::symlink(mise.root().join("bin/mise"), shims.join("pnpm")).unwrap();
+    // Each run keeps the search path that its resolution found: the path itself, with the known places where the
+    // program stood beyond it.
     let resolve = |path: PathBuf| {
         let environment = Environment {
             home: Some(home.clone()),
-            variables: [("PATH".to_owned(), path.into())].into(),
+            variables: [("PATH".to_owned(), path.clone().into())].into(),
         };
         let found = Programs::resolved(&environment).programs;
         let programs = Programs {
             pnpm: found.pnpm,
             mise: mise.root().join("bin/mise"),
             node: stubs.programs().node,
-            search: Some(mise.root().join("ambient")),
+            search: Some(found.search.unwrap_or(path)),
             ..stubs.programs()
         };
         bound_program(&mise.plan_pnpm(&programs), "pnpm.store")

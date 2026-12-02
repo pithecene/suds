@@ -104,10 +104,11 @@ steps:
 
    The notes' References section links each pull request to its page,
    followed by what the change does, as in
-   `[#12](https://github.com/pithecene/suds/pull/12): trim the npm cache`.
-   The author takes each reference from `git log vW.X.Y..main`, where
-   `vW.X.Y` is the previous release, so each one names a commit that the
-   tag holds.
+   `[#174](https://github.com/pithecene/suds/pull/174): trim the Conan, uv, pip, and npm caches`.
+   The author runs `git fetch origin --tags` and takes each reference from
+   `git log vW.X.Y..origin/main`, where `vW.X.Y` is the previous release.
+   Bosun tags the head of `origin/main`, so each reference names a commit
+   that the tag holds.
 3. The tag starts the release workflow. Its release check runs the release
    gate on the changelog and on the tag's notes, and confirms that
    `Cargo.toml` states the tag's version. `task check` runs at the tag on
@@ -119,6 +120,12 @@ steps:
    `Immutable tags` refuses an update of an existing tag in place. It allows
    deletion, so a person may delete a malformed tag and create the name
    again, and the workflow then compares whichever object the name holds.
+
+A published release keeps its tag, so a correction of its notes goes into
+`release-notes/vX.Y.Z.md`, and a person then sets the release's body on
+GitHub to that file. A correction may change the References section alone.
+The `Verify Published` workflow compares the body with the correction where
+one exists, and with the tag's notes otherwise.
 
 A run from a tag uses the workflow that the tag's commit holds. When that
 commit holds these checks and GitHub lost the tag's run, run

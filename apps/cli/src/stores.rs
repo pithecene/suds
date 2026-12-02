@@ -161,15 +161,16 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
         return Ok(());
     }
     let size = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), format_bytes);
-    // Two stores can share an identifier, as two virtual machines do, so a repeated one carries its directory.
+    // Two stores can share an identifier, as two virtual machines do, so a repeated one carries its directory, in a
+    // form that tells apart any two native names.
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for store in stores {
+        *counts.entry(store.store.as_str()).or_default() += 1;
+    }
     let label = |store: &StoreOutcome| {
-        let repeated = stores
-            .iter()
-            .filter(|other| other.store == store.store)
-            .count()
-            > 1;
+        let repeated = counts.get(store.store.as_str()).copied().unwrap_or(0) > 1;
         match (&store.path, repeated) {
-            (Some(path), true) => format!("{} ({})", store.store, escape(&path.display())),
+            (Some(path), true) => format!("{} ({:?})", store.store, path.as_path()),
             _ => store.store.clone(),
         }
     };

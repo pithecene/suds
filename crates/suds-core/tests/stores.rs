@@ -946,3 +946,29 @@ fn a_forwarded_shim_refusal_reads_as_a_failed_run() {
     let report = trim_through_shim(&stubs, "node");
     assert_eq!(outcome(&report, "conan.cache").state, TrimState::Failed);
 }
+
+/// A ranking names the entry that it could not read, and only that entry, with the count of such entries.
+#[test]
+fn a_ranking_names_the_entry_that_it_could_not_read() {
+    use std::os::unix::fs::MetadataExt;
+    let stubs = Stubs::new();
+    let root = TempDir::new().unwrap();
+    let store_dir = root.path().join("uv-cache");
+    let locked = store_dir.join("a").join("private");
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir_all(store_dir.join("b")).unwrap();
+    fs::write(store_dir.join("b").join("wheel"), "b").unwrap();
+    // The superuser reads every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&locked).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = untrimmed(&stubs, &store_dir);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.largest_complete, Some(false));
+    assert_eq!(uv.ranking_error_count, 1);
+    assert_eq!(uv.ranking_errors.len(), 1, "{:?}", uv.ranking_errors);
+    let named = uv.ranking_errors[0].contains(&*locked.to_string_lossy());
+    assert!(named, "{:?}", uv.ranking_errors);
+}

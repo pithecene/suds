@@ -1065,6 +1065,9 @@ pub struct StoreOutcome {
     /// its gaps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ranking_errors: Vec<String>,
+    /// The number of entries that the ranking could not read, of which `ranking_errors` names the first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ranking_error_count: u64,
 }
 
 /// One entry at a store's top level and its allocated bytes.
@@ -1271,24 +1274,33 @@ fn store_outcome(
         (Some(latest), Some(budget)) if latest > budget => Some(latest - budget),
         _ => None,
     };
-    let (largest, largest_complete, unranked, ranking_errors) = match (&entry.path, deficit_bytes) {
-        (Some(path), Some(_)) => {
-            let (largest, complete, errors) = largest_entries(path.as_path(), tracker);
-            // A ranking that read no entry states the first reason that it could not.
-            let unranked = largest
-                .is_empty()
-                .then(|| errors.first().cloned())
-                .flatten();
-            (largest, Some(complete), unranked, errors)
-        }
-        (None, Some(_)) => (
-            Vec::new(),
-            None,
-            Some("Suds ranks no entry of the container engine's stores".to_owned()),
-            Vec::new(),
-        ),
-        _ => (Vec::new(), None, None, Vec::new()),
-    };
+    let (largest, largest_complete, unranked, ranking_errors, ranking_error_count) =
+        match (&entry.path, deficit_bytes) {
+            (Some(path), Some(_)) => {
+                let ranking = largest_entries(path.as_path(), tracker);
+                // A ranking that measured no entry states the first reason that it could not.
+                let unranked = ranking
+                    .largest
+                    .is_empty()
+                    .then(|| ranking.notes.first().cloned())
+                    .flatten();
+                (
+                    ranking.largest,
+                    Some(ranking.complete),
+                    unranked,
+                    ranking.notes,
+                    ranking.error_count,
+                )
+            }
+            (None, Some(_)) => (
+                Vec::new(),
+                None,
+                Some("Suds ranks no entry of the container engine's stores".to_owned()),
+                Vec::new(),
+                0,
+            ),
+            _ => (Vec::new(), None, None, Vec::new(), 0),
+        };
     StoreOutcome {
         store: entry.id.clone(),
         path: entry.path.clone(),
@@ -1302,72 +1314,126 @@ fn store_outcome(
         largest_complete,
         unranked,
         ranking_errors,
+        ranking_error_count,
+    }
+}
+
+/// What a ranking of a store's top-level entries read.
+struct Ranking {
+    largest: Vec<Contributor>,
+    /// Whether the ranking read each entry whole.
+    complete: bool,
+    /// The number of entries that the ranking could not read.
+    error_count: u64,
+    /// The first reasons for the ranking's gaps, at most [`LARGEST_ENTRIES`] of them.
+    notes: Vec<String>,
+}
+
+impl Ranking {
+    /// Records an entry that the ranking could not read.
+    fn failure(&mut self, reason: String) {
+        self.error_count = self.error_count.saturating_add(1);
+        self.gap(reason);
+    }
+
+    /// Records why the ranking stands incomplete.
+    fn gap(&mut self, reason: String) {
+        self.complete = false;
+        if self.notes.len() < LARGEST_ENTRIES {
+            self.notes.push(reason);
+        }
     }
 }
 
 /// Ranks the top-level entries of the store at `path` by allocated bytes, keeps at most [`LARGEST_ENTRIES`], and
 /// states whether Suds read each entry. The walk follows no link and counts against `tracker`, so a run's budget
 /// bounds it. One walk counts each file once, so a file that two entries share by a link or a clone counts toward
-/// the first of them by name.
-fn largest_entries(
-    path: &Path,
-    tracker: &Arc<BudgetTracker>,
-) -> (Vec<Contributor>, bool, Vec<String>) {
-    let mut errors = Vec::new();
+/// the first of them by name. An entry that the walk did not finish stays out of the ranking.
+fn largest_entries(path: &Path, tracker: &Arc<BudgetTracker>) -> Ranking {
+    let mut ranking = Ranking {
+        largest: Vec::new(),
+        complete: true,
+        error_count: 0,
+        notes: Vec::new(),
+    };
     let children = match std::fs::read_dir(path) {
         Ok(children) => children,
         Err(err) => {
-            errors.push(format!("Suds could not list {}: {err}", path.display()));
-            return (Vec::new(), false, errors);
+            ranking.failure(format!("Suds could not list {}: {err}", path.display()));
+            return ranking;
         }
     };
-    let mut complete = true;
     let mut names = Vec::new();
     for child in children {
         match child {
             Ok(child) => names.push(child.path()),
-            Err(err) => {
-                complete = false;
-                errors.push(format!(
-                    "Suds could not list an entry of {}: {err}",
-                    path.display()
-                ));
-            }
+            Err(err) => ranking.failure(format!(
+                "Suds could not list an entry of {}: {err}",
+                path.display()
+            )),
         }
     }
     names.sort();
     let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
-    let mut ranked = Vec::new();
     for child in names {
-        let (measure, survey, _) = development::survey_tree_with(&child, &mut scan, &mut |_, _| {});
-        if !survey.is_clear() {
-            complete = false;
-            errors.push(format!(
-                "Suds could not read {} entries beneath {}, and {} mount points lie beneath it",
-                survey.error_count,
-                child.display(),
-                survey.skipped_mount_count
-            ));
-        }
         if scan.is_stopped() {
-            complete = false;
-            errors.push(format!(
-                "the run's budget stopped the ranking at {}",
+            ranking.gap(format!(
+                "the run's budget stopped the ranking before {}",
+                child.display()
+            ));
+            break;
+        }
+        // The scan's counters cover the whole walk, so each entry's errors are their change across its walk.
+        let errors_before = scan.error_count();
+        let sampled_before = scan.errors().len();
+        let mounts_before = scan.skipped_mount_count();
+        let (measure, _, _) = development::survey_tree_with(&child, &mut scan, &mut |_, _| {});
+        if scan.is_stopped() {
+            ranking.gap(format!(
+                "the run's budget stopped the ranking within {}",
+                child.display()
+            ));
+            break;
+        }
+        let new_errors = scan.error_count().saturating_sub(errors_before);
+        let sampled: Vec<String> = scan.errors()[sampled_before..]
+            .iter()
+            .map(|error| {
+                format!(
+                    "Suds could not read {}: {}",
+                    error.path.display(),
+                    error.message
+                )
+            })
+            .collect();
+        let unsampled = new_errors.saturating_sub(sampled.len() as u64);
+        for reason in sampled {
+            ranking.failure(reason);
+        }
+        if unsampled > 0 {
+            ranking.error_count = ranking.error_count.saturating_add(unsampled);
+            ranking.gap(format!(
+                "Suds could not read {unsampled} further entries beneath {}",
                 child.display()
             ));
         }
-        ranked.push(Contributor {
+        let new_mounts = scan.skipped_mount_count().saturating_sub(mounts_before);
+        if new_mounts > 0 {
+            ranking.gap(format!(
+                "{new_mounts} mount points lie beneath {}, and Suds measured nothing behind them",
+                child.display()
+            ));
+        }
+        ranking.largest.push(Contributor {
             path: NativePath::new(child),
             allocated_bytes: measure.allocated_bytes,
         });
-        if scan.is_stopped() {
-            break;
-        }
     }
-    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.allocated_bytes));
-    ranked.truncate(LARGEST_ENTRIES);
-    errors.truncate(LARGEST_ENTRIES);
-    (ranked, complete, errors)
+    ranking
+        .largest
+        .sort_by_key(|entry| std::cmp::Reverse(entry.allocated_bytes));
+    ranking.largest.truncate(LARGEST_ENTRIES);
+    ranking
 }
 
 /// A store's size after its trim: a directory's allocated bytes, or the
@@ -1476,4 +1542,9 @@ mod tests {
             ]
         );
     }
+}
+
+/// Whether a count is zero, so a report leaves out a count of nothing.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }

@@ -1305,8 +1305,15 @@ fn a_bounded_slice_writes_each_measured_store_to_the_cursor() {
             continue;
         };
         assert_eq!(measure.path.as_path(), npm);
-        assert!(measure.allocated_bytes > 0);
-        assert!(!measure.measured_at.is_empty());
+        // An inspection of its own measures the store again, and the slice's clock dates the measure.
+        let inspected = development::inspect(&[], &fixture.environment);
+        let store = inspected
+            .stores
+            .iter()
+            .find(|store| store.id == "npm.cache")
+            .unwrap();
+        assert_eq!(measure.allocated_bytes, store.measure.allocated_bytes);
+        assert_eq!(measure.measured_at, suds_core::timestamp::format_utc(LATER));
         return;
     }
     panic!("no cap of entries up to 512 left a cursor with the store's measure");

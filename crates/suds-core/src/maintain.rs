@@ -100,6 +100,17 @@ impl MaintenanceReport {
             || self.error_count > 0
             || self.failed_removals() > 0
             || self.failed_trims() > 0
+            || self.ranking_errors() > 0
+    }
+
+    /// The entries that the rankings of the stores could not read. Such an entry is a traversal error of the run,
+    /// although its store's trim succeeded.
+    fn ranking_errors(&self) -> u64 {
+        self.stores
+            .iter()
+            .flat_map(|stores| &stores.stores)
+            .map(|store| store.ranking_error_count)
+            .sum()
     }
 
     fn failed_removals(&self) -> usize {
@@ -545,6 +556,7 @@ fn unscheduled_outcomes(
                 largest: Vec::new(),
                 largest_complete: None,
                 ranking_errors: Vec::new(),
+                ranking_error_count: 0,
             }
         })
         .collect()

@@ -30,7 +30,7 @@ for it.
 
 ## Tasks
 
-- [ ] **kept-reasons**: Every reason that keeps a candidate (SL-08)
+- [x] **kept-reasons**: Every reason that keeps a candidate (SL-08)
   - Outcome: A plan of `suds reclaim` names each reason that keeps a candidate, not only the first, so a person sees which build state only a claim keeps.
   - Scope: The planner's report and its JSON. A kept candidate still records its first reason in `kept`, and a new list names every reason that holds. No rule of removal changes.
   - Acceptance: Tests cover a candidate that a claim alone keeps, one that a claim and a running process both keep, and one that a claim and recent changes both keep. Each lists exactly the reasons that hold.

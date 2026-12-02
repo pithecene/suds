@@ -117,7 +117,8 @@ fn read_engine(
 fn plan_row(entry: &Entry) -> Vec<String> {
     let (decision, detail) = match &entry.decision {
         Decision::Within => ("within", String::new()),
-        Decision::Trim { trim } => ("trim", trim.display()),
+        // A person sees what the trim removes, such as the one layout of a pnpm store, beside its command.
+        Decision::Trim { trim } => ("trim", format!("{}: {}", trim.removes, trim.display())),
         Decision::Evict { eviction } => ("evict", eviction.display()),
         Decision::Audit { reason } => ("audit", reason.clone()),
         Decision::Keep { reason } => ("keep", reason.clone()),

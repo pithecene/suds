@@ -294,6 +294,62 @@ pub struct Trim {
     /// The JavaScript entry point that the bound Node runs, where the program runs on Node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<NativePath>,
+    /// The store's directory and its layout's, as the plan measured and the selection's question named them. The
+    /// trim refuses to run once one of them no longer exists or another directory stands in its place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<BoundDirectory>,
+    /// The layout that the program named under the store's configuration, which the run asks for again before the
+    /// program acts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<NativePath>,
+}
+
+/// A directory that a plan bound by its path and its identity, or by its absence where no directory stood there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundDirectory {
+    pub path: NativePath,
+    /// The directory's device and inode, or none where the path named nothing.
+    pub identity: Option<(u64, u64)>,
+}
+
+impl BoundDirectory {
+    fn bind(path: &Path) -> Result<BoundDirectory, String> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Some((metadata.dev(), metadata.ino())),
+            Ok(_) => return Err(format!("{} is no directory", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("could not read {}: {err}", path.display())),
+        };
+        Ok(BoundDirectory {
+            path: NativePath::new(path.to_path_buf()),
+            identity,
+        })
+    }
+
+    /// The reason a run must not act on the directory: it no longer exists, another directory stands at its path, or
+    /// a directory stands where none stood.
+    fn refusal(&self) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.path.display();
+        let now = match fs::symlink_metadata(self.path.as_path()) {
+            Ok(metadata) if metadata.is_dir() => Some((metadata.dev(), metadata.ino())),
+            Ok(_) => return Some(format!("{path} is no longer a directory")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Some(format!("could not read {path}: {err}")),
+        };
+        match (self.identity, now) {
+            (Some(planned), Some(now)) if planned == now => None,
+            (None, None) => None,
+            (Some(_), None) => Some(format!("{path}, which the plan measured, no longer exists")),
+            (None, Some(_)) => Some(format!(
+                "a directory stands at {path} where the plan found none"
+            )),
+            (Some(_), Some(_)) => Some(format!(
+                "another directory stands at {path} since the plan measured it"
+            )),
+        }
+    }
 }
 
 impl Trim {
@@ -306,6 +362,8 @@ impl Trim {
             unlinked: Vec::new(),
             bound: Vec::new(),
             entry: None,
+            directories: Vec::new(),
+            layout: None,
         }
     }
 
@@ -376,7 +434,8 @@ impl Trim {
                 }
             }
         }
-        None
+        // The store and its layout must be the directories that the plan measured.
+        self.directories.iter().find_map(BoundDirectory::refusal)
     }
 
     /// The command as a person would type it, for display alone.
@@ -407,22 +466,75 @@ impl Trim {
     /// selection's question, with the bound entry point first where the program is Node. None where the plan bound
     /// no program. The command names Node by its path, so no search for `node` chooses the runtime.
     fn command(&self) -> Option<Command> {
-        let program = self.bound.first()?;
-        let mut command = Command::new(program.lookup.as_path());
-        if let Some(entry) = &self.entry {
-            command.arg(entry.as_path());
-        }
-        for argument in &self.arguments {
-            match argument {
-                Argument::Word(text) => command.arg(text),
-                Argument::Path(path) => command.arg(path.as_path()),
-            };
-        }
+        let mut command = Command::new(self.bound.first()?.lookup.as_path());
+        command.args(self.arguments_of(&self.arguments));
         for (name, path) in &self.environment {
             command.env(name, path.as_path());
         }
         command.current_dir("/");
         Some(command)
+    }
+
+    /// The words that the bound program receives for `arguments`: the entry point first where the program is Node.
+    fn arguments_of(&self, arguments: &[Argument]) -> Vec<OsString> {
+        let entry = self
+            .entry
+            .iter()
+            .map(|entry| entry.as_path().as_os_str().to_os_string());
+        let words = arguments.iter().map(|argument| match argument {
+            Argument::Word(text) => OsString::from(text),
+            Argument::Path(path) => path.as_path().as_os_str().to_os_string(),
+        });
+        entry.chain(words).collect()
+    }
+
+    /// The reason a run must not act, where the program now names another layout of the store than the plan bound,
+    /// as after a change of its configuration. The question reads state and changes none.
+    fn layout_refusal(&self) -> Option<String> {
+        let layout = self.layout.as_ref()?;
+        let program = self.bound.first()?;
+        let store = layout.as_path().parent()?;
+        let question = [
+            word("store"),
+            word("path"),
+            word("--store-dir"),
+            native(store),
+        ];
+        let runner = HelperRunner::new(HelperPolicy::default());
+        let output = runner.run(HelperSpec {
+            operation: "layout check".to_owned(),
+            program: program.lookup.as_path().to_path_buf(),
+            args: self.arguments_of(&question),
+            current_dir: Some(PathBuf::from("/")),
+            env_set: self
+                .environment
+                .iter()
+                .map(|(name, path)| (OsString::from(name), path.as_path().as_os_str().to_owned()))
+                .collect(),
+            env_remove: Vec::new(),
+            stdin: None,
+        });
+        let answer = match output {
+            Ok(output) if output.status.success() => answered_path(&output.stdout),
+            Ok(output) => {
+                return Some(format!(
+                    "the program could not name its layout again: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(err) => {
+                return Some(format!(
+                    "the program could not name its layout again: {err}"
+                ));
+            }
+        };
+        (answer != layout.as_path()).then(|| {
+            format!(
+                "the program now names the layout {}, not {} that the plan bound",
+                answer.display(),
+                layout.display()
+            )
+        })
     }
 
     /// Whether the shim of mise refused to start this trim's own program. Its message names the program, so a
@@ -440,7 +552,7 @@ impl Trim {
     fn run(&self) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
-        if let Some(reason) = self.refusal() {
+        if let Some(reason) = self.refusal().or_else(|| self.layout_refusal()) {
             return Err(TrimFailure::Refused(reason));
         }
         // The run starts the bound program, which the check above found unchanged, and a plan that bound no program
@@ -992,15 +1104,25 @@ const NATIVE_MAGIC: [[u8; 4]; 6] = [
 
 /// Whether the file at `path` is a native program, which carries its own runtime. Suds reads the four bytes that
 /// name the file's format, and only while a person's `suds stores` selects its programs.
-fn native_program(path: &Path) -> Result<bool, String> {
+fn native_program(bound: &Executable) -> Result<bool, String> {
+    use rustix::fs::{Mode, OFlags};
     use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let path = bound.path.as_path();
     let failed = |err: std::io::Error| format!("could not read {}: {err}", path.display());
-    // A special file such as a pipe could hold the opening open, so Suds reads a regular file alone.
-    let regular = fs::symlink_metadata(path).map_err(failed)?.is_file();
-    if !regular {
-        return Ok(false);
+    // The opening neither waits on a pipe nor follows a link that replaced the file, and the opened file must be the
+    // bound one before Suds reads it.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = rustix::fs::open(path, flags, Mode::empty()).map_err(|err| failed(err.into()))?;
+    let mut file = fs::File::from(opened);
+    let metadata = file.metadata().map_err(failed)?;
+    let same = metadata.dev() == bound.device && metadata.ino() == bound.inode;
+    if !metadata.is_file() || !same {
+        return Err(format!(
+            "{} is no longer the file that the selection bound",
+            path.display()
+        ));
     }
-    let mut file = fs::File::open(path).map_err(failed)?;
     let mut magic = [0u8; 4];
     match file.read_exact(&mut magic) {
         Ok(()) => Ok(NATIVE_MAGIC.contains(&magic)),
@@ -1041,13 +1163,17 @@ enum Launch {
 /// starting it binds no program. Suds resolves only mise's dispatchers, through mise's listing, and refuses Volta's
 /// and asdf's.
 fn dispatcher(path: &Path) -> Option<String> {
-    let parts: Vec<&OsStr> = path.iter().collect();
-    let beneath = |first: &str, second: &str| {
-        parts
-            .windows(2)
-            .any(|pair| pair[0] == OsStr::new(first) && pair[1] == OsStr::new(second))
-    };
     let resolved = fs::canonicalize(path).ok();
+    // A link may lead to a dispatcher, so both the path and the file that it names count.
+    let beneath = |first: &str, second: &str| {
+        let within = |checked: &Path| {
+            let parts: Vec<&OsStr> = checked.iter().collect();
+            parts
+                .windows(2)
+                .any(|pair| pair[0] == OsStr::new(first) && pair[1] == OsStr::new(second))
+        };
+        within(path) || resolved.as_deref().is_some_and(within)
+    };
     let named = |name: &str| {
         resolved
             .as_ref()
@@ -1077,19 +1203,27 @@ fn launch_of(candidate: &Path, name: &str) -> Result<(Launch, Executable), Strin
         return Err(reason);
     }
     let bound = Executable::bind(candidate)?;
-    let file = bound.path.as_path().to_path_buf();
-    let javascript = file
+    // A proxy of Corepack may download its program, so the file that the plan binds must be none.
+    if installed::corepack_proxy(bound.path.as_path(), name)? {
+        return Err(format!(
+            "{} is a proxy of Corepack, which may download its program",
+            candidate.display()
+        ));
+    }
+    let javascript = bound
+        .path
+        .as_path()
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| matches!(extension, "js" | "cjs" | "mjs"));
     let launch = if javascript {
         Launch::Entry {
-            entry: file.clone(),
+            entry: candidate.to_path_buf(),
             node: beside_node(candidate)?,
         }
     } else if let Some(distribution) = npm_of_distribution(candidate, name)? {
         distribution
-    } else if name == "pnpm" && native_program(&file)? {
+    } else if name == "pnpm" && native_program(&bound)? {
         Launch::Native
     } else {
         return Err(format!(
@@ -1132,8 +1266,6 @@ fn npm_of_distribution(candidate: &Path, name: &str) -> Result<Option<Launch>, S
     if !file_stands(&entry)? {
         return Ok(None);
     }
-    let entry = fs::canonicalize(&entry)
-        .map_err(|err| format!("could not resolve {}: {err}", entry.display()))?;
     Ok(Some(Launch::Entry {
         entry,
         node: Some(node),
@@ -1223,6 +1355,10 @@ impl ProgramSelection {
         serves: &mut dyn FnMut(&mut Self, &Path) -> Result<T, String>,
     ) -> Result<(PathBuf, T), String> {
         let Some(target) = self.shim_target(found) else {
+            // A dispatcher of another version manager chooses its program at each run, whichever route found it.
+            if let Some(reason) = dispatcher(found) {
+                return Err(reason);
+            }
             // A proxy of Corepack may download its program, whichever route found it.
             let name = found.file_name().and_then(OsStr::to_str).unwrap_or("");
             if installed::corepack_proxy(found, name)? {
@@ -1274,9 +1410,15 @@ impl ProgramSelection {
             installed::UNAVAILABLE,
             program.display()
         );
+        // A program named by its path is an explicit selection, so no installation of mise stands in for it.
+        let bare = !program.is_absolute() && program.components().count() == 1;
+        if !bare {
+            return Err(missing);
+        }
         let mise = match &self.mise {
             Ok(Some(mise)) => mise.clone(),
-            _ => return Err(missing),
+            Ok(None) => return Err(missing),
+            Err(reason) => return Err(reason.clone()),
         };
         let Some(name) = program.file_name().and_then(OsStr::to_str) else {
             return Err(missing);
@@ -1464,6 +1606,12 @@ fn serves_layout(
             let answer = answered_path(&ask(runner, program, &arguments, variables)?);
             layout_within(store, &answer).map(Some)
         }
+        // The program npm must start under the Node that runs it, so a release that needs a newer Node never reaches
+        // the trim.
+        ("npm.cache", _) => {
+            ask(runner, program, &[OsStr::new("--version")], variables)?;
+            Ok(None)
+        }
         // The store's database beneath `p` proves Conan 2's layout, which Conan 1 does not read.
         ("conan.cache", _) => {
             let answer = ask(runner, program, &[OsStr::new("--version")], variables)?;
@@ -1506,6 +1654,14 @@ fn other_layouts(store: &Path, layout: &Path) -> Result<Vec<String>, String> {
         let Some(text) = name.to_str() else {
             continue;
         };
+        // A layout is a directory of the store itself, and the entry's own type follows no link.
+        let directory = entry
+            .file_type()
+            .map_err(|err| format!("could not read {}: {err}", entry.path().display()))?
+            .is_dir();
+        if !directory {
+            continue;
+        }
         let versioned = text
             .strip_prefix('v')
             .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
@@ -1597,33 +1753,29 @@ fn bind_trim(
                 }
                 Launch::Entry { entry, node } => (entry, node),
             };
+            // The Node beside the program, or else the Node that the whole selection finds, mise's listing included.
             let node = match beside {
                 Some(beside) => selection.candidate(&beside, &mut |_, _| Ok(()))?.0,
-                None => {
-                    if locate(&programs.node, &inherited)?.is_none() {
-                        return Err(format!(
-                            "{}: no node stands to run it",
-                            installed::UNAVAILABLE
-                        ));
-                    }
-                    selection.program(&programs.node, &mut |_, _| Ok(()))?.0
-                }
+                None => selection.program(&programs.node, &mut |_, _| Ok(()))?.0,
             };
             // A dispatcher of another version manager chooses its Node at each run, so it binds no runtime.
             if let Some(reason) = dispatcher(&node) {
                 return Err(reason);
             }
-            // The plan binds Node and the exact entry file, which Node receives by its resolved path.
-            let bound_entry = if entry == program.path.as_path() {
-                program
+            // The plan binds Node, the entry point by the path that found it, and the launcher where it is another
+            // file. Node receives the entry's exact resolved file.
+            let mut bound = vec![Executable::bind(&node)?];
+            if entry == program.lookup.as_path() {
+                bound.push(program);
             } else {
-                Executable::bind(&entry)?
-            };
-            let bound = vec![Executable::bind(&node)?, bound_entry];
+                bound.push(Executable::bind(&entry)?);
+                bound.push(program);
+            }
+            let exact = bound[1].path.as_path().to_path_buf();
             let search = search_with(node.parent(), &inherited)?;
             let invocation = Invocation {
                 program: &node,
-                entry: Some(&entry),
+                entry: Some(&exact),
             };
             ask_bound(selection, trim, id, store, &invocation, bound, Some(search))
         };
@@ -1666,9 +1818,14 @@ fn bind_trim(
     }
     // The run checks the store and its layout's directory again, so a link swapped in after the plan carries no
     // removal outside the store.
+    if let Some(store) = store {
+        trim.directories.push(BoundDirectory::bind(store)?);
+    }
     if let (Some(store), Some(layout)) = (store, served.layout) {
         trim.unlinked.push(NativePath::new(store.to_path_buf()));
-        trim.unlinked.push(NativePath::new(layout));
+        trim.unlinked.push(NativePath::new(layout.clone()));
+        trim.directories.push(BoundDirectory::bind(&layout)?);
+        trim.layout = Some(NativePath::new(layout));
     }
     trim.entry = served.entry.map(NativePath::new);
     trim.bound = served.bound;

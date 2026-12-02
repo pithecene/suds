@@ -1374,12 +1374,7 @@ fn a_proxy_of_corepack_serves_no_store() {
 /// An installation that disappears after the plan refuses the trim, and no program runs.
 #[test]
 fn an_installation_that_disappears_refuses_the_trim() {
-    let stubs = Stubs::new();
-    let mise = FakeMise::new();
-    fs::create_dir(mise.root().join("store/v11")).unwrap();
-    let installation = mise.pnpm("12.15.0", "v11");
-    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
-    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    let (stubs, mise, installation, plan) = one_pnpm_plan();
     fs::remove_dir_all(&installation).unwrap();
     let pnpm = mise.apply(&stubs, &plan, "journal");
     assert_eq!(pnpm.state, TrimState::Blocked);
@@ -1929,4 +1924,152 @@ fn a_store_reached_through_a_link_counts_once() {
         .collect();
     assert_eq!(npm.len(), 1);
     assert_ne!(npm[0].status, StoreStatus::Present);
+}
+
+/// A store directory that another directory replaced after the plan refuses the trim, so the trim never acts on a
+/// store that the plan did not measure.
+#[test]
+fn a_store_replaced_after_the_plan_refuses_the_trim() {
+    let (stubs, mise, _installation, plan) = one_pnpm_plan();
+    fs::rename(mise.root().join("store"), mise.root().join("store-aside")).unwrap();
+    fs::create_dir_all(mise.root().join("store/v11")).unwrap();
+    let pnpm = mise.apply(&stubs, &plan, "journal");
+    assert_eq!(pnpm.state, TrimState::Blocked);
+    assert!(
+        pnpm.reason
+            .as_deref()
+            .unwrap()
+            .contains("another directory"),
+        "{pnpm:?}"
+    );
+    assert!(!mise.log().contains("store prune"), "{}", mise.log());
+}
+
+/// A configuration that moves pnpm to another layout after the plan refuses the trim, so pnpm never acts on the
+/// layout that the plan said it would leave alone.
+#[test]
+fn a_layout_that_changes_after_the_plan_refuses_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v10")).unwrap();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let log = mise.root().join("log");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then read -r layout < \"{}\"; echo \"$4/$layout\"; exit 0; fi\necho \"pruned $*\" >> \"{}\"\n",
+        mise.root().join("rc").display(),
+        log.display()
+    );
+    let installation = mise.entry("pnpm", "12.15.0", "", "pnpm", &script);
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    fs::write(mise.root().join("rc"), "v11\n").unwrap();
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    fs::write(mise.root().join("rc"), "v10\n").unwrap();
+    let pnpm = mise.apply(&stubs, &plan, "journal");
+    assert_eq!(pnpm.state, TrimState::Blocked);
+    assert!(
+        pnpm.reason
+            .as_deref()
+            .unwrap()
+            .contains("now names the layout"),
+        "{pnpm:?}"
+    );
+    assert!(!mise.log().contains("pruned"), "{}", mise.log());
+}
+
+/// A Node that a link leads to a dispatcher of asdf chooses its runtime at each run, so the selection refuses it.
+#[test]
+fn a_node_linked_to_a_dispatcher_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let shims = mise.root().join("home/.asdf/shims");
+    fs::create_dir_all(&shims).unwrap();
+    program(
+        &shims.join("node"),
+        "#!/bin/sh\nexec /bin/sh \"$@\"\n",
+        "755",
+    );
+    let linked = mise.root().join("home/.local/bin/node");
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(shims.join("node"), &linked).unwrap();
+    let programs = Programs {
+        node: linked,
+        ..mise.programs(&stubs)
+    };
+    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    assert!(reason.contains("dispatcher of asdf"), "{reason}");
+}
+
+/// A program named by its path that no longer stands keeps its own refusal, and no installation of mise stands in.
+#[test]
+fn an_explicit_program_that_is_gone_gets_no_substitute() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let programs = Programs {
+        pnpm: mise.root().join("gone/bin/pnpm"),
+        ..mise.programs(&stubs)
+    };
+    let plan = mise.plan_pnpm(&programs);
+    assert!(matches!(
+        decision(&plan, "pnpm.store"),
+        Decision::Unavailable { .. }
+    ));
+    assert_eq!(mise.calls(), "");
+}
+
+/// An npm that cannot start under the Node that would run it fails its question in the plan, before any trim.
+#[test]
+fn an_npm_that_its_node_cannot_start_blocks_the_trim() {
+    let (_stubs, _mise, _node, programs) =
+        npm_distribution("#!/bin/sh\necho 'npm needs a newer Node' >&2\nexit 1\n");
+    let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
+    let reason = blocked_reason(&plan, "npm.cache");
+    assert!(reason.contains("npm needs a newer Node"), "{reason}");
+}
+
+/// npm's launcher in Node's distribution stays in the plan's binding, so its removal after the plan refuses the trim
+/// although npm's entry point runs in its place.
+#[test]
+fn a_distribution_launcher_removed_after_the_plan_refuses_the_trim() {
+    let (stubs, _mise, node, programs) = npm_distribution("#!/bin/sh\nexit 0\n");
+    let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
+    assert_eq!(trim_of_plan(&plan, "npm.cache").bound.len(), 3);
+    fs::remove_file(node.join("bin/npm")).unwrap();
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    assert_eq!(outcome(&report, "npm.cache").state, TrimState::Blocked);
+}
+
+/// A plan of a pnpm store that holds the layout `v11`, which the sole installed pnpm serves.
+fn one_pnpm_plan() -> (Stubs, FakeMise, PathBuf, StoresPlan) {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    (stubs, mise, installation, plan)
+}
+
+/// A distribution of Node whose npm runs `cli` as its entry point, with programs that reach npm through mise.
+fn npm_distribution(cli: &str) -> (Stubs, FakeMise, PathBuf, Programs) {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    let node = mise.root().join("installs/node/24.22.1");
+    mise.node(&node.join("bin/node"));
+    program(&node.join("bin/npm"), "#!/bin/sh\nexit 0\n", "755");
+    let entry = node.join("lib/node_modules/npm/bin/npm-cli.js");
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    program(&entry, cli, "755");
+    mise.list(&[listed("node", "24.22.1", &node, false)]);
+    let programs = Programs {
+        npm: mise.shim("npm"),
+        ..mise.programs(&stubs)
+    };
+    (stubs, mise, node, programs)
 }

@@ -478,30 +478,38 @@ pub fn select<T>(
         ));
     }
     let active: Vec<Installation> = found.iter().filter(|found| found.active).cloned().collect();
-    match active.as_slice() {
-        [] => {}
-        [selected] => {
-            return match serves(selected) {
-                Ok(carried) => Ok((selected.clone(), carried)),
-                Err(reason) => Err(format!(
-                    "{name} {}, which mise's global configuration names, cannot serve the store: {reason}",
-                    selected.version
-                )),
-            };
-        }
-        several => {
-            let names: Vec<String> = several
+    if !active.is_empty() {
+        // One configured installation may export the program in more than one place, so only distinct versions
+        // compete.
+        let mut versions: Vec<(String, String)> = active
+            .iter()
+            .map(|found| (found.tool.clone(), found.version.clone()))
+            .collect();
+        versions.sort();
+        versions.dedup();
+        if versions.len() > 1 {
+            let names: Vec<String> = versions
                 .iter()
-                .map(|found| format!("{} {}", found.tool, found.version))
+                .map(|(tool, version)| format!("{tool} {version}"))
                 .collect();
             return Err(format!(
                 "mise's global configuration names several installations of {name}: {}",
                 names.join(", ")
             ));
         }
+        let mut reasons = Vec::new();
+        for selected in &active {
+            match serves(selected) {
+                Ok(carried) => return Ok((selected.clone(), carried)),
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        return Err(format!(
+            "{name} {}, which mise's global configuration names, cannot serve the store: {}",
+            active[0].version,
+            reasons.join("; ")
+        ));
     }
-    // A version that stands but cannot serve blocks the trim, and only the absence of every version leaves the
-    // store without a tool.
     if found.is_empty() {
         if refusals.is_empty() {
             return Err(format!(
@@ -518,15 +526,25 @@ pub fn select<T>(
             .cmp(&Version::parse(&a.version))
             .then_with(|| a.program.cmp(&b.program))
     });
+    // Where every candidate lacks a tool that it needs, such as a Node, the store has no capable tool at all.
+    let mut every_unavailable = refusals.is_empty();
     for candidate in found {
         match serves(&candidate) {
             Ok(carried) => return Ok((candidate, carried)),
-            Err(reason) => refusals.push(format!("{name} {}: {reason}", candidate.version)),
+            Err(reason) => {
+                every_unavailable &= reason.starts_with(UNAVAILABLE);
+                refusals.push(format!("{name} {}: {reason}", candidate.version));
+            }
         }
     }
+    let reasons = refusals.join("; ");
+    if every_unavailable {
+        return Err(format!(
+            "{UNAVAILABLE}: no installed version of {name} has what it needs: {reasons}"
+        ));
+    }
     Err(format!(
-        "no installed version of {name} can serve the store: {}",
-        refusals.join("; ")
+        "no installed version of {name} can serve the store: {reasons}"
     ))
 }
 

@@ -559,7 +559,9 @@ fn settle_walk(
     identities: WalkIdentities,
 ) -> Settled {
     let identity = settled_identity(scan, path, present, identities.store);
+    // A marker that left with its whole store states no change of its own, since the store's states it.
     let marker_identity = match marker_path {
+        Some(_) if identities.store == Across::Replaced => None,
         Some(marker) => settled_identity(scan, marker, present, identities.marker),
         None => None,
     };
@@ -2446,20 +2448,47 @@ mod tests {
     }
 
     /// A store present for the first probe and gone for the walk and the second probe counts as one change, with
-    /// one error.
+    /// one error, although its marker left with it. A marker that another directory replaced on its own states its
+    /// own change.
     #[test]
     fn a_store_that_disappears_counts_one_change() {
         let fixture = substitution();
         let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
         let mut scan = SharedScan::default();
-        let ((), identities) =
-            walk_across_identities(&mut scan, &store, None, Some(&fixture.home), |_scan| {
+        let ((), identities) = walk_across_identities(
+            &mut scan,
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            |_scan| {
                 fs::rename(&store, fixture.home.join("a/npm.gone")).unwrap();
                 ((), WalkFound { present: false })
-            });
-        let settled = settle_walk(&mut scan, &store, None, false, identities);
+            },
+        );
+        let settled = settle_walk(&mut scan, &store, Some(&marker), false, identities);
         assert_eq!(settled.identity, None);
         assert!(settled.changed);
+        assert_eq!(scan.error_count(), 1, "{:?}", scan.errors());
+
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(
+            &mut scan,
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            |_scan| {
+                fs::rename(&marker, store.join("_cacache.moved")).unwrap();
+                fs::create_dir(&marker).unwrap();
+                ((), WalkFound { present: true })
+            },
+        );
+        let settled = settle_walk(&mut scan, &store, Some(&marker), true, identities);
+        assert!(settled.changed);
+        assert!(scan.errors().iter().any(|error| error.path == marker));
         assert_eq!(scan.error_count(), 1, "{:?}", scan.errors());
     }
 

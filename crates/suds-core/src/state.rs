@@ -260,7 +260,7 @@ pub struct MaintainCursor {
     pub store_measures: Vec<StoreMeasure>,
 }
 
-/// One store's measure in a slice of a maintenance pass.
+/// One store that a slice of a maintenance pass found, with its measure where the slice measured it whole.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreMeasure {
@@ -268,10 +268,14 @@ pub struct StoreMeasure {
     /// The store's directory, which names it beside another store of the same identifier. Its native form keeps a
     /// name that is no UTF-8.
     pub path: crate::organize::native::NativePath,
-    pub allocated_bytes: u64,
-    /// The store's budget when the slice measured it, so a later slice states the deficit that this slice measured.
+    /// The store's size, or none where the slice could not measure it whole.
+    pub allocated_bytes: Option<u64>,
+    /// Why the slice states no size, beside a store without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured_reason: Option<String>,
+    /// The store's budget when the slice found it, so a later slice states the deficit that this slice measured.
     pub budget_bytes: Option<u64>,
-    /// When the slice measured the store, in RFC 3339 form and UTC.
+    /// When the slice found the store, in RFC 3339 form and UTC.
     pub measured_at: String,
 }
 

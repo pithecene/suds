@@ -488,59 +488,42 @@ fn report_skipped_stores(
     settings: &Settings,
     now: i64,
 ) {
-    let current = slice_store_measures(&slice.measured, &budgets_of(settings), now);
-    let mut outcomes = unscheduled_outcomes(prior, current, reason);
-    outcomes.extend(unmeasured_outcomes(prior, &slice.unmeasured));
-    report.unscheduled_stores = outcomes;
+    let current = slice_store_measures(slice, &budgets_of(settings), now);
+    report.unscheduled_stores = unscheduled_outcomes(prior, current, reason);
     report.stores_skipped = Some(reason.to_owned());
 }
 
-/// The outcome of each store that this slice found but did not measure whole, and that no earlier slice measured.
-fn unmeasured_outcomes(
-    prior: &[state::StoreMeasure],
-    stores: &[&Store],
-) -> Vec<stores::StoreOutcome> {
-    let measured_before: HashSet<(String, NativePath)> = prior.iter().map(store_key).collect();
-    let mut outcomes = Vec::new();
-    for store in stores {
-        let path = NativePath::new(store.path.clone());
-        if measured_before.contains(&(store.id.clone(), path.clone())) {
-            continue;
-        }
+/// Each store that this slice found, at `now`, with the budget that applied. A store that the slice measured whole
+/// states its size, and another states why it has none.
+fn slice_store_measures(
+    slice: &SliceStores<'_>,
+    budgets: &Budgets,
+    now: i64,
+) -> Vec<state::StoreMeasure> {
+    let measured = slice
+        .measured
+        .iter()
+        .map(|store| (*store, Some(store.measure.allocated_bytes), None));
+    let unmeasured = slice.unmeasured.iter().map(|store| {
         let reason = if store.status == StoreStatus::Unreadable {
             "Suds could not examine the store"
         } else {
             "this slice did not measure the store whole"
         };
-        outcomes.push(stores::StoreOutcome {
-            store: store.id.clone(),
-            path: Some(path),
-            state: stores::TrimState::NotMeasured,
-            reason: Some(reason.to_owned()),
-            measured_bytes: None,
-            after_bytes: None,
-            budget_bytes: None,
-            deficit_bytes: None,
-        });
-    }
-    outcomes
-}
-
-/// The measures of the stores that this slice measured whole, each with the budget that applied, at `now`.
-fn slice_store_measures(
-    stores: &[&Store],
-    budgets: &Budgets,
-    now: i64,
-) -> Vec<state::StoreMeasure> {
-    stores
-        .iter()
-        .map(|store| state::StoreMeasure {
-            id: store.id.clone(),
-            path: NativePath::new(store.path.clone()),
-            allocated_bytes: store.measure.allocated_bytes,
-            budget_bytes: budgets.of(&store.id),
-            measured_at: timestamp::format_utc(now),
-        })
+        (*store, None, Some(reason.to_owned()))
+    });
+    measured
+        .chain(unmeasured)
+        .map(
+            |(store, allocated_bytes, unmeasured_reason)| state::StoreMeasure {
+                id: store.id.clone(),
+                path: NativePath::new(store.path.clone()),
+                allocated_bytes,
+                unmeasured_reason,
+                budget_bytes: budgets.of(&store.id),
+                measured_at: timestamp::format_utc(now),
+            },
+        )
         .collect()
 }
 
@@ -554,63 +537,71 @@ fn sort_measures(measures: &mut [state::StoreMeasure]) {
     measures.sort_by(|a, b| (&a.id, a.path.as_path()).cmp(&(&b.id, b.path.as_path())));
 }
 
-/// The measures of the stores that the pass completed: each earlier slice's, with this slice's in place of any
-/// store, named by its identifier and its directory, that it measured again.
+/// The stores that the pass found: each earlier slice's, with this slice's in place of any store, named by its
+/// identifier and its directory, that it found again. A slice that could not measure a store whole keeps an earlier
+/// slice's size of it.
 fn store_measures_after(
     prior: &[state::StoreMeasure],
     current: Vec<state::StoreMeasure>,
 ) -> Vec<state::StoreMeasure> {
-    let measured_now: HashSet<(String, NativePath)> = current.iter().map(store_key).collect();
-    let mut measures: Vec<state::StoreMeasure> = prior
-        .iter()
-        .filter(|measure| !measured_now.contains(&store_key(measure)))
-        .cloned()
-        .collect();
-    measures.extend(current);
+    let mut measures: Vec<state::StoreMeasure> = prior.to_vec();
+    for measure in current {
+        let known = measures
+            .iter()
+            .position(|earlier| store_key(earlier) == store_key(&measure));
+        match known {
+            Some(index)
+                if measure.allocated_bytes.is_none()
+                    && measures[index].allocated_bytes.is_some() => {}
+            Some(index) => measures[index] = measure,
+            None => measures.push(measure),
+        }
+    }
     sort_measures(&mut measures);
     measures
 }
 
-/// The outcome of each store that a pass without its stores phase knows: this slice's measure, or an earlier
-/// slice's with its time. The reason states why no trim ran, so no earlier run's trim reads as this pass's.
+/// The outcome of each store that a pass without its stores phase found: this slice's measure, or an earlier
+/// slice's with its time. The reason states why no trim ran, so no earlier run's trim reads as this pass's, and a
+/// store without a size reads as not measured.
 fn unscheduled_outcomes(
     prior: &[state::StoreMeasure],
     current: Vec<state::StoreMeasure>,
     reason: &str,
 ) -> Vec<stores::StoreOutcome> {
-    let measured_now: HashSet<(String, NativePath)> = current.iter().map(store_key).collect();
-    let earlier: Vec<state::StoreMeasure> = prior
-        .iter()
-        .filter(|measure| !measured_now.contains(&store_key(measure)))
-        .cloned()
-        .collect();
-    let mut known: Vec<state::StoreMeasure> = earlier.clone();
-    known.extend(current);
-    sort_measures(&mut known);
-    let earlier_keys: HashSet<(String, NativePath)> = earlier.iter().map(store_key).collect();
+    let known = store_measures_after(prior, current.clone());
     known
         .into_iter()
         .map(|measure| {
-            // The budget that applied when the slice measured the store, so an edit of the settings between
-            // slices neither erases a deficit nor states one that no slice measured.
+            let earlier = !current.contains(&measure);
+            // The budget that applied when the slice found the store, so an edit of the settings between slices
+            // neither erases a deficit nor states one that no slice measured.
             let budget_bytes = measure.budget_bytes;
-            let deficit_bytes = budget_bytes
-                .filter(|budget| measure.allocated_bytes > *budget)
-                .map(|budget| measure.allocated_bytes - budget);
-            let reason = if earlier_keys.contains(&store_key(&measure)) {
-                format!(
-                    "{reason}, and an earlier slice measured the store at {}",
-                    measure.measured_at
-                )
-            } else {
-                reason.to_owned()
+            let deficit_bytes = match (measure.allocated_bytes, budget_bytes) {
+                (Some(size), Some(budget)) if size > budget => Some(size - budget),
+                _ => None,
+            };
+            let (state, reason) = match (&measure.unmeasured_reason, earlier) {
+                (Some(why), false) => (stores::TrimState::NotMeasured, why.clone()),
+                (Some(why), true) => (
+                    stores::TrimState::NotMeasured,
+                    format!("{why} in an earlier slice, at {}", measure.measured_at),
+                ),
+                (None, false) => (stores::TrimState::NotScheduled, reason.to_owned()),
+                (None, true) => (
+                    stores::TrimState::NotScheduled,
+                    format!(
+                        "{reason}, and an earlier slice measured the store at {}",
+                        measure.measured_at
+                    ),
+                ),
             };
             stores::StoreOutcome {
                 store: measure.id,
                 path: Some(measure.path),
-                state: stores::TrimState::NotScheduled,
+                state,
                 reason: Some(reason),
-                measured_bytes: Some(measure.allocated_bytes),
+                measured_bytes: measure.allocated_bytes,
                 after_bytes: None,
                 budget_bytes,
                 deficit_bytes,
@@ -1105,14 +1096,18 @@ fn maintain_locked(
         || !completed_stores_this_run.is_empty()
         || count_workspaces;
     let stop_cause = tracker.stop_cause();
-    let unfinished_reason =
-        if resumed_pass || ((slice.slice_capped || stop_cause.is_some()) && resumable) {
-            SLICED_PASS.to_owned()
-        } else if let Some(cause) = stop_cause {
-            format!("{}, so it trimmed no store", stop_of_scan(cause))
-        } else {
-            INCOMPLETE_SCAN.to_owned()
-        };
+    let unfinished_reason = if resumed_pass
+        || ((slice.slice_capped || stop_cause.is_some()) && resumable)
+    {
+        SLICED_PASS.to_owned()
+    } else if let Some(cause) = stop_cause {
+        format!("{}, so it trimmed no store", stop_of_scan(cause))
+    } else if slice.slice_capped {
+        "the scan met the cap of its slice before it measured any work whole, so it trimmed no store"
+                .to_owned()
+    } else {
+        INCOMPLETE_SCAN.to_owned()
+    };
     let empty_reclaimed = HashSet::new();
     let slice_completed_bytes = completed_slice_usage(
         &scan,
@@ -1217,8 +1212,7 @@ fn maintain_locked(
                                 &completed_now_set,
                                 &completed_store_set,
                                 count_workspaces,
-                            )
-                            .measured,
+                            ),
                             &budgets_of(settings),
                             initial_now,
                         ),

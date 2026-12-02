@@ -1186,8 +1186,18 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
     let earlier = suds_core::state::StoreMeasure {
         id: "npm.cache".to_owned(),
         path: suds_core::organize::native::NativePath::new(npm.clone()),
-        allocated_bytes: 777,
+        allocated_bytes: Some(777),
+        unmeasured_reason: None,
         budget_bytes: Some(100),
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    // The earlier slice found uv's store and could not examine it, so the pass reports it with no size.
+    let uv = suds_core::state::StoreMeasure {
+        id: "uv.cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(npm.with_file_name("uv-elsewhere")),
+        allocated_bytes: None,
+        unmeasured_reason: Some("Suds could not examine the store".to_owned()),
+        budget_bytes: Some(200),
         measured_at: "2096-10-02T07:06:40Z".to_owned(),
     };
     let cursor = suds_core::state::MaintainCursor {
@@ -1204,7 +1214,7 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
         measurement_invalidated: false,
         dedup: suds_core::state::CursorDedup::default(),
         updated_at: "2096-10-02T07:06:40Z".to_owned(),
-        store_measures: vec![earlier],
+        store_measures: vec![earlier, uv],
     };
     suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
         .unwrap();
@@ -1228,6 +1238,17 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
         reason.contains("an earlier slice measured the store at 2096-10-02T07:06:40Z"),
         "{reason}"
     );
+    let uv = report
+        .unscheduled_stores
+        .iter()
+        .find(|store| store.store == "uv.cache")
+        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
+    assert_eq!(uv.state, suds_core::stores::TrimState::NotMeasured);
+    assert_eq!(uv.measured_bytes, None);
+    assert_eq!(uv.budget_bytes, Some(200));
+    assert_eq!(uv.deficit_bytes, None);
+    let reason = uv.reason.as_deref().unwrap();
+    assert!(reason.contains("in an earlier slice"), "{reason}");
 }
 
 /// A first scan that reads short trims no store and names the incomplete scan, not a pass in slices.
@@ -1302,7 +1323,7 @@ fn a_bounded_slice_writes_each_measured_store_to_the_cursor() {
         let Some(measure) = cursor
             .store_measures
             .iter()
-            .find(|measure| measure.id == "npm.cache")
+            .find(|measure| measure.id == "npm.cache" && measure.allocated_bytes.is_some())
         else {
             continue;
         };
@@ -1314,7 +1335,7 @@ fn a_bounded_slice_writes_each_measured_store_to_the_cursor() {
             .iter()
             .find(|store| store.id == "npm.cache")
             .unwrap();
-        assert_eq!(measure.allocated_bytes, store.measure.allocated_bytes);
+        assert_eq!(measure.allocated_bytes, Some(store.measure.allocated_bytes));
         assert_eq!(measure.measured_at, suds_core::timestamp::format_utc(LATER));
         return;
     }
@@ -1341,16 +1362,16 @@ fn a_store_that_the_scan_could_not_examine_reads_as_not_measured() {
     assert_eq!(npm.state, suds_core::stores::TrimState::NotMeasured);
     assert_eq!(npm.measured_bytes, None);
     assert_eq!(npm.deficit_bytes, None);
+    // The budget is a setting, so a store without a size still states it.
+    assert!(npm.budget_bytes.is_some());
 }
 
-/// A scan that stops before it measures any work whole leaves no cursor, so the next run starts a fresh pass, and
-/// the reason names the stop rather than a later slice.
-#[test]
-fn a_stop_with_nothing_to_resume_names_the_stop() {
+/// Runs a pass with a cap of `max_entries` over a root of loose files and no checkout, so the scan stops before it
+/// queues any work. Returns the reason that the run trimmed no store, after it checks that no cursor remains.
+fn stop_over_loose_files(max_entries: u64) -> String {
     let fixture = Fixture::new();
     let mut budget = suds_core::budget::Budget::for_maintenance();
-    budget.max_entries = Some(1);
-    // The root holds files and no checkout, so the stop comes before the walk queues any work.
+    budget.max_entries = Some(max_entries);
     let root = TempDir::new().unwrap();
     for index in 0..64 {
         fs::write(root.path().join(format!("file-{index}")), "f").unwrap();
@@ -1368,7 +1389,22 @@ fn a_stop_with_nothing_to_resume_names_the_stop() {
     .unwrap();
     let cursor = suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor());
     assert!(cursor.is_none(), "{cursor:?}");
-    let reason = report.stores_skipped.as_deref().unwrap();
+    report.stores_skipped.unwrap()
+}
+
+/// A scan that stops before it measures any work whole leaves no cursor, so the next run starts a fresh pass, and
+/// the reason names the stop rather than a later slice.
+#[test]
+fn a_stop_with_nothing_to_resume_names_the_stop() {
+    let reason = stop_over_loose_files(1);
     assert!(reason.contains("limit of entries"), "{reason}");
     assert!(!reason.contains("more than one slice"), "{reason}");
+}
+
+/// A scan that meets the cap of its slice before it records any progress leaves no cursor, and the reason names the
+/// cap rather than a later slice.
+#[test]
+fn a_capped_slice_with_nothing_to_resume_names_the_cap() {
+    let reason = stop_over_loose_files(5);
+    assert!(reason.contains("the cap of its slice"), "{reason}");
 }

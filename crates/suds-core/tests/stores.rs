@@ -890,3 +890,31 @@ fn a_forwarded_shim_refusal_reads_as_a_failed_run() {
     let report = trim_through_shim(&stubs, "node");
     assert_eq!(outcome(&report, "conan.cache").state, TrimState::Failed);
 }
+
+/// A trim that the run's budget stopped before its program started leaves the store as the plan measured it, so the
+/// store keeps the plan's deficit, and no program runs.
+#[test]
+fn a_trim_stopped_before_its_program_keeps_the_plans_deficit() {
+    let stubs = Stubs::new();
+    let uv = store("uv.cache", Ecosystem::Uv, 25, StoreStatus::Present);
+    let plan = plan(&scan(vec![uv]), &stubs.programs(), NOW);
+    let budget = Budget::default();
+    budget
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+    let tracker = Arc::new(BudgetTracker::new(budget));
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    assert!(stubs.log().is_empty(), "{:?}", stubs.log());
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.state, TrimState::Stopped);
+    assert_eq!(uv.deficit_bytes, Some(25 * GIB - uv.budget_bytes.unwrap()));
+}

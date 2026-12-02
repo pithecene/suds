@@ -8,7 +8,7 @@ use suds_core::organize::journal::Journal;
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     self, Budgets, Decision, Entry, Inputs, StoreOutcome, StoresPlan, StoresReport, TrimState,
-    builder_budget_option, engine_usage, measure_after, parse_budget, plan_stores,
+    bind_programs, builder_budget_option, engine_usage, measure_after, parse_budget, plan_stores,
 };
 
 use crate::cli::StoresArgs;
@@ -41,7 +41,9 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         idle_seconds: args.idle_minutes.saturating_mul(60),
         now: now_seconds(),
     };
-    let plan = plan_stores(&scan, &inputs);
+    let mut plan = plan_stores(&scan, &inputs);
+    // A run from the command line may start each trim's program, so the plan binds the files that it starts.
+    bind_programs(&mut plan, &programs);
 
     if !args.apply {
         return planned(emit(args.format, &plan, write_plan));

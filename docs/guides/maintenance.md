@@ -162,3 +162,11 @@ starts Node. Its command therefore runs with those directories on its
 search path, and the plan shows that path. A directory that the search
 could not read stands on the error stream, since a program may lie there
 unseen.
+
+The trims of npm and pnpm start Node by name. The search path of each such
+command starts with the selected Node's directory. The rest of the path
+keeps each inherited directory that holds no `node`. Node's installation that
+holds npm provides Node for npm. Otherwise the selected Node is the one that
+the search finds, and where that is a shim of mise, the installation that
+Suds selects for it. A Node elsewhere on the search path therefore never
+answers.

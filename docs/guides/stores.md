@@ -64,10 +64,26 @@ pip cache when one of the three is a link, and the run checks the cache and
 the three again before pip starts, refusing a link above any of them. A marker that is a symbolic link proves no
 store's owner, so such a store stays unrecognized.
 
-Suds runs each program from the root directory, outside any project. A
-program that a version manager pins only in a project does not run there.
-The shim that mise writes for Conan refuses to run outside a project that
-pins Conan. The trim then fails, and the journal records mise's message.
+Suds runs each program from the root directory, outside any project. The
+shim that mise writes for a tool names no version there when only a project
+pins the tool, and it refuses to run. `suds stores` then selects an
+installation from mise's own listing, `mise ls --json --installed`, and runs
+the installation's program by its path. It never runs `mise exec`, and it
+installs no tool. A version that mise's global configuration names is the
+operator's selection: Suds runs that version, or it blocks the trim when the
+version cannot serve the store. Otherwise Suds selects the newest installed
+version that handles the store's actual layout. The program states its own
+layout under the store's configuration: pnpm names its store's directory,
+Conan 2 alone reads the database beneath `p`, and ccache 4.4 brought the
+trim's options. Among installations of one version, Suds takes the first by
+its path. When no version can serve the store, the trim reads as blocked,
+and the reason names each version and why it cannot serve. A program that
+mise did not install runs from the file that the search found, as before.
+
+The plan names the file of each program that a trim runs, and the file of the
+runtime that the program starts. The apply refuses a trim once one of those
+files no longer exists or another file stands in its place, and no other
+program stands in.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

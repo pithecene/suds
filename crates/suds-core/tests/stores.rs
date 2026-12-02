@@ -13,8 +13,8 @@ use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
     DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoreOutcome, StoresPlan,
-    StoresReport, TrimState, apply, apply_with_tracker, builder_budget_option, measure_after,
-    plan_stores,
+    StoresReport, TrimState, apply, apply_with_tracker, bind_programs, builder_budget_option,
+    measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -61,6 +61,7 @@ impl Stubs {
             uv: stub("uv"),
             pip: stub("pip"),
             npm: stub("npm"),
+            node: stub("node"),
             search: None,
         }
     }
@@ -917,4 +918,385 @@ fn a_trim_stopped_before_its_program_keeps_the_plans_deficit() {
     let uv = outcome(&report, "uv.cache");
     assert_eq!(uv.state, TrimState::Stopped);
     assert_eq!(uv.deficit_bytes, Some(25 * GIB - uv.budget_bytes.unwrap()));
+}
+
+/// A disposable installation of mise: a program that prints a fixed listing of installed versions and logs each
+/// call, shims that link to it, and installed versions of stub programs. No test installs a tool.
+struct FakeMise {
+    dir: TempDir,
+}
+
+impl FakeMise {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for directory in ["bin", "shims", "installs", "ambient", "store"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(root.join("listing.json"), "{}").unwrap();
+        // Run through a shim, mise names no version outside a project and refuses, like the real shim.
+        let script = format!(
+            "#!/bin/sh\nname=$(basename \"$0\")\nif [ \"$name\" != mise ]; then echo \"mise ERROR No version is set for shim: $name\" >&2; exit 1; fi\necho \"$*\" >> \"{root}/calls\"\ncat \"{root}/listing.json\"\n",
+            root = root.display()
+        );
+        program(&root.join("bin/mise"), &script, "755");
+        FakeMise { dir }
+    }
+
+    fn root(&self) -> PathBuf {
+        fs::canonicalize(self.dir.path()).unwrap()
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.root().join("log")).unwrap_or_default()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.root().join("calls")).unwrap_or_default()
+    }
+
+    /// A shim of mise under `name`.
+    fn shim(&self, name: &str) -> PathBuf {
+        let shim = self.root().join("shims").join(name);
+        std::os::unix::fs::symlink(self.root().join("bin/mise"), &shim).unwrap();
+        shim
+    }
+
+    /// Installs `script` as `name` in `place` of the installation of `tool` at `version`, and returns the
+    /// installation's directory.
+    fn install(&self, tool: &str, version: &str, place: &str, name: &str, script: &str) -> PathBuf {
+        let installation = self.root().join("installs").join(tool).join(version);
+        fs::create_dir_all(installation.join(place)).unwrap();
+        program(&installation.join(place).join(name), script, "755");
+        installation
+    }
+
+    /// States which installations mise lists, each with whether the global configuration names it.
+    fn list(&self, entries: &[(&str, &str, &Path, bool)]) {
+        let mut tools: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        for (tool, version, path, active) in entries {
+            tools
+                .entry((*tool).to_owned())
+                .or_default()
+                .push(serde_json::json!({
+                    "version": version,
+                    "install_path": path,
+                    "installed": true,
+                    "active": active,
+                }));
+        }
+        fs::write(
+            self.root().join("listing.json"),
+            serde_json::to_string(&tools).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A pnpm that keeps its packages in the store's directory `layout`, and logs each other command.
+    fn pnpm(&self, version: &str, layout: &str) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/{layout}\"; exit 0; fi\necho \"pnpm {version} $*\" >> \"{}\"\n",
+            self.root().join("log").display()
+        );
+        self.install("pnpm", version, "", "pnpm", &script)
+    }
+
+    /// Applies `plan` with a journal of its own, and returns the outcome of the pnpm store.
+    fn apply(&self, stubs: &Stubs, plan: &StoresPlan, journal: &str) -> StoreOutcome {
+        let mut journal = Journal::open(&stubs.dir.path().join(journal)).unwrap();
+        let report = apply(&mut journal, plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+        outcome(&report, "pnpm.store").clone()
+    }
+
+    /// The programs of a run whose search path holds the system's directories and the fixture's ambient one.
+    fn programs(&self, stubs: &Stubs) -> Programs {
+        let search = format!("{}:/usr/bin:/bin", self.root().join("ambient").display());
+        Programs {
+            pnpm: self.shim("pnpm"),
+            mise: self.root().join("bin/mise"),
+            search: Some(PathBuf::from(search)),
+            ..stubs.programs()
+        }
+    }
+
+    /// A plan for a pnpm store of 30 GiB in the fixture's store directory, whose program the plan binds.
+    fn plan_pnpm(&self, programs: &Programs) -> StoresPlan {
+        let mut scanned = scan(vec![store(
+            "pnpm.store",
+            Ecosystem::Pnpm,
+            30,
+            StoreStatus::Present,
+        )]);
+        scanned.stores[0].path = self.root().join("store");
+        let mut plan = plan(&scanned, programs, NOW);
+        bind_programs(&mut plan, programs);
+        plan
+    }
+}
+
+fn trim_of_plan<'a>(plan: &'a StoresPlan, id: &str) -> &'a suds_core::stores::Trim {
+    match decision(plan, id) {
+        Decision::Trim { trim } => trim,
+        other => panic!("{id} plans no trim: {other:?}"),
+    }
+}
+
+fn blocked_reason(plan: &StoresPlan, id: &str) -> String {
+    match decision(plan, id) {
+        Decision::Blocked { reason } => reason.clone(),
+        other => panic!("{id} reads as no block: {other:?}"),
+    }
+}
+
+/// A shim that names no version outside a project runs the sole installed version that handles the store, from
+/// the installation's own path, and the apply runs that file.
+#[test]
+fn a_shim_without_a_version_runs_the_sole_compatible_installation() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[("pnpm", "12.15.0", &installation, false)]);
+    let programs = mise.programs(&stubs);
+    let refusal = std::process::Command::new(&programs.pnpm)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(!refusal.status.success());
+    let plan = mise.plan_pnpm(&programs);
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert_eq!(trim.program, installation.join("pnpm"));
+    assert_eq!(trim.bound.len(), 1);
+    assert!(
+        trim.display()
+            .contains(&installation.join("pnpm").display().to_string())
+    );
+    assert!(
+        mise.calls().contains("ls --json --installed"),
+        "{}",
+        mise.calls()
+    );
+
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    assert!(
+        mise.log().contains("pnpm 12.15.0 store prune"),
+        "{}",
+        mise.log()
+    );
+}
+
+/// A sole installed version that cannot read the store's layout blocks the trim with its reason.
+#[test]
+fn a_sole_incompatible_version_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    let script = "#!/bin/sh\necho 'Conan version 1.66.0'\n";
+    let installation = mise.install("conan", "1.66.0", "bin", "conan", script);
+    mise.list(&[("conan", "1.66.0", &installation, false)]);
+    let programs = Programs {
+        conan: mise.shim("conan"),
+        ..mise.programs(&stubs)
+    };
+    let scanned = scan(vec![store(
+        "conan.cache",
+        Ecosystem::Conan,
+        25,
+        StoreStatus::Present,
+    )]);
+    let mut plan = plan(&scanned, &programs, NOW);
+    bind_programs(&mut plan, &programs);
+    let reason = blocked_reason(&plan, "conan.cache");
+    assert!(reason.contains("only Conan 2"), "{reason}");
+}
+
+/// Of two installed versions, the newest that handles the store's actual layout serves it, although a newer one
+/// stands beside it.
+#[test]
+fn two_versions_serve_the_layout_that_the_store_holds() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    let older = mise.pnpm("10.28.2", "v10");
+    let newer = mise.pnpm("12.15.0", "v11");
+    mise.list(&[
+        ("pnpm", "10.28.2", &older, false),
+        ("pnpm", "12.15.0", &newer, false),
+    ]);
+    let programs = mise.programs(&stubs);
+    fs::create_dir(mise.root().join("store/v10")).unwrap();
+    let plan = mise.plan_pnpm(&programs);
+    assert_eq!(
+        trim_of_plan(&plan, "pnpm.store").program,
+        older.join("pnpm")
+    );
+
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let plan = mise.plan_pnpm(&programs);
+    assert_eq!(
+        trim_of_plan(&plan, "pnpm.store").program,
+        newer.join("pnpm")
+    );
+}
+
+/// A configuration that moves the layout moves the program's own answer, so a version that would handle the store
+/// under another configuration cannot serve it.
+#[test]
+fn a_configuration_that_changes_the_layout_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    // The stub reads its layout from a configuration beside the store.
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/$(cat \"{}\")\"; exit 0; fi\n",
+        mise.root().join("rc").display()
+    );
+    let installation = mise.install("pnpm", "12.15.0", "", "pnpm", &script);
+    mise.list(&[("pnpm", "12.15.0", &installation, false)]);
+    let programs = mise.programs(&stubs);
+    fs::write(mise.root().join("rc"), "v11").unwrap();
+    assert!(matches!(
+        decision(&mise.plan_pnpm(&programs), "pnpm.store"),
+        Decision::Trim { .. }
+    ));
+    fs::write(mise.root().join("rc"), "v12").unwrap();
+    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    assert!(reason.contains("v12"), "{reason}");
+}
+
+/// A version that mise's global configuration names is the operator's selection, so a trim that it cannot serve
+/// stays blocked, and Suds selects no other version in its place.
+#[test]
+fn a_globally_named_version_that_cannot_serve_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let named = mise.pnpm("10.28.2", "v10");
+    let newer = mise.pnpm("12.15.0", "v11");
+    mise.list(&[
+        ("pnpm", "10.28.2", &named, true),
+        ("pnpm", "12.15.0", &newer, false),
+    ]);
+    let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
+    assert!(reason.contains("global configuration"), "{reason}");
+}
+
+/// A launcher that starts Node by name runs with the selected Node's directory first on its search path, and with
+/// no other directory that holds Node, so the ambient Node never answers.
+#[test]
+fn a_launcher_runs_the_selected_runtime_alone() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let log = mise.root().join("log");
+    let launcher = format!(
+        "#!/bin/sh\nnode=$(command -v node) || {{ echo 'env: node: No such file or directory' >&2; exit 127; }}\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then echo \"$4/v11\"; exit 0; fi\necho \"launched with $node\" >> \"{}\"\n",
+        log.display()
+    );
+    let pnpm = mise.install("npm-pnpm", "12.15.0", "bin", "pnpm", &launcher);
+    let node = mise.install("node", "24.22.1", "bin", "node", "#!/bin/sh\nexit 0\n");
+    program(
+        &mise.root().join("ambient/node"),
+        "#!/bin/sh\nexit 0\n",
+        "755",
+    );
+    mise.list(&[
+        ("npm:pnpm", "12.15.0", &pnpm, false),
+        ("node", "24.22.1", &node, false),
+    ]);
+    let programs = Programs {
+        node: mise.shim("node"),
+        ..mise.programs(&stubs)
+    };
+    let plan = mise.plan_pnpm(&programs);
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert_eq!(trim.bound.len(), 2);
+    let (_, search) = trim
+        .environment
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .unwrap();
+    let places: Vec<PathBuf> = std::env::split_paths(search.as_path().as_os_str()).collect();
+    assert_eq!(places[0], node.join("bin"));
+    assert!(!places.contains(&mise.root().join("ambient")), "{places:?}");
+    assert!(!places.contains(&mise.root().join("shims")), "{places:?}");
+
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let expected = format!("launched with {}", node.join("bin/node").display());
+    assert!(mise.log().contains(&expected), "{}", mise.log());
+
+    // A runtime that disappears after the plan refuses the trim, although another Node stands on the ambient path.
+    fs::remove_file(node.join("bin/node")).unwrap();
+    fs::remove_file(&log).unwrap();
+    assert_eq!(
+        mise.apply(&stubs, &plan, "journal-again").state,
+        TrimState::Blocked
+    );
+    assert_eq!(mise.log(), "");
+}
+
+/// An installation that disappears after the plan refuses the trim, and no program runs.
+#[test]
+fn an_installation_that_disappears_refuses_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[("pnpm", "12.15.0", &installation, false)]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    fs::remove_dir_all(&installation).unwrap();
+    let pnpm = mise.apply(&stubs, &plan, "journal");
+    assert_eq!(pnpm.state, TrimState::Blocked);
+    assert!(
+        pnpm.reason.as_deref().unwrap().contains("no longer exists"),
+        "{pnpm:?}"
+    );
+    assert_eq!(mise.log(), "");
+}
+
+/// A program that no version manager installed keeps the file that the search found, without a call to mise, and
+/// another file in its place after the plan refuses the trim.
+#[test]
+fn a_program_outside_mise_keeps_its_file_and_refuses_a_replacement() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let plain = mise.root().join("ambient/pnpm");
+    program(&plain, "#!/bin/sh\nexit 0\n", "755");
+    let programs = Programs {
+        pnpm: PathBuf::from("pnpm"),
+        ..mise.programs(&stubs)
+    };
+    let plan = mise.plan_pnpm(&programs);
+    assert_eq!(trim_of_plan(&plan, "pnpm.store").program, plain);
+    assert_eq!(mise.calls(), "");
+
+    fs::remove_file(&plain).unwrap();
+    program(&plain, "#!/bin/sh\necho replaced\n", "755");
+    let pnpm = mise.apply(&stubs, &plan, "journal");
+    assert_eq!(pnpm.state, TrimState::Blocked);
+    assert!(
+        pnpm.reason.as_deref().unwrap().contains("another file"),
+        "{pnpm:?}"
+    );
+}
+
+/// A shim whose mise no longer exists starts no program, and no other program stands in.
+#[test]
+fn a_shim_without_mise_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    let programs = mise.programs(&stubs);
+    fs::remove_file(mise.root().join("bin/mise")).unwrap();
+    // The shim's link to mise dangles, so the search finds no program there and no file to bind.
+    let plan = mise.plan_pnpm(&programs);
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert!(trim.bound.is_empty());
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    assert_eq!(
+        outcome(&report, "pnpm.store").state,
+        TrimState::FailedToLaunch
+    );
 }

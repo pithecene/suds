@@ -123,7 +123,9 @@ steps:
 
 A published release keeps its tag, so a correction of its notes goes into
 `release-notes/vX.Y.Z.md`, and a person then sets the release's body on
-GitHub to that file. A correction may change the References section alone.
+GitHub to that file. A correction may only turn each bare reference into
+its link and what the change does, line for line, which
+`.github/scripts/check-correction.sh` checks.
 The `Verify Published` workflow compares the body with the correction where
 one exists, and with the tag's notes otherwise.
 

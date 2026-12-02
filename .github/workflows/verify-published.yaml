@@ -97,7 +97,7 @@ jobs:
 
       # The release published the notes that release-notes.sh extracts from the tag, so the body must match them. A
       # correction in `release-notes/<tag>.md` replaces them, as the links of each reference did for 0.1.11 and
-      # 0.1.12. It may change the References section alone, so the Summary and the Highlights stay the checked ones.
+      # 0.1.12. It may only give each bare reference its link, line for line, so every other line stays the checked one.
       - name: 🔎 Compare the Published Body with the Release's Notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,23 +108,7 @@ jobs:
           cp "$RUNNER_TEMP/tagged.md" "$RUNNER_TEMP/expected.md"
           correction="release-notes/${TAG}.md"
           if [ -f "$correction" ]; then
-            outside_references() {
-              awk '/^## References$/ { skip = 1; next } skip && (/^## / || /^\*\*Full Changelog\*\*/) { skip = 0 } !skip' "$1"
-            }
-            if [ "$(outside_references "$RUNNER_TEMP/tagged.md")" != "$(outside_references "$correction")" ]; then
-              echo "$correction changes the notes of ${TAG} outside their References section" >&2
-              exit 1
-            fi
-            # Each line of the corrected References links one pull request, so no heading or text hides there.
-            references_of() {
-              awk '/^## References$/ { inside = 1; next } inside && (/^## / || /^\*\*Full Changelog\*\*/) { inside = 0 } inside' "$1"
-            }
-            link='^- \[#[0-9]+\]\(https://github\.com/pithecene/suds/pull/[0-9]+\): [^ ].*$'
-            if references_of "$correction" | grep -v '^$' | grep -Ev "$link" > "$RUNNER_TEMP/strays.md"; then
-              echo "$correction holds a line under References that links no pull request:" >&2
-              cat "$RUNNER_TEMP/strays.md" >&2
-              exit 1
-            fi
+            sh .github/scripts/check-correction.sh "$RUNNER_TEMP/tagged.md" "$correction"
             cp "$correction" "$RUNNER_TEMP/expected.md"
           fi
           gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/body.md"

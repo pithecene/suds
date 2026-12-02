@@ -1216,9 +1216,10 @@ fn a_shim_without_a_version_runs_the_sole_compatible_installation() {
     // The stubs' Node runs the entry point, and the plan binds both.
     assert_eq!(trim.bound.len(), 2);
     assert_eq!(trim.bound[0].lookup.as_path(), stubs.programs().node);
+    // The plan shows the exact entry file that Node runs.
     assert!(
         trim.display()
-            .contains(&installation.join("pnpm").display().to_string())
+            .contains(&installation.join("lib/pnpm.cjs").display().to_string())
     );
     assert!(mise.calls().contains("1 ls --json"), "{}", mise.calls());
     assert!(

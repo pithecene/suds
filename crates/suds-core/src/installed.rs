@@ -329,79 +329,6 @@ fn ask_mise(
     Ok(output.stdout)
 }
 
-/// The directories that the plain `bin-paths` answer names, one native path to a line. Only an absolute directory
-/// without `.` or `..` within an installed version counts. No reported path then leads the listing beside the
-/// installation that it names, and none resolves against Suds's own working directory.
-fn exported_directories(answer: &[u8], tools: &BTreeMap<String, Vec<Listed>>) -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let installations: Vec<&Path> = tools
-        .values()
-        .flatten()
-        .filter(|listed| listed.installed)
-        .map(|listed| listed.install_path.as_path())
-        .collect();
-    answer
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| PathBuf::from(std::ffi::OsStr::from_bytes(line)))
-        .filter(|path| {
-            path.is_absolute()
-                && path.components().all(|component| {
-                    matches!(
-                        component,
-                        std::path::Component::RootDir | std::path::Component::Normal(_)
-                    )
-                })
-                && installations
-                    .iter()
-                    .any(|installation| path.starts_with(installation))
-        })
-        .collect()
-}
-
-/// The call `bin-paths` with each installed version, as `tool@version`.
-fn arguments_without_json(tools: &BTreeMap<String, Vec<Listed>>) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = vec!["bin-paths".into()];
-    for (tool, versions) in tools {
-        for listed in versions.iter().filter(|listed| listed.installed) {
-            arguments.push(format!("{tool}@{}", listed.version).into());
-        }
-    }
-    arguments
-}
-
-/// The executables in each directory of `directories`, which mise's `bin-paths` reported, by their metadata alone. A
-/// link whose target is absent is no program, and every other failure of a reading refuses the listing with the path
-/// and its cause.
-fn exports_in(directories: &[PathBuf]) -> Result<Vec<Exported>, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut exported = Vec::new();
-    for place in directories {
-        let entries = match fs::read_dir(place) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("could not read {}: {err}", place.display())),
-        };
-        for entry in entries {
-            let entry =
-                entry.map_err(|err| format!("could not read {}: {err}", place.display()))?;
-            let path = entry.path();
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => return Err(format!("could not read {}: {err}", path.display())),
-            };
-            if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
-                exported.push(Exported {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    path,
-                });
-            }
-        }
-    }
-    Ok(exported)
-}
-
 /// mise's listing of the versions that it installed or that its configuration names, as mise states it from the
 /// root directory, with the programs that each installed version exports.
 #[derive(Debug, Clone)]
@@ -417,18 +344,23 @@ impl Listing {
         let tools: BTreeMap<String, Vec<Listed>> = serde_json::from_slice(&listing)
             .map_err(|err| format!("could not read mise's listing: {err}"))?;
         let mut arguments: Vec<OsString> = vec!["bin-paths".into(), "--json".into()];
-        arguments.extend(arguments_without_json(&tools).into_iter().skip(1));
+        for (tool, versions) in &tools {
+            for listed in versions.iter().filter(|listed| listed.installed) {
+                arguments.push(format!("{tool}@{}", listed.version).into());
+            }
+        }
         let exported = if arguments.len() > 2 {
             match ask_mise(mise, arguments, runner) {
                 Ok(output) => serde_json::from_slice(&output)
                     .map_err(|err| format!("could not read mise's programs: {err}"))?,
-                // An earlier mise offers no `bin-paths --json`, so Suds asks it for the directories that it exports
-                // and lists their programs. Each still meets the selection's qualification.
+                // Only `bin-paths --json` names each program that an installed version exports, by its native path.
+                // An earlier mise lacks it, so the selection states what it needs rather than guess a directory.
                 Err(reason) if reason.contains("unexpected argument '--json'") => {
-                    let plain: Vec<OsString> = arguments_without_json(&tools);
-                    let output = ask_mise(mise, plain, runner)?;
-                    let directories = exported_directories(&output, &tools);
-                    exports_in(&directories)?
+                    return Err(format!(
+                        "{} offers no `bin-paths --json`, which Suds needs to name the programs that mise \
+                         installed, so a release of mise that offers it must replace this one",
+                        mise.display()
+                    ));
                 }
                 Err(reason) => return Err(reason),
             }

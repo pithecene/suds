@@ -90,6 +90,11 @@ cannot serve the store reads as blocked, with each version's reason.
 The trims of npm and pnpm run on Node. Suds starts the selected Node by its
 path, and Node receives the program's exact entry file. npm from Node's distribution runs its own
 entry point under that installation's Node. A native pnpm runs directly.
+Suds asks each candidate Node for `process.execPath`, and binds it only where
+Node states the same file, by device and inode. A native launcher that hands
+its work to another Node states that other Node, and Suds refuses it. The
+check confirms an installation that the selection trusts, and it proves
+nothing against a program that states a false path.
 Suds refuses every other launcher, since nothing shows which Node it starts,
 and it refuses the dispatchers of Volta and asdf and the proxies of
 Corepack. Installations under nvm, Volta, asdf, or another location that the

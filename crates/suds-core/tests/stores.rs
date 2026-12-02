@@ -3,8 +3,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
 
-use std::sync::Arc;
 use suds_core::budget::{Budget, BudgetTracker};
 use suds_core::development::{DevelopmentScan, Ecosystem, Store, StoreClass, StoreStatus};
 use suds_core::model::Measure;
@@ -22,6 +23,53 @@ mod support;
 use support::program;
 
 const GIB: u64 = 1024 * 1024 * 1024;
+
+/// The native stand-in for Node, which states its own path as Node does and runs each entry point through the shell.
+fn native_node() -> &'static Path {
+    static NODE: OnceLock<PathBuf> = OnceLock::new();
+    NODE.get_or_init(|| compile_native("node", &[]))
+}
+
+/// A native launcher that states the shell as the Node that runs, as a launcher that hands its work to another Node
+/// does.
+fn native_launcher() -> &'static Path {
+    static LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
+    LAUNCHER.get_or_init(|| compile_native("launcher", &["--cfg", "launcher"]))
+}
+
+/// Compiles `tests/native/node.rs` with `flags`, through the toolchain that builds the tests, into the tests' own
+/// directory of temporary files. Each test copies the program, so a run that compiles it again changes no file that a
+/// test bound.
+fn compile_native(name: &str, flags: &[&str]) -> PathBuf {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native");
+    fs::create_dir_all(&directory).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/node.rs");
+    let beside_cargo = Path::new(env!("CARGO")).with_file_name("rustc");
+    let rustc = if beside_cargo.is_file() {
+        beside_cargo
+    } else {
+        PathBuf::from("rustc")
+    };
+    // Each process compiles to its own file and renames it into place, so two concurrent runs never write one file.
+    let staged = directory.join(format!("{name}.{}", std::process::id()));
+    let status = Command::new(rustc)
+        .args(["--edition", "2024", "-C", "debuginfo=0", "-o"])
+        .arg(&staged)
+        .args(flags)
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not compile {}", source.display());
+    let compiled = directory.join(name);
+    fs::rename(&staged, &compiled).unwrap();
+    compiled
+}
+
+/// Copies the native program `native` to `path`, so the file at `path` is the test's alone.
+fn copy_native(native: &Path, path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(native, path).unwrap();
+}
 /// A time long after every `newest_modified` of the fixture.
 const NOW: i64 = 2_000_000_000;
 
@@ -53,8 +101,9 @@ impl Stubs {
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
-                // A native program stands in for Node: the shell runs an entry point as Node runs one.
-                "node" => std::os::unix::fs::symlink("/bin/sh", dir.path().join(name)).unwrap(),
+                // A native program stands in for Node: it states its own path, and the shell runs an entry point
+                // as Node runs one.
+                "node" => copy_native(native_node(), &dir.path().join(name)),
                 "pnpm" | "npm" => {
                     let entry = dir.path().join("lib").join(format!("{name}.cjs"));
                     fs::create_dir_all(entry.parent().unwrap()).unwrap();
@@ -1151,16 +1200,15 @@ impl FakeMise {
         installation
     }
 
-    /// A Node that logs its own path and runs the entry point through the shell.
-    /// A Node at `path`: a link to the system's shell, a native program that runs an entry point as Node runs one.
+    /// A Node at `path`: a copy of the native stand-in, which states its own path and runs an entry point through
+    /// the shell.
     fn node(&self, path: &Path) {
-        self.node_from(path, "/bin/sh");
+        self.node_from(path, native_node());
     }
 
-    /// A Node at `path` that links to the native program `native`.
-    fn node_from(&self, path: &Path, native: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(native, path).unwrap();
+    /// A Node at `path` that copies the native program `native`.
+    fn node_from(&self, path: &Path, native: &Path) {
+        copy_native(native, path);
     }
 
     /// A pnpm entry point that keeps its packages in the store's directory `layout`, and logs each other command.
@@ -1639,10 +1687,9 @@ fn a_node_link_retargeted_after_the_plan_refuses_the_trim() {
     let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
     let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", script);
     let node = mise.root().join("installs/node/24.22.1");
-    // Two distinct native programs stand in for two releases of Node. On some hosts `/bin/sh` links to `bash`, so
-    // the second is `env`, a different file everywhere.
-    mise.node_from(&node.join("bin/node-first"), "/bin/sh");
-    mise.node_from(&node.join("bin/node-second"), "/usr/bin/env");
+    // Two copies of the native stand-in are two distinct files, like two releases of Node.
+    mise.node(&node.join("bin/node-first"));
+    mise.node(&node.join("bin/node-second"));
     std::os::unix::fs::symlink(node.join("bin/node-first"), node.join("bin/node")).unwrap();
     mise.list(&[
         listed("npm:pnpm", "12.15.0", &pnpm, false),
@@ -2196,4 +2243,132 @@ fn an_export_that_leads_to_a_shim_is_refused() {
     fs::write(mise.root().join("exported.json"), exported.to_string()).unwrap();
     let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
     assert!(reason.contains("shim of mise"), "{reason}");
+}
+
+/// A native launcher in Node's place that hands its work to another Node states that other Node, so the selection
+/// binds it to no trim.
+#[test]
+fn a_native_launcher_of_another_node_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", script);
+    mise.node_from(&pnpm.join("bin/node"), native_launcher());
+    mise.list(&[listed("npm:pnpm", "12.15.0", &pnpm, false)]);
+    let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
+    assert!(
+        reason.contains("not the Node that the selection bound"),
+        "{reason}"
+    );
+}
+
+/// A native program in Node's place that cannot answer Node's question, as `env` cannot, binds no trim, although
+/// it would run the entry point.
+#[test]
+fn a_native_program_that_is_not_node_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", script);
+    // A link resolves to the system's `env` itself, which macOS refuses to copy.
+    std::os::unix::fs::symlink("/usr/bin/env", pnpm.join("bin/node")).unwrap();
+    mise.list(&[listed("npm:pnpm", "12.15.0", &pnpm, false)]);
+    let reason = blocked_reason(&mise.plan_pnpm(&mise.programs(&stubs)), "pnpm.store");
+    assert!(reason.contains("did not state its own path"), "{reason}");
+}
+
+/// The host's real Node, which the search path finds, by the path that it states for itself, or none where the host
+/// has no Node. A qualification run sets `SUDS_REQUIRE_REAL_NODE`, and then a host without Node fails the test.
+fn real_node() -> Option<PathBuf> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    for directory in std::env::split_paths(&search) {
+        let candidate = directory.join("node");
+        if !candidate.is_file() {
+            continue;
+        }
+        // A shim of a version manager starts the Node that it selects, and that Node states its own path.
+        let Ok(output) = Command::new(&candidate)
+            .args(["-p", "process.execPath"])
+            .output()
+        else {
+            continue;
+        };
+        let stated = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end());
+        if output.status.success() && stated.is_file() {
+            return Some(stated);
+        }
+    }
+    required_or_skipped("no Node stands on the search path");
+    None
+}
+
+/// npm's entry point beside the real `node`, or else the npm that the search path finds.
+fn real_npm(node: &Path) -> Option<PathBuf> {
+    let distribution = node
+        .parent()
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("lib/node_modules/npm/bin/npm-cli.js"));
+    if let Some(entry) = distribution.filter(|entry| entry.is_file()) {
+        return Some(entry);
+    }
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    for directory in std::env::split_paths(&search) {
+        let Ok(resolved) = directory.join("npm").canonicalize() else {
+            continue;
+        };
+        if resolved
+            .file_name()
+            .is_some_and(|name| name == "npm-cli.js")
+        {
+            return Some(resolved);
+        }
+    }
+    required_or_skipped("no npm stands beside Node or on the search path");
+    None
+}
+
+/// Fails the test where a qualification run requires the real tools, and otherwise states the skip.
+fn required_or_skipped(reason: &str) {
+    assert!(
+        std::env::var_os("SUDS_REQUIRE_REAL_NODE").is_none(),
+        "a qualification run requires the real Node, and {reason}"
+    );
+    eprintln!("skipped: {reason}");
+}
+
+/// A real Node states its own path, and the selection compares the file by its identity, not by the path's
+/// spelling, so a link to Node binds the trim to Node itself. Under that Node, npm's own entry point answers the
+/// selection's question of its version.
+#[test]
+fn a_real_node_runs_npm_through_a_link() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(node) = real_node() else {
+        return;
+    };
+    let Some(npm) = real_npm(&node) else {
+        return;
+    };
+    let stubs = Stubs::new();
+    let link = stubs.dir.path().join("real/node");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&node, &link).unwrap();
+    let programs = Programs {
+        node: link.clone(),
+        npm: npm.clone(),
+        ..stubs.programs()
+    };
+    let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
+    let trim = trim_of_plan(&plan, "npm.cache");
+    let runtime = fs::metadata(&node).unwrap();
+    assert_eq!(trim.bound[0].lookup.as_path(), link);
+    assert_eq!(
+        (trim.bound[0].device, trim.bound[0].inode),
+        (runtime.dev(), runtime.ino())
+    );
+    assert_eq!(
+        trim.entry.as_ref().unwrap().as_path(),
+        npm.canonicalize().unwrap()
+    );
 }

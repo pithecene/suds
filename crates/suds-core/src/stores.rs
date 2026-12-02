@@ -1185,6 +1185,53 @@ fn native_program(bound: &Executable) -> Result<bool, String> {
     }
 }
 
+/// Asks the Node at `node` for the path of the program that runs, and checks that the file it states is `runtime`,
+/// by device and inode rather than by the path's spelling. A native file that launches another Node states that
+/// other Node, so the selection binds it to no plan. The check confirms an installation that the selection already
+/// trusts, and it proves nothing against a program that states a false path.
+fn node_states_itself(
+    runner: &HelperRunner,
+    node: &Path,
+    runtime: &Executable,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let invocation = Invocation {
+        program: node,
+        entry: None,
+    };
+    let question = [OsStr::new("-p"), OsStr::new("process.execPath")];
+    let answer = ask(runner, &invocation, &question, Vec::new()).map_err(|reason| {
+        format!(
+            "{} did not state its own path as Node does: {reason}",
+            node.display()
+        )
+    })?;
+    let line = answer.strip_suffix(b"\n").unwrap_or(&answer);
+    let stated = Path::new(OsStr::from_bytes(line));
+    if !stated.is_absolute() {
+        return Err(format!(
+            "{} stated no absolute path of the program that runs",
+            node.display()
+        ));
+    }
+    let metadata = fs::metadata(stated).map_err(|err| {
+        format!(
+            "could not read {}, which {} stated: {err}",
+            stated.display(),
+            node.display()
+        )
+    })?;
+    if (metadata.dev(), metadata.ino()) != (runtime.device, runtime.inode) {
+        return Err(format!(
+            "{} runs {}, not the Node that the selection bound",
+            node.display(),
+            stated.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a regular file stands at `path`, through its links. An absent file is none, and every other failure of
 /// the reading refuses with its reason.
 fn file_stands(path: &Path) -> Result<bool, String> {
@@ -1888,6 +1935,7 @@ fn bind_trim(
                     node.display()
                 ));
             }
+            node_states_itself(&selection.runner, node, &runtime)?;
             // The plan binds Node, the entry point by the path that found it, and the launcher where it is
             // another file. Node receives the entry's exact resolved file.
             let mut bound = vec![runtime, bound_entry.clone()];

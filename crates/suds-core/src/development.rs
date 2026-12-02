@@ -224,10 +224,9 @@ struct WalkIdentities {
     marker: Across,
 }
 
-/// Runs `walk`, which measures the store at `store`, between two readings of
-/// the identity of the store and of its `marker`. A plan binds the directory
-/// that a reading names, so a reading counts only where the same directory
-/// stood before the walk and after it.
+/// Runs `walk` between two identity readings of the store and its `marker`.
+/// A plan binds the directory that a reading names, so a reading counts only
+/// where the walk left the same directory standing.
 fn walk_across_identities<T>(
     scan: &mut SharedScan,
     store: &Path,
@@ -1677,10 +1676,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Across, Budget, Environment, Part, Workspace, directory_identity, inspect_from,
-        settled_identity, walk_across_identities,
+        Across, Budget, Environment, Part, WalkIdentities, Workspace, directory_identity,
+        inspect_from, settled_identity, walk_across_identities,
     };
     use crate::scan::SharedScan;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn a_cancelled_scan_reports_each_workspace_that_it_skips() {
@@ -1710,68 +1710,84 @@ mod tests {
         assert_eq!(reported, scan.workspaces);
     }
 
-    /// A store whose marker, as npm's `_cacache`, another directory replaces
-    /// during the walk binds no marker, so a plan cannot bind a directory that
-    /// the walk did not measure.
-    #[test]
-    fn a_marker_replaced_during_the_walk_binds_nothing() {
-        let temp = TempDir::new().unwrap();
-        let store = temp.path().join("npm");
+    /// An npm store and its `_cacache` in a directory of the test's own, after
+    /// a walk that `change` performs on the store and its marker.
+    struct Walked {
+        _directory: TempDir,
+        store: PathBuf,
+        marker: PathBuf,
+        scan: SharedScan,
+        identities: WalkIdentities,
+    }
+
+    fn walked_npm_store(change: impl FnOnce(&Path, &Path)) -> Walked {
+        let directory = TempDir::new().unwrap();
+        let store = directory.path().join("npm");
         let marker = store.join("_cacache");
         fs::create_dir_all(&marker).unwrap();
         let mut scan = SharedScan::default();
         let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| {
-            fs::rename(&marker, store.join("_cacache.measured")).unwrap();
-            fs::create_dir(&marker).unwrap();
+            change(&store, &marker);
         });
-        let store_identity = directory_identity(&store).unwrap();
-        assert_eq!(identities.store, Across::Held(store_identity));
-        assert_eq!(identities.marker, Across::Replaced);
-        assert_eq!(
-            settled_identity(&mut scan, &marker, true, identities.marker),
-            None
+        Walked {
+            _directory: directory,
+            store,
+            marker,
+            scan,
+            identities,
+        }
+    }
+
+    /// A store whose marker, as npm's `_cacache`, another directory replaces
+    /// during the walk binds no marker, so no plan binds an unmeasured
+    /// directory.
+    #[test]
+    fn a_marker_replaced_during_the_walk_binds_nothing() {
+        let mut walked = walked_npm_store(|store, marker| {
+            fs::rename(marker, store.join("_cacache.measured")).unwrap();
+            fs::create_dir(marker).unwrap();
+        });
+        let store_identity = directory_identity(&walked.store).unwrap();
+        assert_eq!(walked.identities.store, Across::Held(store_identity));
+        assert_eq!(walked.identities.marker, Across::Replaced);
+        let marker = walked.marker.clone();
+        let settled = settled_identity(&mut walked.scan, &marker, true, walked.identities.marker);
+        assert_eq!(settled, None);
+        assert!(
+            walked
+                .scan
+                .errors()
+                .iter()
+                .any(|error| error.path == marker)
         );
-        assert!(scan.errors().iter().any(|error| error.path == marker));
     }
 
     /// A store that another directory replaces during its walk binds nothing.
     #[test]
     fn a_store_replaced_during_the_walk_binds_nothing() {
-        let temp = TempDir::new().unwrap();
-        let store = temp.path().join("npm");
-        let marker = store.join("_cacache");
-        fs::create_dir_all(&marker).unwrap();
-        let mut scan = SharedScan::default();
-        let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| {
-            fs::rename(&store, temp.path().join("npm.measured")).unwrap();
-            fs::create_dir_all(&marker).unwrap();
+        let mut walked = walked_npm_store(|store, marker| {
+            fs::rename(store, store.with_file_name("npm.measured")).unwrap();
+            fs::create_dir_all(marker).unwrap();
         });
-        assert_eq!(identities.store, Across::Replaced);
-        assert_eq!(identities.marker, Across::Replaced);
-        assert_eq!(
-            settled_identity(&mut scan, &store, true, identities.store),
-            None
-        );
-        assert!(scan.errors().iter().any(|error| error.path == store));
+        assert_eq!(walked.identities.store, Across::Replaced);
+        assert_eq!(walked.identities.marker, Across::Replaced);
+        let store = walked.store.clone();
+        let settled = settled_identity(&mut walked.scan, &store, true, walked.identities.store);
+        assert_eq!(settled, None);
+        assert!(walked.scan.errors().iter().any(|error| error.path == store));
     }
 
     /// A store and marker that stand through the walk bind the directories
     /// that the walk measured.
     #[test]
     fn a_store_that_stands_through_the_walk_binds_its_marker() {
-        let temp = TempDir::new().unwrap();
-        let store = temp.path().join("npm");
-        let marker = store.join("_cacache");
-        fs::create_dir_all(&marker).unwrap();
-        let mut scan = SharedScan::default();
-        let ((), identities) = walk_across_identities(&mut scan, &store, Some(&marker), |_scan| ());
-        let marker_identity = directory_identity(&marker).unwrap();
+        let mut walked = walked_npm_store(|_store, _marker| ());
+        let marker_identity = directory_identity(&walked.marker).unwrap();
         assert!(marker_identity.is_some());
-        assert_eq!(identities.marker, Across::Held(marker_identity));
-        assert_eq!(
-            settled_identity(&mut scan, &marker, true, identities.marker),
-            marker_identity
-        );
-        assert!(scan.errors().is_empty());
+        assert_eq!(walked.identities.marker, Across::Held(marker_identity));
+        let marker = walked.marker.clone();
+        let settled = settled_identity(&mut walked.scan, &marker, true, walked.identities.marker);
+        assert_eq!(settled, marker_identity);
+        assert!(walked.scan.errors().is_empty());
     }
 }

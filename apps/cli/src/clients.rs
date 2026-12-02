@@ -269,22 +269,23 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
             Some(reason) => writeln!(out, "Suds paused maintenance: {reason}")?,
             None => writeln!(out, "Suds paused maintenance.")?,
         }
-        return write_pressure(out, &report.pressure);
+        write_pressure(out, &report.pressure)?;
+        return write_maintenance_stores(out, report);
     }
     write_pressure(out, &report.pressure)?;
     if !report.standing_approval {
         writeln!(
             out,
-            "The settings hold no standing approval, so Suds measured and changed nothing."
+            "The settings hold no standing approval, so Suds measured the storage and changed nothing."
         )?;
-        return crate::stores::write_store_outcomes(out, &report.unscheduled_stores);
+        return write_maintenance_stores(out, report);
     }
     if report.reclaim.is_none() && report.stores.is_none() {
         writeln!(
             out,
             "Suds observed development storage and changed nothing."
         )?;
-        return crate::stores::write_store_outcomes(out, &report.unscheduled_stores);
+        return write_maintenance_stores(out, report);
     }
     let reclaimed = report.reclaim.as_ref().map_or(0, |run| run.freed_bytes);
     let trimmed = report.stores.as_ref().map_or(0, |run| run.freed_bytes);
@@ -294,6 +295,11 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
         format_bytes(reclaimed),
         format_bytes(trimmed)
     )?;
+    write_maintenance_stores(out, report)
+}
+
+/// Prints why a run trimmed no store, whether or not it knows a store, and the outcome of each store.
+fn write_maintenance_stores(out: &mut impl Write, report: &MaintenanceReport) -> io::Result<()> {
     if let Some(reason) = &report.stores_skipped {
         writeln!(
             out,
@@ -304,8 +310,7 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
     if let Some(stores) = &report.stores {
         crate::stores::write_store_outcomes(out, &stores.stores)?;
     }
-    crate::stores::write_store_outcomes(out, &report.unscheduled_stores)?;
-    Ok(())
+    crate::stores::write_store_outcomes(out, &report.unscheduled_stores)
 }
 
 pub fn arena_command(args: &ArenaArgs) -> ExitCode {

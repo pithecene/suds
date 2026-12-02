@@ -161,11 +161,23 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
         return Ok(());
     }
     let size = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), format_bytes);
+    // Two stores can share an identifier, as two virtual machines do, so a repeated one carries its directory.
+    let label = |store: &StoreOutcome| {
+        let repeated = stores
+            .iter()
+            .filter(|other| other.store == store.store)
+            .count()
+            > 1;
+        match (&store.path, repeated) {
+            (Some(path), true) => format!("{} ({})", store.store, escape(&path.display())),
+            _ => store.store.clone(),
+        }
+    };
     let header = ["STORE", "STATE", "MEASURED", "BUDGET", "BEYOND", "REASON"].map(str::to_owned);
     let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
         .chain(stores.iter().map(|store| {
             vec![
-                store.store.clone(),
+                label(store),
                 state_label(store.state).to_owned(),
                 size(store.after_bytes.or(store.measured_bytes)),
                 size(store.budget_bytes),
@@ -181,7 +193,7 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
             writeln!(
                 out,
                 "{} names no largest entries: {}.",
-                store.store,
+                label(store),
                 escape(unranked)
             )?;
             continue;
@@ -194,7 +206,7 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
         } else {
             ""
         };
-        writeln!(out, "The largest entries of {}{partial}:", store.store)?;
+        writeln!(out, "The largest entries of {}{partial}:", label(store))?;
         for entry in &store.largest {
             writeln!(
                 out,
@@ -202,6 +214,9 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
                 format_bytes(entry.allocated_bytes),
                 escape(&entry.path.display())
             )?;
+        }
+        for error in &store.ranking_errors {
+            writeln!(out, "  {}", escape(error))?;
         }
     }
     Ok(())

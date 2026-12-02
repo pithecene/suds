@@ -865,47 +865,6 @@ fn a_linked_file_counts_once_in_the_ranking() {
     );
 }
 
-/// The shim of a version manager that names no version of its program outside a project starts no program, so the
-/// trim reads as a program that could not start.
-#[test]
-fn a_shim_that_starts_no_program_reads_as_a_failed_launch() {
-    let stubs = Stubs::new();
-    let shim = stubs.dir.path().join("conan-shim");
-    // prose disable commitment/passive: the script quotes mise's own message, which the adapter must recognize
-    program(
-        &shim,
-        "#!/bin/sh\necho 'mise ERROR No version is set for shim: conan' >&2\nexit 1\n",
-        "755",
-    );
-    // prose end
-    let mut programs = stubs.programs();
-    programs.conan = shim;
-    let plan = plan(
-        &scan(vec![store(
-            "conan.cache",
-            Ecosystem::Conan,
-            25,
-            StoreStatus::Present,
-        )]),
-        &programs,
-        NOW,
-    );
-    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        Ok(entry.budget_bytes.unwrap_or(0))
-    })
-    .unwrap();
-    let conan = outcome(&report, "conan.cache");
-    assert_eq!(conan.state, TrimState::FailedToLaunch);
-    assert!(
-        conan
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("started no program")
-    );
-}
-
 /// A store that Suds could not examine states no size, and reads as not measured.
 #[test]
 fn an_unreadable_store_reads_as_not_measured() {
@@ -937,4 +896,53 @@ fn untrimmed(stubs: &Stubs, store_dir: &Path) -> StoresReport {
         Ok(entry.measured_bytes.unwrap())
     })
     .unwrap()
+}
+
+/// The report of Conan's trim through a stand-in at `shims/conan` that prints mise's refusal for the shim of
+/// `program` and fails.
+fn trim_through_shim(stubs: &Stubs, program_named: &str) -> StoresReport {
+    let shims = stubs.dir.path().join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    let conan = shims.join("conan");
+    // prose disable commitment/passive: the script quotes mise's own message, which the adapter must recognize
+    let script = format!(
+        "#!/bin/sh\necho 'mise ERROR No version is set for shim: {program_named}' >&2\nexit 1\n"
+    );
+    // prose end
+    program(&conan, &script, "755");
+    let mut programs = stubs.programs();
+    programs.conan = conan;
+    let conan_store = store("conan.cache", Ecosystem::Conan, 25, StoreStatus::Present);
+    let plan = plan(&scan(vec![conan_store]), &programs, NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.budget_bytes.unwrap_or(0))
+    })
+    .unwrap()
+}
+
+/// The shim of a version manager that names no version of its program outside a project starts no program, so the
+/// trim reads as a program that could not start.
+#[test]
+fn a_shim_that_starts_no_program_reads_as_a_failed_launch() {
+    let stubs = Stubs::new();
+    let report = trim_through_shim(&stubs, "conan");
+    let conan = outcome(&report, "conan.cache");
+    assert_eq!(conan.state, TrimState::FailedToLaunch);
+    assert!(
+        conan
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("started no program")
+    );
+}
+
+/// A program that ran and forwarded a refusal of another program's shim reads as a failed run, since the program
+/// itself started.
+#[test]
+fn a_forwarded_shim_refusal_reads_as_a_failed_run() {
+    let stubs = Stubs::new();
+    let report = trim_through_shim(&stubs, "node");
+    assert_eq!(outcome(&report, "conan.cache").state, TrimState::Failed);
 }

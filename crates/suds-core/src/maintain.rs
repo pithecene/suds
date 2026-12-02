@@ -20,6 +20,7 @@ use crate::clones::Counted;
 use crate::development::{self, DevelopmentScan, Environment, SliceResume, Store, StoreStatus};
 use crate::model::{ReportStatus, TraversalError};
 use crate::organize::journal::Journal;
+use crate::organize::native::NativePath;
 use crate::pressure::{self, Measurement, Pressure, Thresholds};
 use crate::reclaim::execute::{self, Authority, Conditions, ReclaimReport};
 use crate::reclaim::git::Git;
@@ -463,11 +464,21 @@ fn slice_store_measures<'a>(
     stores
         .map(|store| state::StoreMeasure {
             id: store.id.clone(),
-            path: store.path.clone(),
+            path: NativePath::new(store.path.clone()),
             allocated_bytes: store.measure.allocated_bytes,
             measured_at: timestamp::format_utc(now),
         })
         .collect()
+}
+
+/// A store's identity across slices: its identifier and its directory.
+fn store_key(measure: &state::StoreMeasure) -> (String, NativePath) {
+    (measure.id.clone(), measure.path.clone())
+}
+
+/// Orders measures by identifier, then by directory, for a stable report.
+fn sort_measures(measures: &mut [state::StoreMeasure]) {
+    measures.sort_by(|a, b| (&a.id, a.path.as_path()).cmp(&(&b.id, b.path.as_path())));
 }
 
 /// The measures of the stores that the pass completed: each earlier slice's, with this slice's in place of any
@@ -476,17 +487,14 @@ fn store_measures_after(
     prior: &[state::StoreMeasure],
     current: Vec<state::StoreMeasure>,
 ) -> Vec<state::StoreMeasure> {
+    let measured_now: HashSet<(String, NativePath)> = current.iter().map(store_key).collect();
     let mut measures: Vec<state::StoreMeasure> = prior
         .iter()
-        .filter(|measure| {
-            !current
-                .iter()
-                .any(|now| now.id == measure.id && now.path == measure.path)
-        })
+        .filter(|measure| !measured_now.contains(&store_key(measure)))
         .cloned()
         .collect();
     measures.extend(current);
-    measures.sort_by(|a, b| (&a.id, &a.path).cmp(&(&b.id, &b.path)));
+    sort_measures(&mut measures);
     measures
 }
 
@@ -498,25 +506,24 @@ fn unscheduled_outcomes(
     budgets: &Budgets,
     reason: &str,
 ) -> Vec<stores::StoreOutcome> {
-    let current_keys: Vec<(String, PathBuf)> = current
+    let measured_now: HashSet<(String, NativePath)> = current.iter().map(store_key).collect();
+    let earlier: Vec<state::StoreMeasure> = prior
         .iter()
-        .map(|measure| (measure.id.clone(), measure.path.clone()))
+        .filter(|measure| !measured_now.contains(&store_key(measure)))
+        .cloned()
         .collect();
-    let mut known: Vec<(state::StoreMeasure, bool)> = prior
-        .iter()
-        .filter(|measure| !current_keys.contains(&(measure.id.clone(), measure.path.clone())))
-        .map(|measure| (measure.clone(), true))
-        .collect();
-    known.extend(current.into_iter().map(|measure| (measure, false)));
-    known.sort_by(|a, b| (&a.0.id, &a.0.path).cmp(&(&b.0.id, &b.0.path)));
+    let mut known: Vec<state::StoreMeasure> = earlier.clone();
+    known.extend(current);
+    sort_measures(&mut known);
+    let earlier_keys: HashSet<(String, NativePath)> = earlier.iter().map(store_key).collect();
     known
         .into_iter()
-        .map(|(measure, earlier)| {
+        .map(|measure| {
             let budget_bytes = budgets.of(&measure.id);
             let deficit_bytes = budget_bytes
                 .filter(|budget| measure.allocated_bytes > *budget)
                 .map(|budget| measure.allocated_bytes - budget);
-            let reason = if earlier {
+            let reason = if earlier_keys.contains(&store_key(&measure)) {
                 format!(
                     "{reason}, and an earlier slice measured the store at {}",
                     measure.measured_at
@@ -526,7 +533,7 @@ fn unscheduled_outcomes(
             };
             stores::StoreOutcome {
                 store: measure.id,
-                path: Some(crate::organize::native::NativePath::new(measure.path)),
+                path: Some(measure.path),
                 state: stores::TrimState::NotScheduled,
                 reason: Some(reason),
                 measured_bytes: Some(measure.allocated_bytes),
@@ -537,6 +544,7 @@ fn unscheduled_outcomes(
                 deficit_bytes,
                 largest: Vec::new(),
                 largest_complete: None,
+                ranking_errors: Vec::new(),
             }
         })
         .collect()

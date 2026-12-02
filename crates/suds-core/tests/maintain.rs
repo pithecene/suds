@@ -1184,7 +1184,7 @@ fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
     // reads, so only the cursor can supply it.
     let earlier = suds_core::state::StoreMeasure {
         id: "npm.cache".to_owned(),
-        path: npm.clone(),
+        path: suds_core::organize::native::NativePath::new(npm.clone()),
         allocated_bytes: 777,
         measured_at: "2096-10-02T07:06:40Z".to_owned(),
     };
@@ -1252,4 +1252,62 @@ fn an_incomplete_first_scan_names_its_own_reason_for_no_trim() {
         report.incomplete,
         report.outcome
     );
+}
+
+/// A slice that measures a store whole and leaves the pass unfinished writes the store's measure, its directory, and
+/// its time to the cursor, for a later slice to report.
+#[test]
+fn a_bounded_slice_writes_each_measured_store_to_the_cursor() {
+    let fixture = Fixture::new();
+    let npm = fixture.environment.home.as_ref().unwrap().join(".npm");
+    fs::create_dir_all(npm.join("_cacache")).unwrap();
+    fs::write(npm.join("_cacache").join("entry"), "n").unwrap();
+    // The walk measures the stores in a fixed order, and Lima's directory follows npm's, so a slice can complete
+    // npm's store and stop within Lima's.
+    let lima = fixture.environment.home.as_ref().unwrap().join(".lima");
+    fs::create_dir_all(&lima).unwrap();
+    for index in 0..300 {
+        fs::write(lima.join(format!("disk-{index}")), "d").unwrap();
+    }
+    let settings = fixture.settings(true);
+    let git = Git::default();
+    // The search finds a cap of entries whose first slice measures the store and leaves the pass unfinished, since
+    // the scanner's own entries shift with the fixture.
+    for max_entries in 1..=512 {
+        let state = &fixture.directories.state;
+        if state.exists() {
+            fs::remove_dir_all(state).unwrap();
+        }
+        let budget = suds_core::budget::Budget {
+            max_entries: Some(max_entries),
+            pace_every: 0,
+            background_priority: false,
+            ..suds_core::budget::Budget::for_maintenance()
+        };
+        let mut clock = || LATER;
+        suds_core::maintain::maintain_with_budget(
+            &settings,
+            &fixture.context(&git),
+            &budget,
+            &mut clock,
+        )
+        .unwrap();
+        let Some(cursor) =
+            suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor())
+        else {
+            continue;
+        };
+        let Some(measure) = cursor
+            .store_measures
+            .iter()
+            .find(|measure| measure.id == "npm.cache")
+        else {
+            continue;
+        };
+        assert_eq!(measure.path.as_path(), npm);
+        assert!(measure.allocated_bytes > 0);
+        assert!(!measure.measured_at.is_empty());
+        return;
+    }
+    panic!("no cap of entries up to 512 left a cursor with the store's measure");
 }

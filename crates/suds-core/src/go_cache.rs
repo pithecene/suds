@@ -74,14 +74,16 @@ impl Eviction {
     /// that stood unused. A failure to remove one entry leaves the others to
     /// proceed, and the result names the first.
     pub fn run(&self) -> Result<(), String> {
-        let root = self.checked_root()?;
-        self.evict_from(&root)
+        self.run_checked().map_err(|failure| match failure {
+            EvictionFailure::Refused(reason) | EvictionFailure::Failed(reason) => reason,
+        })
     }
 
-    /// Why the eviction refuses before it removes an entry, or none when the cache still stands as the plan named
-    /// it.
-    pub fn refusal(&self) -> Option<String> {
-        self.checked_root().err()
+    /// [`Eviction::run`], which states whether the checks before any removal refused the cache or a removal failed.
+    /// The eviction removes from the directory that its checks opened.
+    pub fn run_checked(&self) -> Result<(), EvictionFailure> {
+        let root = self.checked_root().map_err(EvictionFailure::Refused)?;
+        self.evict_from(&root).map_err(EvictionFailure::Failed)
     }
 
     /// Opens the planned cache and checks that it is still the directory, the layout, and the place that the plan
@@ -402,4 +404,13 @@ mod tests {
         assert_eq!(evict(&root, &candidate), Ok(Outcome::Kept));
         assert_eq!(fs::read_to_string(&path).unwrap(), "another");
     }
+}
+
+/// Why an eviction did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvictionFailure {
+    /// A check before any removal found the cache other than the plan named it.
+    Refused(String),
+    /// A removal failed after the checks passed.
+    Failed(String),
 }

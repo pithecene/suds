@@ -376,6 +376,18 @@ impl Trim {
             .join(" ")
     }
 
+    /// Whether the shim of mise refused to start this trim's own program. Its message names the program, so a
+    /// program that ran and forwarded another shim's refusal does not read as one that never started.
+    fn shim_refused(&self, errors: &str) -> bool {
+        let Some(name) = self.program.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let refusal = format!("{SHIM_REFUSAL}: {name}");
+        errors
+            .lines()
+            .any(|line| line.trim_end().ends_with(&refusal))
+    }
+
     fn run(&self) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
@@ -406,7 +418,7 @@ impl Trim {
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())
-        } else if errors.contains(SHIM_REFUSAL) {
+        } else if self.shim_refused(&errors) {
             // The shim of a version manager refused to start the program, so the program itself never ran.
             Err(TrimFailure::Launch(format!(
                 "the shim {} started no program: {}",
@@ -1049,6 +1061,10 @@ pub struct StoreOutcome {
     /// Why a store beyond its budget names no largest entries, where Suds ranked none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unranked: Option<String>,
+    /// The entries that the ranking could not read, at most [`LARGEST_ENTRIES`] of them, so a partial ranking states
+    /// its gaps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranking_errors: Vec<String>,
 }
 
 /// One entry at a store's top level and its allocated bytes.
@@ -1196,10 +1212,10 @@ fn run_trim(
         command: command.clone(),
     })?;
     let ran = match &entry.decision {
-        Decision::Evict { eviction } => match eviction.refusal() {
-            Some(reason) => Err(TrimFailure::Refused(reason)),
-            None => eviction.run().map_err(TrimFailure::Run),
-        },
+        Decision::Evict { eviction } => eviction.run_checked().map_err(|failure| match failure {
+            crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
+            crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
+        }),
         Decision::Trim { trim } => trim.run(),
         _ => Ok(()),
     };
@@ -1255,17 +1271,23 @@ fn store_outcome(
         (Some(latest), Some(budget)) if latest > budget => Some(latest - budget),
         _ => None,
     };
-    let (largest, largest_complete, unranked) = match (&entry.path, deficit_bytes) {
+    let (largest, largest_complete, unranked, ranking_errors) = match (&entry.path, deficit_bytes) {
         (Some(path), Some(_)) => {
-            let (largest, complete) = largest_entries(path.as_path(), tracker);
-            (largest, Some(complete), None)
+            let (largest, complete, errors) = largest_entries(path.as_path(), tracker);
+            // A ranking that read no entry states the first reason that it could not.
+            let unranked = largest
+                .is_empty()
+                .then(|| errors.first().cloned())
+                .flatten();
+            (largest, Some(complete), unranked, errors)
         }
         (None, Some(_)) => (
             Vec::new(),
             None,
             Some("Suds ranks no entry of the container engine's stores".to_owned()),
+            Vec::new(),
         ),
-        _ => (Vec::new(), None, None),
+        _ => (Vec::new(), None, None, Vec::new()),
     };
     StoreOutcome {
         store: entry.id.clone(),
@@ -1279,6 +1301,7 @@ fn store_outcome(
         largest,
         largest_complete,
         unranked,
+        ranking_errors,
     }
 }
 
@@ -1286,16 +1309,30 @@ fn store_outcome(
 /// states whether Suds read each entry. The walk follows no link and counts against `tracker`, so a run's budget
 /// bounds it. One walk counts each file once, so a file that two entries share by a link or a clone counts toward
 /// the first of them by name.
-fn largest_entries(path: &Path, tracker: &Arc<BudgetTracker>) -> (Vec<Contributor>, bool) {
-    let Ok(children) = std::fs::read_dir(path) else {
-        return (Vec::new(), false);
+fn largest_entries(
+    path: &Path,
+    tracker: &Arc<BudgetTracker>,
+) -> (Vec<Contributor>, bool, Vec<String>) {
+    let mut errors = Vec::new();
+    let children = match std::fs::read_dir(path) {
+        Ok(children) => children,
+        Err(err) => {
+            errors.push(format!("Suds could not list {}: {err}", path.display()));
+            return (Vec::new(), false, errors);
+        }
     };
     let mut complete = true;
     let mut names = Vec::new();
     for child in children {
         match child {
             Ok(child) => names.push(child.path()),
-            Err(_) => complete = false,
+            Err(err) => {
+                complete = false;
+                errors.push(format!(
+                    "Suds could not list an entry of {}: {err}",
+                    path.display()
+                ));
+            }
         }
     }
     names.sort();
@@ -1303,8 +1340,21 @@ fn largest_entries(path: &Path, tracker: &Arc<BudgetTracker>) -> (Vec<Contributo
     let mut ranked = Vec::new();
     for child in names {
         let (measure, survey, _) = development::survey_tree_with(&child, &mut scan, &mut |_, _| {});
-        if scan.is_stopped() || !survey.is_clear() {
+        if !survey.is_clear() {
             complete = false;
+            errors.push(format!(
+                "Suds could not read {} entries beneath {}, and {} mount points lie beneath it",
+                survey.error_count,
+                child.display(),
+                survey.skipped_mount_count
+            ));
+        }
+        if scan.is_stopped() {
+            complete = false;
+            errors.push(format!(
+                "the run's budget stopped the ranking at {}",
+                child.display()
+            ));
         }
         ranked.push(Contributor {
             path: NativePath::new(child),
@@ -1316,7 +1366,8 @@ fn largest_entries(path: &Path, tracker: &Arc<BudgetTracker>) -> (Vec<Contributo
     }
     ranked.sort_by_key(|entry| std::cmp::Reverse(entry.allocated_bytes));
     ranked.truncate(LARGEST_ENTRIES);
-    (ranked, complete)
+    errors.truncate(LARGEST_ENTRIES);
+    (ranked, complete, errors)
 }
 
 /// A store's size after its trim: a directory's allocated bytes, or the

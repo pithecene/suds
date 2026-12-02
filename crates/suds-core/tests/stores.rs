@@ -42,6 +42,7 @@ impl Stubs {
             let version = match name {
                 "conan" => "Conan version 2.0.0",
                 "ccache" => "ccache version 4.9.0",
+                "npm" => "10.9.0",
                 _ => "stub",
             };
             // Each line holds the stub's arguments, the variables that bind
@@ -52,11 +53,8 @@ impl Stubs {
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
-                "node" => program(
-                    &dir.path().join(name),
-                    "#!/bin/sh\nexec /bin/sh \"$@\"\n",
-                    "755",
-                ),
+                // A native program stands in for Node: the shell runs an entry point as Node runs one.
+                "node" => std::os::unix::fs::symlink("/bin/sh", dir.path().join(name)).unwrap(),
                 "pnpm" | "npm" => {
                     let entry = dir.path().join("lib").join(format!("{name}.cjs"));
                     fs::create_dir_all(entry.parent().unwrap()).unwrap();
@@ -125,6 +123,7 @@ fn store(id: &str, ecosystem: Ecosystem, gib: u64, status: StoreStatus) -> Store
             ..Measure::default()
         },
         owner: None,
+        identity: None,
     }
 }
 
@@ -1132,13 +1131,15 @@ impl FakeMise {
     }
 
     /// A Node that logs its own path and runs the entry point through the shell.
+    /// A Node at `path`: a link to the system's shell, a native program that runs an entry point as Node runs one.
     fn node(&self, path: &Path) {
+        self.node_from(path, "/bin/sh");
+    }
+
+    /// A Node at `path` that links to the native program `native`.
+    fn node_from(&self, path: &Path, native: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let script = format!(
-            "#!/bin/sh\necho \"node $0\" >> \"{}\"\nexec /bin/sh \"$@\"\n",
-            self.root().join("log").display()
-        );
-        program(path, &script, "755");
+        std::os::unix::fs::symlink(native, path).unwrap();
     }
 
     /// A pnpm entry point that keeps its packages in the store's directory `layout`, and logs each other command.
@@ -1574,7 +1575,7 @@ fn the_selected_node_runs_the_entry_point_by_its_path() {
     };
     let plan = mise.plan_pnpm(&programs);
     let trim = trim_of_plan(&plan, "pnpm.store");
-    assert_eq!(trim.bound[0].path.as_path(), node.join("bin/node"));
+    assert_eq!(trim.bound[0].lookup.as_path(), node.join("bin/node"));
     // Node receives the exact entry file, so its own search for a module chooses no other.
     assert_eq!(
         trim.entry.as_ref().unwrap().as_path(),
@@ -1592,10 +1593,6 @@ fn the_selected_node_runs_the_entry_point_by_its_path() {
 
     mise.apply(&stubs, &plan, "journal");
     let ran = mise.log();
-    assert!(
-        ran.contains(&format!("node {}", node.join("bin/node").display())),
-        "{ran}"
-    );
     assert!(ran.contains("helper ran"), "{ran}");
     assert!(ran.contains("utility system"), "{ran}");
     assert!(!ran.contains("ambient node"), "{ran}");
@@ -1621,8 +1618,9 @@ fn a_node_link_retargeted_after_the_plan_refuses_the_trim() {
     let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
     let pnpm = mise.entry("npm-pnpm", "12.15.0", "bin", "pnpm", script);
     let node = mise.root().join("installs/node/24.22.1");
-    mise.node(&node.join("bin/node-first"));
-    mise.node(&node.join("bin/node-second"));
+    // Two distinct native programs stand in for two releases of Node.
+    mise.node_from(&node.join("bin/node-first"), "/bin/sh");
+    mise.node_from(&node.join("bin/node-second"), "/bin/bash");
     std::os::unix::fs::symlink(node.join("bin/node-first"), node.join("bin/node")).unwrap();
     mise.list(&[
         listed("npm:pnpm", "12.15.0", &pnpm, false),
@@ -1655,7 +1653,7 @@ fn a_node_beside_the_entry_point_runs_it() {
     mise.list(&[listed("npm:pnpm", "12.15.0", &pnpm, false)]);
     let plan = mise.plan_pnpm(&mise.programs(&stubs));
     let trim = trim_of_plan(&plan, "pnpm.store");
-    assert_eq!(trim.bound[0].path.as_path(), pnpm.join("bin/node"));
+    assert_eq!(trim.bound[0].lookup.as_path(), pnpm.join("bin/node"));
 
     fs::remove_file(pnpm.join("bin/node")).unwrap();
     std::os::unix::fs::symlink(mise.shim("node"), pnpm.join("bin/node")).unwrap();
@@ -1667,7 +1665,7 @@ fn a_node_beside_the_entry_point_runs_it() {
     ]);
     let plan = mise.plan_pnpm(&mise.programs(&stubs));
     let trim = trim_of_plan(&plan, "pnpm.store");
-    assert_eq!(trim.bound[0].path.as_path(), node.join("bin/node"));
+    assert_eq!(trim.bound[0].lookup.as_path(), node.join("bin/node"));
 }
 
 /// npm from Node's distribution runs as npm's own entry point under that installation's Node, so the run never
@@ -1688,7 +1686,10 @@ fn npm_runs_its_entry_point_under_its_installations_node() {
     fs::create_dir_all(cli.parent().unwrap()).unwrap();
     program(
         &cli,
-        &format!("#!/bin/sh\necho \"npm-cli $*\" >> \"{}\"\n", log.display()),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 10.9.0; exit 0; fi\necho \"npm-cli $*\" >> \"{}\"\n",
+            log.display()
+        ),
         "755",
     );
     mise.list(&[listed("node", "24.22.1", &node, false)]);
@@ -1698,7 +1699,7 @@ fn npm_runs_its_entry_point_under_its_installations_node() {
     };
     let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
     let trim = trim_of_plan(&plan, "npm.cache");
-    assert_eq!(trim.bound[0].path.as_path(), node.join("bin/node"));
+    assert_eq!(trim.bound[0].lookup.as_path(), node.join("bin/node"));
     assert_eq!(trim.entry.as_ref().unwrap().as_path(), cli);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
     apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
@@ -2036,7 +2037,7 @@ fn an_npm_that_its_node_cannot_start_blocks_the_trim() {
 /// although npm's entry point runs in its place.
 #[test]
 fn a_distribution_launcher_removed_after_the_plan_refuses_the_trim() {
-    let (stubs, _mise, node, programs) = npm_distribution("#!/bin/sh\nexit 0\n");
+    let (stubs, _mise, node, programs) = npm_distribution("#!/bin/sh\necho 10.9.0\n");
     let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
     assert_eq!(trim_of_plan(&plan, "npm.cache").bound.len(), 3);
     fs::remove_file(node.join("bin/npm")).unwrap();
@@ -2072,4 +2073,57 @@ fn npm_distribution(cli: &str) -> (Stubs, FakeMise, PathBuf, Programs) {
         ..mise.programs(&stubs)
     };
     (stubs, mise, node, programs)
+}
+
+/// An npm older than the `_cacache` layout cannot serve the store, so the plan refuses it.
+#[test]
+fn an_npm_older_than_its_cache_layout_blocks_the_trim() {
+    let (_stubs, _mise, _node, programs) = npm_distribution("#!/bin/sh\necho 4.6.1\n");
+    let plan = plan_one(&programs, "npm.cache", Ecosystem::Npm, 30);
+    let reason = blocked_reason(&plan, "npm.cache");
+    assert!(reason.contains("npm 5 brought"), "{reason}");
+}
+
+/// The selection refuses a program named by a path relative to the caller's directory, and no search stands in
+/// for it.
+#[test]
+fn a_relative_program_path_is_refused() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let programs = Programs {
+        pnpm: PathBuf::from("./pnpm"),
+        ..mise.programs(&stubs)
+    };
+    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    assert!(
+        reason.contains("relative to the caller's directory"),
+        "{reason}"
+    );
+}
+
+/// A store whose directory is not the one that the scan measured blocks the trim, so the plan never binds a measure
+/// to another store.
+#[test]
+fn a_store_that_changed_since_the_scan_blocks_the_trim() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let mut scanned = scan(vec![store(
+        "pnpm.store",
+        Ecosystem::Pnpm,
+        30,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path = mise.root().join("store");
+    // The scan measured another directory at the store's path.
+    scanned.stores[0].identity = Some((0, 0));
+    let plan = plan(&scanned, &mise.programs(&stubs), NOW);
+    let reason = blocked_reason(&plan, "pnpm.store");
+    assert!(
+        reason.contains("changed since the scan measured it"),
+        "{reason}"
+    );
 }

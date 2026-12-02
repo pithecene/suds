@@ -497,6 +497,9 @@ pub fn select<T>(
                 names.join(", ")
             ));
         }
+        // Exports of one version count in the order of their paths, like the selection's tie between equals.
+        let mut active = active;
+        active.sort_by(|a, b| a.program.cmp(&b.program));
         let mut reasons = Vec::new();
         for selected in &active {
             match serves(selected) {
@@ -504,11 +507,19 @@ pub fn select<T>(
                 Err(reason) => reasons.push(reason),
             }
         }
-        return Err(format!(
+        let every_unavailable = reasons.iter().all(|reason| reason.starts_with(UNAVAILABLE));
+        let reason = format!(
             "{name} {}, which mise's global configuration names, cannot serve the store: {}",
             active[0].version,
             reasons.join("; ")
-        ));
+        );
+        // The operator's selection that lacks a tool it needs leaves the store without one, and no other version
+        // stands in.
+        return Err(if every_unavailable {
+            format!("{UNAVAILABLE}: {reason}")
+        } else {
+            reason
+        });
     }
     if found.is_empty() {
         if refusals.is_empty() {

@@ -176,6 +176,19 @@ pub struct Store {
     /// For a toolchain that a checkout fetched into its own tree, that
     /// checkout. A store at a program's own location has no owner.
     pub owner: Option<PathBuf>,
+    /// The device and inode of the directory that the scan measured, where
+    /// it stood, so a plan binds the directory that supplied the measure.
+    pub identity: Option<(u64, u64)>,
+}
+
+/// The device and inode of the directory at `path`, without following a
+/// link, or none where no directory stands there.
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// One directory that the caller named as a place to look for checkouts.
@@ -1066,6 +1079,7 @@ pub(crate) fn inspect_with_tracker(
                 scan.discard_dedup();
                 remaining_stores = true;
             }
+            let identity = present.then(|| directory_identity(&path)).flatten();
             found.stores.push(Store {
                 id: spec.id.to_owned(),
                 class: spec.class,
@@ -1074,6 +1088,7 @@ pub(crate) fn inspect_with_tracker(
                 status,
                 measure,
                 owner: None,
+                identity,
             });
             let errors = scan.error_count();
             report_stores(&mut report, &found.stores, &mut stores_reported, errors);
@@ -1328,6 +1343,7 @@ impl Found {
             }
             Claim::Toolchain(ecosystem) => {
                 let measure = measure_whole(scan, &path);
+                let identity = directory_identity(&path);
                 self.stores.push(Store {
                     id: format!("{}.checkout", ecosystem.label()),
                     class: StoreClass::Toolchain,
@@ -1336,10 +1352,12 @@ impl Found {
                     status: StoreStatus::Present,
                     measure,
                     owner: owner.map(Path::to_path_buf),
+                    identity,
                 });
             }
             Claim::Machine => {
                 let measure = measure_whole(scan, &path);
+                let identity = directory_identity(&path);
                 self.stores.push(Store {
                     id: "lima.machine".to_owned(),
                     class: StoreClass::Machine,
@@ -1348,6 +1366,7 @@ impl Found {
                     status: StoreStatus::Present,
                     measure,
                     owner: owner.map(Path::to_path_buf),
+                    identity,
                 });
             }
             // Build state outside a checkout has no owner, so the profile

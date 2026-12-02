@@ -468,6 +468,9 @@ impl Trim {
     fn command(&self) -> Option<Command> {
         let mut command = Command::new(self.bound.first()?.lookup.as_path());
         command.args(self.arguments_of(&self.arguments));
+        for name in preloads() {
+            command.env_remove(name);
+        }
         for (name, path) in &self.environment {
             command.env(name, path.as_path());
         }
@@ -511,7 +514,7 @@ impl Trim {
                 .iter()
                 .map(|(name, path)| (OsString::from(name), path.as_path().as_os_str().to_owned()))
                 .collect(),
-            env_remove: Vec::new(),
+            env_remove: preloads(),
             stdin: None,
         });
         let answer = match output {
@@ -549,11 +552,21 @@ impl Trim {
             .any(|line| line.trim_end().ends_with(&refusal))
     }
 
-    fn run(&self) -> Result<(), TrimFailure> {
+    fn run(&self, stopped: &dyn Fn() -> bool) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
         if let Some(reason) = self.refusal().or_else(|| self.layout_refusal()) {
             return Err(TrimFailure::Refused(reason));
+        }
+        // The layout's question ran a program of its own, so the files and directories must still stand after it,
+        // and a stop of the run's budget during the question holds the trim.
+        if let Some(reason) = self.refusal() {
+            return Err(TrimFailure::Refused(reason));
+        }
+        if stopped() {
+            return Err(TrimFailure::Stopped(
+                "the run's budget stopped before the trim started".to_owned(),
+            ));
         }
         // The run starts the bound program, which the check above found unchanged, and a plan that bound no program
         // starts none.
@@ -602,6 +615,8 @@ enum TrimFailure {
     Launch(String),
     /// The program ran and failed.
     Run(String),
+    /// The run's budget stopped before the program started.
+    Stopped(String),
 }
 
 impl TrimFailure {
@@ -609,7 +624,8 @@ impl TrimFailure {
         match self {
             TrimFailure::Refused(reason)
             | TrimFailure::Launch(reason)
-            | TrimFailure::Run(reason) => reason,
+            | TrimFailure::Run(reason)
+            | TrimFailure::Stopped(reason) => reason,
         }
     }
 
@@ -618,6 +634,7 @@ impl TrimFailure {
             TrimFailure::Refused(_) => TrimState::Blocked,
             TrimFailure::Launch(_) => TrimState::FailedToLaunch,
             TrimFailure::Run(_) => TrimState::Failed,
+            TrimFailure::Stopped(_) => TrimState::Stopped,
         }
     }
 }
@@ -779,6 +796,10 @@ pub struct Entry {
     /// The store's size, or none where Suds could not measure it.
     pub measured_bytes: Option<u64>,
     pub budget_bytes: Option<u64>,
+    /// The device and inode of the directory that the scan measured, so the plan binds the store that supplied
+    /// its measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<(u64, u64)>,
     #[serde(flatten)]
     pub decision: Decision,
 }
@@ -1021,6 +1042,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             // Suds could not examine an unreadable store, so its walk states no size.
             measured_bytes: (store.status != StoreStatus::Unreadable).then_some(measured),
             budget_bytes: budget,
+            identity: store.identity,
             decision,
         });
     }
@@ -1031,6 +1053,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             path: None,
             measured_bytes: None,
             budget_bytes: None,
+            identity: None,
             decision: Decision::Audit {
                 reason: reason.clone(),
             },
@@ -1080,6 +1103,12 @@ fn locate(program: &Path, search: &[PathBuf]) -> Result<Option<PathBuf>, String>
         }
     }
     Ok(None)
+}
+
+/// The variables through which Node loads code before a program's own, such as a project's module that
+/// `NODE_OPTIONS` names. A probe and a trim run without them, so no discovery runs a project's script.
+fn preloads() -> Vec<OsString> {
+    vec![OsString::from("NODE_OPTIONS")]
 }
 
 /// The search path of a command that the selected Node runs: Node's directory first, for any program that the
@@ -1389,6 +1418,10 @@ impl ProgramSelection {
     ) -> Result<(PathBuf, T), String> {
         let listing = self.listing(origin, target)?;
         let (selected, carried) = installed::select(&listing, name, &mut |candidate| {
+            // A program that mise lists may itself lead to another manager's dispatcher.
+            if let Some(reason) = dispatcher(&candidate.program) {
+                return Err(reason);
+            }
             serves(self, &candidate.program)
         })?;
         Ok((selected.program, carried))
@@ -1400,6 +1433,14 @@ impl ProgramSelection {
         program: &Path,
         serves: &mut dyn FnMut(&mut Self, &Path) -> Result<T, String>,
     ) -> Result<(PathBuf, T), String> {
+        // A relative path names a place in the caller's directory, and each trim runs from the root, so the
+        // selection refuses it rather than search for it.
+        if !program.is_absolute() && program.components().count() > 1 {
+            return Err(format!(
+                "{} names a path relative to the caller's directory",
+                program.display()
+            ));
+        }
         if let Some(found) = locate(program, &self.inherited)? {
             return self.candidate(&found, serves);
         }
@@ -1453,13 +1494,15 @@ impl ProgramSelection {
                 continue;
             };
             let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
-            entry.decision = match bind_trim(self, programs, trim, &entry.id, store.as_deref()) {
-                Ok(trim) => Decision::Trim { trim },
-                Err(reason) if reason.starts_with(installed::UNAVAILABLE) => {
-                    Decision::Unavailable { reason }
-                }
-                Err(reason) => Decision::Blocked { reason },
-            };
+            let measured = entry.identity;
+            entry.decision =
+                match bind_trim(self, programs, trim, &entry.id, store.as_deref(), measured) {
+                    Ok(trim) => Decision::Trim { trim },
+                    Err(reason) if reason.starts_with(installed::UNAVAILABLE) => {
+                        Decision::Unavailable { reason }
+                    }
+                    Err(reason) => Decision::Blocked { reason },
+                };
         }
     }
 }
@@ -1511,7 +1554,7 @@ fn ask(
             args,
             current_dir: Some(PathBuf::from("/")),
             env_set: variables,
-            env_remove: Vec::new(),
+            env_remove: preloads(),
             stdin: None,
         })
         .map_err(|err| format!("it could not answer: {err}"))?;
@@ -1608,9 +1651,18 @@ fn serves_layout(
         }
         // The program npm must start under the Node that runs it, so a release that needs a newer Node never reaches
         // the trim.
+        // npm 5 brought the `_cacache` layout that the trim removes, so an earlier npm cannot serve the store.
         ("npm.cache", _) => {
-            ask(runner, program, &[OsStr::new("--version")], variables)?;
-            Ok(None)
+            let answer = ask(runner, program, &[OsStr::new("--version")], variables)?;
+            let version =
+                stated_version(&answer, "").ok_or_else(|| "it states no version".to_owned())?;
+            if version.at_least(&[5]) {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "it is npm {version:?}, and npm 5 brought the cache layout that the store holds"
+                ))
+            }
         }
         // The store's database beneath `p` proves Conan 2's layout, which Conan 1 does not read.
         ("conan.cache", _) => {
@@ -1718,6 +1770,7 @@ fn bind_trim(
     trim: &Trim,
     id: &str,
     store: Option<&Path>,
+    measured: Option<(u64, u64)>,
 ) -> Result<Trim, String> {
     let inherited = selection.inherited.clone();
     let name = trim
@@ -1726,59 +1779,81 @@ fn bind_trim(
         .and_then(OsStr::to_str)
         .unwrap_or("")
         .to_owned();
-    let mut serves =
-        |selection: &mut ProgramSelection, candidate: &Path| -> Result<Served, String> {
-            let alone = Invocation {
-                program: candidate,
-                entry: None,
-            };
-            if !runs_on_node(id) {
-                let bound = vec![Executable::bind(candidate)?];
-                return ask_bound(selection, trim, id, store, &alone, bound, None);
+    let mut serves = |selection: &mut ProgramSelection,
+                      candidate: &Path|
+     -> Result<Served, String> {
+        let alone = Invocation {
+            program: candidate,
+            entry: None,
+        };
+        if !runs_on_node(id) {
+            let bound = vec![Executable::bind(candidate)?];
+            return ask_bound(selection, trim, id, store, &alone, bound, None);
+        }
+        let (launch, program) = launch_of(candidate, &name)?;
+        let (entry, beside) = match launch {
+            // A native pnpm keeps the search path without its relative directories, like every other trim.
+            Launch::Native => {
+                let search = search_with(None, &inherited)?;
+                return ask_bound(
+                    selection,
+                    trim,
+                    id,
+                    store,
+                    &alone,
+                    vec![program],
+                    Some(search),
+                );
             }
-            let (launch, program) = launch_of(candidate, &name)?;
-            let (entry, beside) = match launch {
-                // A native pnpm keeps the search path without its relative directories, like every other trim.
-                Launch::Native => {
-                    let search = search_with(None, &inherited)?;
-                    return ask_bound(
-                        selection,
-                        trim,
-                        id,
-                        store,
-                        &alone,
-                        vec![program],
-                        Some(search),
-                    );
-                }
-                Launch::Entry { entry, node } => (entry, node),
-            };
-            // The Node beside the program, or else the Node that the whole selection finds, mise's listing included.
-            let node = match beside {
-                Some(beside) => selection.candidate(&beside, &mut |_, _| Ok(()))?.0,
-                None => selection.program(&programs.node, &mut |_, _| Ok(()))?.0,
-            };
-            // A dispatcher of another version manager chooses its Node at each run, so it binds no runtime.
-            if let Some(reason) = dispatcher(&node) {
+            Launch::Entry { entry, node } => (entry, node),
+        };
+        // The entry point that Node runs must be no proxy of Corepack, which may download its program.
+        if installed::corepack_proxy(&entry, &name)? {
+            return Err(format!(
+                "{} is a proxy of Corepack, which may download its program",
+                entry.display()
+            ));
+        }
+        // Each candidate Node answers the question with the entry point, so the selection prefers an older Node
+        // that serves the store to a newer one that cannot run it.
+        let mut with_node = |selection: &mut ProgramSelection,
+                             node: &Path|
+         -> Result<Served, String> {
+            // A dispatcher of another version manager chooses its Node at each run, and a script stands in
+            // for a Node that no binding proves, so only a native Node binds.
+            if let Some(reason) = dispatcher(node) {
                 return Err(reason);
             }
-            // The plan binds Node, the entry point by the path that found it, and the launcher where it is another
-            // file. Node receives the entry's exact resolved file.
-            let mut bound = vec![Executable::bind(&node)?];
+            let runtime = Executable::bind(node)?;
+            if !native_program(&runtime)? {
+                return Err(format!(
+                    "{} is a launcher of Node, not Node itself, so no binding proves which Node runs",
+                    node.display()
+                ));
+            }
+            // The plan binds Node, the entry point by the path that found it, and the launcher where it is
+            // another file. Node receives the entry's exact resolved file.
+            let mut bound = vec![runtime];
             if entry == program.lookup.as_path() {
-                bound.push(program);
+                bound.push(program.clone());
             } else {
                 bound.push(Executable::bind(&entry)?);
-                bound.push(program);
+                bound.push(program.clone());
             }
             let exact = bound[1].path.as_path().to_path_buf();
             let search = search_with(node.parent(), &inherited)?;
             let invocation = Invocation {
-                program: &node,
+                program: node,
                 entry: Some(&exact),
             };
             ask_bound(selection, trim, id, store, &invocation, bound, Some(search))
         };
+        let (_, served) = match beside {
+            Some(beside) => selection.candidate(&beside, &mut with_node)?,
+            None => selection.program(&programs.node, &mut with_node)?,
+        };
+        Ok(served)
+    };
     let (_, served) = selection.program(&trim.program, &mut serves)?;
     // A program that the command resolved before its plan, as Docker for the engine's reading, must be the file that
     // supplied those measures, whatever file the selection takes now.
@@ -1819,7 +1894,20 @@ fn bind_trim(
     // The run checks the store and its layout's directory again, so a link swapped in after the plan carries no
     // removal outside the store.
     if let Some(store) = store {
-        trim.directories.push(BoundDirectory::bind(store)?);
+        let bound = BoundDirectory::bind(store)?;
+        // The store that the plan binds must be the directory whose measure the plan carries.
+        if measured.is_some() && bound.identity != measured {
+            return Err(format!(
+                "{} changed since the scan measured it",
+                store.display()
+            ));
+        }
+        trim.directories.push(bound);
+        // The trim of npm removes `_cacache`, which is also its marker, so that directory binds too.
+        if id == "npm.cache" {
+            trim.directories
+                .push(BoundDirectory::bind(&store.join("_cacache"))?);
+        }
     }
     if let (Some(store), Some(layout)) = (store, served.layout) {
         trim.unlinked.push(NativePath::new(store.to_path_buf()));
@@ -1857,6 +1945,7 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             path: None,
             measured_bytes: Some(measured),
             budget_bytes: budget,
+            identity: None,
             decision,
         });
     }
@@ -1872,6 +1961,7 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
                     .sum(),
             ),
             budget_bytes: None,
+            identity: None,
             decision: Decision::AwaitsPerson {
                 names: usage
                     .unused_named_volumes
@@ -1887,6 +1977,7 @@ fn engine_entries(usage: &EngineUsage, inputs: &Inputs<'_>) -> Vec<Entry> {
             path: None,
             measured_bytes: Some(usage.volumes_in_use.iter().map(|(_, bytes)| bytes).sum()),
             budget_bytes: None,
+            identity: None,
             decision: Decision::Audit {
                 reason: volumes_in_use_reason(&usage.volumes_in_use),
             },
@@ -2138,7 +2229,7 @@ fn run_trim(
             crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
             crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
         }),
-        Decision::Trim { trim } => trim.run(),
+        Decision::Trim { trim } => trim.run(&|| tracker.is_stopped()),
         _ => Ok(()),
     };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.
@@ -2348,5 +2439,20 @@ mod launch_tests {
         let started = trim.command().unwrap().output();
         assert!(started.is_err(), "{started:?}");
         assert!(!log.exists());
+    }
+
+    /// The command that a trim starts carries no variable through which Node loads a project's code first.
+    #[test]
+    fn a_trim_starts_without_node_preloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let node = dir.path().join("node");
+        fs::write(&node, "#!/bin/sh\n").unwrap();
+        let mut trim = Trim::new(&node, vec![word("store")], "test");
+        trim.bound = vec![Executable::bind(&node).unwrap()];
+        let command = trim.command().unwrap();
+        let removed = command
+            .get_envs()
+            .any(|(name, value)| name == "NODE_OPTIONS" && value.is_none());
+        assert!(removed);
     }
 }

@@ -101,6 +101,13 @@ steps:
    Git to sign the tag when `user.signingkey` names a key, and Git's own
    `tag.gpgSign` setting can sign it otherwise. The workflow checks no
    signature.
+
+   The notes' References section links each pull request to its page,
+   followed by what the change does, as in
+   `[#12](https://github.com/pithecene/suds/pull/12): trim the npm cache`.
+   The author takes each reference from `git log vW.X.Y..main`, where
+   `vW.X.Y` is the previous release, so each one names a commit that the
+   tag holds.
 3. The tag starts the release workflow. Its release check runs the release
    gate on the changelog and on the tag's notes, and confirms that
    `Cargo.toml` states the tag's version. `task check` runs at the tag on

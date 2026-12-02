@@ -44,7 +44,7 @@ nix = { version = "=0.31.4", features = ["resource"] }
 # with separate helper process groups and preserves removal lock exclusion.
 ctrlc = { version = "=3.5.3", features = ["termination"] }
 tempfile = "=3.27.0"
-jiff = "=1.0.2"
+jiff = "=1.0.3"
 # The Swift bindings of the macOS window (decision 0005).
 uniffi = "=0.33.0"
 slint = "=1.19.0"

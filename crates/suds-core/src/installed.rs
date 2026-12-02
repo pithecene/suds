@@ -293,6 +293,10 @@ pub struct Installation {
     pub active: bool,
 }
 
+/// The opening of each reason that no installed tool exists for a store, apart from a tool that exists and cannot
+/// serve it. The store keeps its measure, and its report names the missing capability.
+pub const UNAVAILABLE: &str = "no installed tool can maintain the store";
+
 /// The variables of each call to mise: offline, so a call reaches no network and installs nothing.
 fn offline() -> Vec<(OsString, OsString)> {
     vec![(OsString::from("MISE_OFFLINE"), OsString::from("1"))]
@@ -497,7 +501,7 @@ pub fn select<T>(
         }
     }
     if found.is_empty() {
-        let mut reason = format!("mise installed no version of {name}");
+        let mut reason = format!("{UNAVAILABLE}: mise installed no version of {name}");
         if !refusals.is_empty() {
             reason.push_str(&format!(", apart from {}", refusals.join("; ")));
         }

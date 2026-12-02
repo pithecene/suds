@@ -650,6 +650,9 @@ pub enum Decision {
     /// The store exceeds its budget and Suds trims it, but a check that the
     /// trim needs failed, so the trim waits for a later plan.
     Blocked { reason: String },
+    /// The store exceeds its budget, and no installed tool can maintain it.
+    /// The store keeps its measure, and the reason names the missing tool.
+    Unavailable { reason: String },
     /// The entries hold data that no program can regenerate, so they wait
     /// for a person.
     AwaitsPerson { names: Vec<String> },
@@ -1255,7 +1258,8 @@ impl ProgramSelection {
     ) -> Result<(PathBuf, T), String> {
         let found = locate(program, &self.inherited)?.ok_or_else(|| {
             format!(
-                "no program {} stands on the search path or in a version manager's directory",
+                "{}: no program {} stands on the search path or in a version manager's directory",
+                installed::UNAVAILABLE,
                 program.display()
             )
         })?;
@@ -1287,6 +1291,9 @@ impl ProgramSelection {
             let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
             entry.decision = match bind_trim(self, programs, trim, &entry.id, store.as_deref()) {
                 Ok(trim) => Decision::Trim { trim },
+                Err(reason) if reason.starts_with(installed::UNAVAILABLE) => {
+                    Decision::Unavailable { reason }
+                }
                 Err(reason) => Decision::Blocked { reason },
             };
         }
@@ -1465,6 +1472,29 @@ fn serves_layout(
     }
 }
 
+/// The layouts of the pnpm store at `store` other than `layout`: each directory named `v` and a version number. The
+/// listing reads names alone.
+fn other_layouts(store: &Path, layout: &Path) -> Result<Vec<String>, String> {
+    let entries =
+        fs::read_dir(store).map_err(|err| format!("could not read {}: {err}", store.display()))?;
+    let mut others = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("could not read {}: {err}", store.display()))?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let versioned = text
+            .strip_prefix('v')
+            .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
+        if versioned && entry.path() != layout {
+            others.push(text.to_owned());
+        }
+    }
+    others.sort();
+    Ok(others)
+}
+
 /// What one candidate carries out of the selection's question: the files that answered, the entry point that Node
 /// ran, the search path that it answered under, and the directory of the store's layout.
 struct Served {
@@ -1549,7 +1579,10 @@ fn bind_trim(
                 Some(beside) => selection.candidate(&beside, &mut |_, _| Ok(()))?.0,
                 None => {
                     if locate(&programs.node, &inherited)?.is_none() {
-                        return Err("no node stands to run it".to_owned());
+                        return Err(format!(
+                            "{}: no node stands to run it",
+                            installed::UNAVAILABLE
+                        ));
                     }
                     selection.program(&programs.node, &mut |_, _| Ok(()))?.0
                 }
@@ -1595,6 +1628,19 @@ fn bind_trim(
         trim.environment.retain(|(name, _)| name != "PATH");
         trim.environment
             .push(("PATH".to_owned(), NativePath::new(PathBuf::from(search))));
+    }
+    // A trim of pnpm acts on its own layout alone, so the plan names each other layout of the store, which no
+    // selected pnpm serves.
+    if let (Some(store), Some(layout)) = (store, served.layout.as_deref()) {
+        let others = other_layouts(store, layout)?;
+        if !others.is_empty() {
+            trim.removes = format!(
+                "{} in the layout {}, while no selected pnpm serves {}",
+                trim.removes,
+                layout.file_name().unwrap_or_default().to_string_lossy(),
+                others.join(", ")
+            );
+        }
     }
     // The run checks the store and its layout's directory again, so a link swapped in after the plan carries no
     // removal outside the store.
@@ -1826,6 +1872,7 @@ pub fn apply_with_tracker(
             Decision::Audit { reason } => (TrimState::Unsupported, Some(reason.clone())),
             Decision::Keep { reason } => (TrimState::Protected, Some(reason.clone())),
             Decision::Blocked { reason } => (TrimState::Blocked, Some(reason.clone())),
+            Decision::Unavailable { reason } => (TrimState::Unsupported, Some(reason.clone())),
             Decision::AwaitsPerson { names } => (
                 TrimState::Protected,
                 Some(format!(

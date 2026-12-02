@@ -674,7 +674,7 @@ fn a_program_beyond_the_search_path_runs_with_the_known_places_on_its_path() {
     let plan_named = plan(&scanned, &named, NOW);
     assert!(matches!(
         &plan_named.entries[0].decision,
-        Decision::Blocked { reason } if reason.contains("no program")
+        Decision::Unavailable { reason } if reason.contains("no program")
     ));
 }
 
@@ -809,7 +809,8 @@ fn reports_each_stores_state_apart() {
 
     assert_eq!(report.stores.len(), plan.entries.len());
     let state = |id: &str| outcome(&report, id).state;
-    assert_eq!(state("conan.cache"), TrimState::Blocked);
+    // No installed Conan exists, so the store keeps its measure and reads as a store that no tool can maintain.
+    assert_eq!(state("conan.cache"), TrimState::Unsupported);
     assert_eq!(state("go.module-cache"), TrimState::FailedToLaunch);
     // The fixture's directory is no cache of Go, so the eviction refuses before it removes an entry.
     assert_eq!(state("go.build-cache"), TrimState::Blocked);
@@ -1432,7 +1433,11 @@ fn a_program_that_no_search_finds_blocks_the_trim() {
     let mise = FakeMise::new();
     let programs = mise.programs(&stubs);
     fs::remove_file(mise.root().join("bin/mise")).unwrap();
-    let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
+    let plan = mise.plan_pnpm(&programs);
+    let reason = match decision(&plan, "pnpm.store") {
+        Decision::Unavailable { reason } => reason.clone(),
+        other => panic!("pnpm.store reads as available: {other:?}"),
+    };
     assert!(reason.contains("no program"), "{reason}");
 }
 
@@ -1755,4 +1760,123 @@ fn a_dispatcher_of_another_version_manager_blocks_the_trim() {
     };
     let reason = blocked_reason(&mise.plan_pnpm(&programs), "pnpm.store");
     assert!(reason.contains("dispatcher of asdf"), "{reason}");
+}
+
+/// A store without any installed tool keeps its measure, and the plan and the run name the missing capability, apart
+/// from a store whose tool failed a check.
+#[test]
+fn a_store_without_a_tool_keeps_its_measure_and_names_the_missing_capability() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    mise.list(&[]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    let entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pnpm.store")
+        .unwrap();
+    assert_eq!(entry.measured_bytes, Some(30 * GIB));
+    match &entry.decision {
+        Decision::Unavailable { reason } => {
+            assert!(
+                reason.contains("mise installed no version of pnpm"),
+                "{reason}"
+            );
+        }
+        other => panic!("pnpm.store reads as available: {other:?}"),
+    }
+    let pnpm = mise.apply(&stubs, &plan, "journal");
+    assert_eq!(pnpm.state, TrimState::Unsupported);
+    assert_eq!(pnpm.measured_bytes, Some(30 * GIB));
+    assert!(pnpm.reason.unwrap().contains("no installed tool"));
+}
+
+/// A store that holds two layouts, of which only one has a qualified pnpm, trims that layout alone, and the plan
+/// names the layout that no selected pnpm serves.
+#[test]
+fn a_store_with_two_layouts_trims_only_the_served_one() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v10")).unwrap();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    let trim = trim_of_plan(&plan, "pnpm.store");
+    assert!(
+        trim.removes.contains("in the layout v11"),
+        "{}",
+        trim.removes
+    );
+    assert!(
+        trim.removes.contains("no selected pnpm serves v10"),
+        "{}",
+        trim.removes
+    );
+    let unlinked: Vec<&Path> = trim.unlinked.iter().map(|path| path.as_path()).collect();
+    assert!(unlinked.contains(&mise.root().join("store/v11").as_path()));
+    assert!(!unlinked.contains(&mise.root().join("store/v10").as_path()));
+}
+
+/// Two installations that both serve one store leave one entry and one measure for the store, and the selection
+/// binds one of them.
+#[test]
+fn installations_that_share_a_store_measure_it_once() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let older = mise.pnpm("12.11.2", "v11");
+    let newer = mise.pnpm("12.15.0", "v11");
+    mise.list(&[
+        listed("pnpm", "12.11.2", &older, false),
+        listed("pnpm", "12.15.0", &newer, false),
+    ]);
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    let entries = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.id == "pnpm.store")
+        .count();
+    assert_eq!(entries, 1);
+    assert_eq!(bound_program(&plan, "pnpm.store"), newer.join("pnpm"));
+}
+
+/// A scheduler's short search path finds mise's shim among the known places, and an interactive search path finds it
+/// on the path itself. Both select and bind the same installation.
+#[test]
+fn a_short_search_path_selects_as_an_interactive_one_does() {
+    use suds_core::development::Environment;
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let installation = mise.pnpm("12.15.0", "v11");
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    let home = mise.root().join("home");
+    let shims = home.join(".local/share/mise/shims");
+    fs::create_dir_all(&shims).unwrap();
+    std::os::unix::fs::symlink(mise.root().join("bin/mise"), shims.join("pnpm")).unwrap();
+    let resolve = |path: PathBuf| {
+        let environment = Environment {
+            home: Some(home.clone()),
+            variables: [("PATH".to_owned(), path.into())].into(),
+        };
+        let found = Programs::resolved(&environment).programs;
+        let programs = Programs {
+            pnpm: found.pnpm,
+            mise: mise.root().join("bin/mise"),
+            node: stubs.programs().node,
+            search: Some(mise.root().join("ambient")),
+            ..stubs.programs()
+        };
+        bound_program(&mise.plan_pnpm(&programs), "pnpm.store")
+    };
+    let short = resolve(PathBuf::from("/usr/bin:/bin"));
+    let interactive = resolve(
+        std::env::join_paths([shims.clone(), PathBuf::from("/usr/bin")])
+            .unwrap()
+            .into(),
+    );
+    assert_eq!(short, installation.join("pnpm"));
+    assert_eq!(interactive, short);
 }

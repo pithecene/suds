@@ -1611,11 +1611,9 @@ fn a_go_cache_without_a_recorded_identity_plans_no_eviction() {
     assert!(reason.contains("recorded no identity"), "{reason}");
 }
 
-/// An earlier mise offers no `bin-paths --json`, so the selection asks it for the directories that it exports and
-/// finds the program there. Such a directory may stand apart from `bin`, as aqua's Docker keeps its program in
-/// `docker`.
-#[test]
-fn an_earlier_mise_without_json_programs_still_selects_the_installation() {
+/// A fake earlier mise that offers no `bin-paths --json` and lists pnpm 12.15.0, whose program stands in the
+/// installation's `tool` directory, which the plain answer names.
+fn earlier_mise_with_pnpm_in_tool() -> (Stubs, FakeMise, PathBuf) {
     let stubs = Stubs::new();
     let mise = FakeMise::new();
     fs::create_dir(mise.root().join("store/v11")).unwrap();
@@ -1628,10 +1626,80 @@ fn an_earlier_mise_without_json_programs_still_selects_the_installation() {
         format!("{}\n", installation.join("tool").display()),
     )
     .unwrap();
+    (stubs, mise, installation)
+}
+
+/// An earlier mise offers no `bin-paths --json`, so the selection asks it for the directories that it exports and
+/// finds the program there. Such a directory may stand apart from `bin`, as aqua's Docker keeps its program in
+/// `docker`.
+#[test]
+fn an_earlier_mise_without_json_programs_still_selects_the_installation() {
+    let (stubs, mise, installation) = earlier_mise_with_pnpm_in_tool();
+    // A broken link beside the program is no program, and the selection passes it by.
+    std::os::unix::fs::symlink(
+        installation.join("absent"),
+        installation.join("tool/broken"),
+    )
+    .unwrap();
     let plan = mise.plan_pnpm(&mise.programs(&stubs));
     assert_eq!(
         bound_program(&plan, "pnpm.store"),
         installation.join("tool/pnpm")
+    );
+    // The plain call names each installed version, since mise without one lists only its active tools.
+    assert!(
+        mise.calls()
+            .lines()
+            .any(|call| call.ends_with("bin-paths pnpm@12.15.0")),
+        "{}",
+        mise.calls()
+    );
+}
+
+/// A program of an earlier mise's listing that no reading can resolve, as a loop of links, refuses the listing with its
+/// path and cause, rather than passing it by.
+#[test]
+fn an_unreadable_program_of_an_earlier_mise_blocks_the_store() {
+    let (stubs, mise, installation) = earlier_mise_with_pnpm_in_tool();
+    let looped = installation.join("tool/looped");
+    std::os::unix::fs::symlink(&looped, &looped).unwrap();
+    let programs = Programs {
+        pnpm: mise.shim("pnpm"),
+        ..mise.programs(&stubs)
+    };
+    let plan = mise.plan_pnpm(&programs);
+    let reason = match decision(&plan, "pnpm.store") {
+        Decision::Blocked { reason } | Decision::Unavailable { reason } => reason.clone(),
+        other => panic!("pnpm.store reads as no refusal: {other:?}"),
+    };
+    assert!(reason.contains("looped"), "{reason}");
+}
+
+/// A directory that the plain answer names outside every installed version, or through `..`, lends no program to the
+/// installation that it names.
+#[test]
+fn an_earlier_mise_directory_outside_its_installation_lends_no_program() {
+    let stubs = Stubs::new();
+    let mise = FakeMise::new();
+    fs::create_dir(mise.root().join("store/v11")).unwrap();
+    let script = "#!/bin/sh\nif [ \"$1\" = store ]; then echo \"$4/v11\"; fi\n";
+    let installation = mise.entry("pnpm", "12.15.0", "tool", "pnpm", script);
+    let sibling = mise.entry("other", "1.0.0", "tool", "pnpm", script);
+    mise.list(&[listed("pnpm", "12.15.0", &installation, false)]);
+    fs::write(mise.root().join("without-json"), "").unwrap();
+    let escaping = installation.join("../../other/1.0.0/tool");
+    assert!(escaping.join("pnpm").exists());
+    assert!(sibling.join("tool/pnpm").exists());
+    fs::write(
+        mise.root().join("bin-dirs.txt"),
+        format!("{}\nrelative/tool\n", escaping.display()),
+    )
+    .unwrap();
+    let plan = mise.plan_pnpm(&mise.programs(&stubs));
+    assert!(
+        !matches!(decision(&plan, "pnpm.store"), Decision::Trim { .. }),
+        "{:?}",
+        decision(&plan, "pnpm.store")
     );
 }
 

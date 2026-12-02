@@ -329,6 +329,36 @@ fn ask_mise(
     Ok(output.stdout)
 }
 
+/// The directories that the plain `bin-paths` answer names, one native path to a line. Only an absolute directory
+/// without `.` or `..` within an installed version counts. No reported path then leads the listing beside the
+/// installation that it names, and none resolves against Suds's own working directory.
+fn exported_directories(answer: &[u8], tools: &BTreeMap<String, Vec<Listed>>) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let installations: Vec<&Path> = tools
+        .values()
+        .flatten()
+        .filter(|listed| listed.installed)
+        .map(|listed| listed.install_path.as_path())
+        .collect();
+    answer
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(std::ffi::OsStr::from_bytes(line)))
+        .filter(|path| {
+            path.is_absolute()
+                && path.components().all(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    )
+                })
+                && installations
+                    .iter()
+                    .any(|installation| path.starts_with(installation))
+        })
+        .collect()
+}
+
 /// The call `bin-paths` with each installed version, as `tool@version`.
 fn arguments_without_json(tools: &BTreeMap<String, Vec<Listed>>) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = vec!["bin-paths".into()];
@@ -397,12 +427,7 @@ impl Listing {
                 Err(reason) if reason.contains("unexpected argument '--json'") => {
                     let plain: Vec<OsString> = arguments_without_json(&tools);
                     let output = ask_mise(mise, plain, runner)?;
-                    let directories: Vec<PathBuf> = String::from_utf8_lossy(&output)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(PathBuf::from)
-                        .collect();
+                    let directories = exported_directories(&output, &tools);
                     exports_in(&directories)?
                 }
                 Err(reason) => return Err(reason),

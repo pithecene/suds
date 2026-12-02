@@ -4,14 +4,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+use suds_core::budget::{Budget, BudgetTracker};
 use suds_core::development::{DevelopmentScan, Ecosystem, Store, StoreClass, StoreStatus};
 use suds_core::model::Measure;
 use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, read};
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
-    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoresPlan, StoresReport,
-    apply, builder_budget_option, measure_after, plan_stores,
+    DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, Programs, StoreOutcome, StoresPlan,
+    StoresReport, TrimState, apply, apply_with_tracker, builder_budget_option, measure_after,
+    plan_stores,
 };
 use tempfile::TempDir;
 
@@ -290,7 +293,7 @@ fn leaves_a_store_within_its_budget_and_one_that_a_build_may_write() {
 }
 
 #[test]
-fn keeps_a_build_cache_inside_a_checkout_and_audits_one_that_it_cannot_read() {
+fn keeps_a_build_cache_inside_a_checkout_and_blocks_one_that_it_cannot_read() {
     let stubs = Stubs::new();
     let present = StoreStatus::Present;
     let mut inside = scan(vec![store("go.build-cache", Ecosystem::Go, 82, present)]);
@@ -307,7 +310,7 @@ fn keeps_a_build_cache_inside_a_checkout_and_audits_one_that_it_cannot_read() {
     absent.stores[0].path = PathBuf::from("/stores/absent");
     assert!(matches!(
         decision(&plan(&absent, &stubs.programs(), NOW), "go.build-cache"),
-        Decision::Audit { .. }
+        Decision::Blocked { .. }
     ));
 }
 
@@ -717,4 +720,201 @@ fn a_pip_trim_refuses_a_store_that_became_a_link_after_the_plan() {
     let failure = pip_failure(&stubs, &report);
     assert!(failure.contains("symbolic link"), "{failure}");
     assert!(elsewhere.join("http-v2/precious").exists());
+}
+
+fn outcome<'a>(report: &'a StoresReport, id: &str) -> &'a StoreOutcome {
+    report
+        .stores
+        .iter()
+        .find(|store| store.store == id)
+        .unwrap_or_else(|| panic!("no outcome {id}"))
+}
+
+/// Each store of the plan reads its own state. A program that never started reads apart from one that failed, and
+/// a trim that freed nothing reads apart from one that freed space. The stores that no trim touched read apart too.
+#[test]
+fn reports_each_stores_state_apart() {
+    let stubs = Stubs::new();
+    let mut programs = stubs.programs();
+    programs.conan = stubs.dir.path().join("absent-conan");
+    let plan = plan(&every_store(), &programs, NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    // The store of uv keeps its size after its trim, and every other trimmed store meets its budget.
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        if entry.id == "uv.cache" {
+            Ok(entry.measured_bytes.unwrap())
+        } else {
+            Ok(entry.budget_bytes.unwrap_or(0))
+        }
+    })
+    .unwrap();
+
+    assert_eq!(report.stores.len(), plan.entries.len());
+    let state = |id: &str| outcome(&report, id).state;
+    assert_eq!(state("conan.cache"), TrimState::FailedToLaunch);
+    // The fixture's directory is no cache of Go, so the eviction refuses before it removes an entry.
+    assert_eq!(state("go.build-cache"), TrimState::Blocked);
+    assert_eq!(state("pnpm.store"), TrimState::Failed);
+    assert_eq!(state("uv.cache"), TrimState::FreedNothing);
+    assert_eq!(state("npm.cache"), TrimState::Freed);
+    assert_eq!(state("cargo.registry"), TrimState::Unsupported);
+    assert_eq!(state(DOCKER_NAMED_VOLUMES), TrimState::Protected);
+    let conan = outcome(&report, "conan.cache").reason.clone().unwrap();
+    assert!(conan.contains("could not run"), "{conan}");
+
+    // A store that its trim leaves beyond its budget states its deficit. A store that its trim brought within its
+    // budget states none, and a failed trim leaves the size unknown, so it states none either.
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.deficit_bytes, Some(11 * GIB - uv.budget_bytes.unwrap()));
+    assert_eq!(outcome(&report, "npm.cache").deficit_bytes, None);
+    assert_eq!(outcome(&report, "pnpm.store").deficit_bytes, None);
+    // A trim that never started left the store as the plan measured it, so the plan's measure states its deficit.
+    for id in ["conan.cache", "go.build-cache"] {
+        let store = outcome(&report, id);
+        let beyond = store.measured_bytes.unwrap() - store.budget_bytes.unwrap();
+        assert_eq!(store.deficit_bytes, Some(beyond), "{id}");
+    }
+}
+
+/// A Go cache that the eviction's check cannot read blocks the eviction in the plan, and the run reads it as
+/// blocked with its deficit, not as a store without a trim.
+#[test]
+fn a_failed_check_of_an_eviction_reads_as_blocked() {
+    let stubs = Stubs::new();
+    let mut absent = scan(vec![store(
+        "go.build-cache",
+        Ecosystem::Go,
+        82,
+        StoreStatus::Present,
+    )]);
+    absent.stores[0].path = PathBuf::from("/stores/absent");
+    let plan = plan(&absent, &stubs.programs(), NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let go = outcome(&report, "go.build-cache");
+    assert_eq!(go.state, TrimState::Blocked);
+    assert_eq!(go.deficit_bytes, Some(82 * GIB - go.budget_bytes.unwrap()));
+}
+
+/// A run that trims no store through a program outside Suds starts none, and each such store reads as not
+/// scheduled.
+#[test]
+fn a_run_without_external_trims_reads_them_as_not_scheduled() {
+    let stubs = Stubs::new();
+    let plan = plan(&every_store(), &stubs.programs(), NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::StandingApproval,
+        &tracker,
+        false,
+        &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
+    )
+    .unwrap();
+    assert!(stubs.log().is_empty(), "{:?}", stubs.log());
+    for id in ["pnpm.store", "conan.cache", "uv.cache", DOCKER_IMAGES] {
+        let store = outcome(&report, id);
+        assert_eq!(store.state, TrimState::NotScheduled, "{id}");
+        assert!(store.deficit_bytes.is_some(), "{id}");
+    }
+}
+
+/// A store that Suds could not examine states no size, and reads as not measured.
+#[test]
+fn an_unreadable_store_reads_as_not_measured() {
+    let stubs = Stubs::new();
+    let plan = plan(
+        &scan(vec![store(
+            "uv.cache",
+            Ecosystem::Uv,
+            0,
+            StoreStatus::Unreadable,
+        )]),
+        &stubs.programs(),
+        NOW,
+    );
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.state, TrimState::NotMeasured);
+    assert_eq!(uv.measured_bytes, None);
+}
+
+/// The report of Conan's trim through a stand-in at `shims/conan` that prints mise's refusal for the shim of
+/// `program` and fails.
+fn trim_through_shim(stubs: &Stubs, program_named: &str) -> StoresReport {
+    let shims = stubs.dir.path().join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    let conan = shims.join("conan");
+    // prose disable commitment/passive: the script quotes mise's own message, which the adapter must recognize
+    let script = format!(
+        "#!/bin/sh\necho 'mise ERROR No version is set for shim: {program_named}' >&2\nexit 1\n"
+    );
+    // prose end
+    program(&conan, &script, "755");
+    let mut programs = stubs.programs();
+    programs.conan = conan;
+    let conan_store = store("conan.cache", Ecosystem::Conan, 25, StoreStatus::Present);
+    let plan = plan(&scan(vec![conan_store]), &programs, NOW);
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    apply(&mut journal, &plan, Authority::Person, &mut |entry| {
+        Ok(entry.budget_bytes.unwrap_or(0))
+    })
+    .unwrap()
+}
+
+/// The shim of a version manager that names no version of its program outside a project starts no program, so the
+/// trim reads as a program that could not start.
+#[test]
+fn a_shim_that_starts_no_program_reads_as_a_failed_launch() {
+    let stubs = Stubs::new();
+    let report = trim_through_shim(&stubs, "conan");
+    let conan = outcome(&report, "conan.cache");
+    assert_eq!(conan.state, TrimState::FailedToLaunch);
+    assert!(
+        conan
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("started no program")
+    );
+}
+
+/// A program that ran and forwarded a refusal of another program's shim reads as a failed run, since the program
+/// itself started.
+#[test]
+fn a_forwarded_shim_refusal_reads_as_a_failed_run() {
+    let stubs = Stubs::new();
+    let report = trim_through_shim(&stubs, "node");
+    assert_eq!(outcome(&report, "conan.cache").state, TrimState::Failed);
+}
+
+/// A trim that the run's budget stopped before its program started leaves the store as the plan measured it, so the
+/// store keeps the plan's deficit, and no program runs.
+#[test]
+fn a_trim_stopped_before_its_program_keeps_the_plans_deficit() {
+    let stubs = Stubs::new();
+    let uv = store("uv.cache", Ecosystem::Uv, 25, StoreStatus::Present);
+    let plan = plan(&scan(vec![uv]), &stubs.programs(), NOW);
+    let budget = Budget::default();
+    budget
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+    let tracker = Arc::new(BudgetTracker::new(budget));
+    let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    assert!(stubs.log().is_empty(), "{:?}", stubs.log());
+    let uv = outcome(&report, "uv.cache");
+    assert_eq!(uv.state, TrimState::Stopped);
+    assert_eq!(uv.deficit_bytes, Some(25 * GIB - uv.budget_bytes.unwrap()));
 }

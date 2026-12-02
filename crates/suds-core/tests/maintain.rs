@@ -1012,6 +1012,7 @@ fn write_cursor(
         measurement_invalidated,
         dedup: suds_core::state::CursorDedup::default(),
         updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures: Vec::new(),
     };
     suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
         .unwrap();
@@ -1167,4 +1168,316 @@ fn a_cancellation_after_the_final_measurement_stops_nothing() {
         "{:?}",
         report.incomplete
     );
+}
+
+/// A pass that resumes a cursor trims no store and states why. A store that an earlier slice measured, and that this
+/// slice does not measure again, keeps that slice's measure, its time, and its deficit.
+#[test]
+fn a_resumed_pass_keeps_the_deficit_that_an_earlier_slice_measured() {
+    let fixture = Fixture::new();
+    let npm = fixture.environment.home.as_ref().unwrap().join(".npm");
+    fs::create_dir_all(npm.join("_cacache")).unwrap();
+    fs::write(npm.join("_cacache").join("entry"), "n").unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("npm.cache".to_owned(), 1);
+    // The cursor states that an earlier slice measured npm's store whole, at a size that no walk of this fixture
+    // reads, so only the cursor can supply it. The budget changed since, and the deficit stays the one that the
+    // earlier slice measured against its own budget.
+    let earlier = suds_core::state::StoreMeasure {
+        id: "npm.cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(npm.clone()),
+        allocated_bytes: Some(777),
+        unmeasured_reason: None,
+        budget_bytes: Some(100),
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    // The earlier slice found uv's store and could not examine it, so the pass reports it with no size.
+    let uv = suds_core::state::StoreMeasure {
+        id: "uv.cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(npm.with_file_name("uv-elsewhere")),
+        allocated_bytes: None,
+        unmeasured_reason: Some("Suds could not examine the store".to_owned()),
+        budget_bytes: Some(200),
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let cursor = cursor_of_stores(
+        settings.roots.clone(),
+        vec!["npm.cache".to_owned()],
+        777,
+        vec![earlier, uv],
+    );
+    let report = resume_the_pass(&fixture, &settings, &cursor);
+    let store = unscheduled(&report, "npm.cache");
+    assert_eq!(store.state, suds_core::stores::TrimState::NotScheduled);
+    assert_eq!(store.measured_bytes, Some(777));
+    assert_eq!(store.budget_bytes, Some(100));
+    assert_eq!(store.deficit_bytes, Some(677));
+    let reason = store.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("an earlier slice measured the store at 2096-10-02T07:06:40Z"),
+        "{reason}"
+    );
+    let uv = unscheduled(&report, "uv.cache");
+    assert_eq!(uv.state, suds_core::stores::TrimState::NotMeasured);
+    assert_eq!(uv.measured_bytes, None);
+    assert_eq!(uv.budget_bytes, Some(200));
+    assert_eq!(uv.deficit_bytes, None);
+    let reason = uv.reason.as_deref().unwrap();
+    assert!(reason.contains("in an earlier slice"), "{reason}");
+}
+
+/// A first scan that reads short trims no store and names the incomplete scan, not a pass in slices.
+#[test]
+fn an_incomplete_first_scan_names_its_own_reason_for_no_trim() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let hidden = fixture.repo.join("private");
+    fs::create_dir(&hidden).unwrap();
+    // The superuser reads every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&hidden).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let git = Git::default();
+    let report = maintain(&fixture.settings(true), &fixture.context(&git));
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = report.unwrap();
+    assert!(report.stores.is_none());
+    let reason = report.stores_skipped.as_deref().unwrap();
+    assert!(
+        reason.contains("is incomplete"),
+        "{reason}: {:?} {:?}",
+        report.incomplete,
+        report.outcome
+    );
+}
+
+/// A slice that measures a store whole and leaves the pass unfinished writes the store's measure, its directory, and
+/// its time to the cursor, for a later slice to report.
+#[test]
+fn a_bounded_slice_writes_each_measured_store_to_the_cursor() {
+    let fixture = Fixture::new();
+    let npm = fixture.environment.home.as_ref().unwrap().join(".npm");
+    fs::create_dir_all(npm.join("_cacache")).unwrap();
+    fs::write(npm.join("_cacache").join("entry"), "n").unwrap();
+    // The walk measures the stores in a fixed order, and Lima's directory follows npm's, so a slice can complete
+    // npm's store and stop within Lima's.
+    let lima = fixture.environment.home.as_ref().unwrap().join(".lima");
+    fs::create_dir_all(&lima).unwrap();
+    for index in 0..300 {
+        fs::write(lima.join(format!("disk-{index}")), "d").unwrap();
+    }
+    let settings = fixture.settings(true);
+    let git = Git::default();
+    // The search finds a cap of entries whose first slice measures the store and leaves the pass unfinished, since
+    // the scanner's own entries shift with the fixture.
+    for max_entries in 1..=512 {
+        let state = &fixture.directories.state;
+        if state.exists() {
+            fs::remove_dir_all(state).unwrap();
+        }
+        let budget = suds_core::budget::Budget {
+            max_entries: Some(max_entries),
+            pace_every: 0,
+            background_priority: false,
+            ..suds_core::budget::Budget::for_maintenance()
+        };
+        let mut clock = || LATER;
+        suds_core::maintain::maintain_with_budget(
+            &settings,
+            &fixture.context(&git),
+            &budget,
+            &mut clock,
+        )
+        .unwrap();
+        let Some(cursor) =
+            suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor())
+        else {
+            continue;
+        };
+        let Some(measure) = cursor
+            .store_measures
+            .iter()
+            .find(|measure| measure.id == "npm.cache" && measure.allocated_bytes.is_some())
+        else {
+            continue;
+        };
+        assert_eq!(measure.path.as_path(), npm);
+        // An inspection of its own measures the store again, and the slice's clock dates the measure.
+        let inspected = development::inspect(&[], &fixture.environment);
+        let store = inspected
+            .stores
+            .iter()
+            .find(|store| store.id == "npm.cache")
+            .unwrap();
+        assert_eq!(measure.allocated_bytes, Some(store.measure.allocated_bytes));
+        assert_eq!(measure.measured_at, suds_core::timestamp::format_utc(LATER));
+        return;
+    }
+    panic!("no cap of entries up to 512 left a cursor with the store's measure");
+}
+
+/// A store that the scan found but could not examine reads as not measured in a run that trims no store, apart from
+/// a store that the run measured.
+#[test]
+fn a_store_that_the_scan_could_not_examine_reads_as_not_measured() {
+    let fixture = Fixture::new();
+    let home = fixture.environment.home.as_ref().unwrap();
+    let elsewhere = home.join("elsewhere-npm");
+    fs::create_dir_all(elsewhere.join("_cacache")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join(".npm")).unwrap();
+    let git = Git::default();
+    let report = maintain(&fixture.settings(false), &fixture.context(&git)).unwrap();
+    assert!(report.stores_skipped.is_some());
+    let npm = report
+        .unscheduled_stores
+        .iter()
+        .find(|store| store.store == "npm.cache")
+        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
+    assert_eq!(npm.state, suds_core::stores::TrimState::NotMeasured);
+    assert_eq!(npm.measured_bytes, None);
+    assert_eq!(npm.deficit_bytes, None);
+    // The budget is a setting, so a store without a size still states it.
+    assert!(npm.budget_bytes.is_some());
+}
+
+/// Runs a pass with a cap of `max_entries` over a root of loose files and no checkout, so the scan stops before it
+/// queues any work. Returns the reason that the run trimmed no store, after it checks that no cursor remains.
+fn stop_over_loose_files(max_entries: u64) -> String {
+    let fixture = Fixture::new();
+    let mut budget = suds_core::budget::Budget::for_maintenance();
+    budget.max_entries = Some(max_entries);
+    let root = TempDir::new().unwrap();
+    for index in 0..64 {
+        fs::write(root.path().join(format!("file-{index}")), "f").unwrap();
+    }
+    let mut settings = fixture.settings(true);
+    settings.roots = vec![fs::canonicalize(root.path()).unwrap()];
+    let mut clock = || LATER;
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&git),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    let cursor = suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor());
+    assert!(cursor.is_none(), "{cursor:?}");
+    report.stores_skipped.unwrap()
+}
+
+/// A scan that stops before it measures any work whole leaves no cursor, so the next run starts a fresh pass, and
+/// the reason names the stop rather than a later slice.
+#[test]
+fn a_stop_with_nothing_to_resume_names_the_stop() {
+    let reason = stop_over_loose_files(1);
+    assert!(reason.contains("limit of entries"), "{reason}");
+    assert!(!reason.contains("more than one slice"), "{reason}");
+}
+
+/// A scan that meets the cap of its slice before it records any progress leaves no cursor, and the reason names the
+/// cap rather than a later slice.
+#[test]
+fn a_capped_slice_with_nothing_to_resume_names_the_cap() {
+    let reason = stop_over_loose_files(5);
+    assert!(reason.contains("the cap of its slice"), "{reason}");
+}
+
+/// A cursor whose store states neither a size nor the reason it has none, or both, resets like any damaged cursor.
+#[test]
+fn a_cursor_with_a_contradictory_store_resets() {
+    let fixture = Fixture::new();
+    let path = fixture.directories.maintain_cursor();
+    for (allocated_bytes, unmeasured_reason) in [(None, None), (Some(7), Some("unread".to_owned()))]
+    {
+        let cursor = cursor_of_stores(
+            Vec::new(),
+            Vec::new(),
+            0,
+            vec![suds_core::state::StoreMeasure {
+                id: "npm.cache".to_owned(),
+                path: suds_core::organize::native::NativePath::new(PathBuf::from("/stores/npm")),
+                allocated_bytes,
+                unmeasured_reason,
+                budget_bytes: None,
+                measured_at: "2096-10-02T07:06:40Z".to_owned(),
+            }],
+        );
+        suds_core::state::write_maintain_cursor(&path, &cursor).unwrap();
+        assert!(suds_core::state::read_maintain_cursor(&path).is_none());
+    }
+}
+
+/// A cursor that holds only the stores of earlier slices continues a pass, so the next run trims no store and
+/// reports each store that an earlier slice found.
+#[test]
+fn a_cursor_of_stores_alone_continues_the_pass() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    let machine = suds_core::state::StoreMeasure {
+        id: "lima.machine".to_owned(),
+        path: suds_core::organize::native::NativePath::new(PathBuf::from("/stores/gone-machine")),
+        allocated_bytes: Some(64),
+        unmeasured_reason: None,
+        budget_bytes: Some(1),
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let cursor = cursor_of_stores(settings.roots.clone(), Vec::new(), 0, vec![machine]);
+    let report = resume_the_pass(&fixture, &settings, &cursor);
+    let machine = unscheduled(&report, "lima.machine");
+    assert_eq!(machine.deficit_bytes, Some(63));
+}
+
+/// A cursor of a pass in the reclaiming mode, with the stores that its earlier slices completed and found.
+fn cursor_of_stores(
+    roots: Vec<PathBuf>,
+    completed_stores: Vec<String>,
+    accumulated_usage_bytes: u64,
+    store_measures: Vec<suds_core::state::StoreMeasure>,
+) -> suds_core::state::MaintainCursor {
+    suds_core::state::MaintainCursor {
+        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+        mode: suds_core::state::MaintainCursorMode::Reclaim,
+        roots,
+        completed_checkouts: Vec::new(),
+        pending_checkouts: Vec::new(),
+        completed_stores,
+        discovered_machine_paths: Vec::new(),
+        accumulated_usage_bytes,
+        workspaces_counted: false,
+        had_errors: false,
+        measurement_invalidated: false,
+        dedup: suds_core::state::CursorDedup::default(),
+        updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures,
+    }
+}
+
+/// Runs maintenance over `cursor`, and checks that the pass that it continues trims no store.
+fn resume_the_pass(
+    fixture: &Fixture,
+    settings: &Settings,
+    cursor: &suds_core::state::MaintainCursor,
+) -> suds_core::maintain::MaintenanceReport {
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), cursor)
+        .unwrap();
+    let git = Git::default();
+    let report = maintain(settings, &fixture.context(&git)).unwrap();
+    assert!(report.stores.is_none());
+    let reason = report.stores_skipped.as_deref().unwrap();
+    assert!(reason.contains("more than one slice"), "{reason}");
+    report
+}
+
+/// The outcome of the store `id` in a run that trimmed no store.
+fn unscheduled<'a>(
+    report: &'a suds_core::maintain::MaintenanceReport,
+    id: &str,
+) -> &'a suds_core::stores::StoreOutcome {
+    report
+        .unscheduled_stores
+        .iter()
+        .find(|store| store.store == id)
+        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores))
 }

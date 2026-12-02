@@ -376,11 +376,23 @@ impl Trim {
             .join(" ")
     }
 
-    fn run(&self) -> Result<(), String> {
+    /// Whether the shim of mise refused to start this trim's own program. Its message names the program, so a
+    /// program that ran and forwarded another shim's refusal does not read as one that never started.
+    fn shim_refused(&self, errors: &str) -> bool {
+        let Some(name) = self.program.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let refusal = format!("{SHIM_REFUSAL}: {name}");
+        errors
+            .lines()
+            .any(|line| line.trim_end().ends_with(&refusal))
+    }
+
+    fn run(&self) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
         if let Some(reason) = self.refusal() {
-            return Err(reason);
+            return Err(TrimFailure::Refused(reason));
         }
         let mut command = Command::new(&self.program);
         for argument in &self.arguments {
@@ -401,16 +413,60 @@ impl Trim {
             } else {
                 ""
             };
-            format!("could not run {program}: {err}{searched}")
+            TrimFailure::Launch(format!("could not run {program}: {err}{searched}"))
         })?;
+        let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())
+        } else if self.shim_refused(&errors) {
+            // The shim of a version manager refused to start the program, so the program itself never ran.
+            Err(TrimFailure::Launch(format!(
+                "the shim {} started no program: {}",
+                self.program.display(),
+                errors.trim()
+            )))
         } else {
-            Err(format!(
+            Err(TrimFailure::Run(format!(
                 "{} failed: {}",
                 self.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
+                errors.trim()
+            )))
+        }
+    }
+}
+
+/// What the shim that mise writes prints when it names no version of its program outside a project.
+// prose disable commitment/passive: the string quotes mise's own message, which the match must equal
+const SHIM_REFUSAL: &str = "No version is set for shim";
+// prose end
+
+/// Why a store's trim did not complete. A person acts on each kind apart: a
+/// refusal protects the store, a program that never started needs an
+/// installation, and a program that failed needs its own diagnosis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrimFailure {
+    /// A check before the program refused the trim.
+    Refused(String),
+    /// The program could not start.
+    Launch(String),
+    /// The program ran and failed.
+    Run(String),
+}
+
+impl TrimFailure {
+    fn reason(&self) -> &str {
+        match self {
+            TrimFailure::Refused(reason)
+            | TrimFailure::Launch(reason)
+            | TrimFailure::Run(reason) => reason,
+        }
+    }
+
+    fn state(&self) -> TrimState {
+        match self {
+            TrimFailure::Refused(_) => TrimState::Blocked,
+            TrimFailure::Launch(_) => TrimState::FailedToLaunch,
+            TrimFailure::Run(_) => TrimState::Failed,
         }
     }
 }
@@ -552,6 +608,9 @@ pub enum Decision {
     Audit { reason: String },
     /// The store exceeds its budget, and a rule keeps it for now.
     Keep { reason: String },
+    /// The store exceeds its budget and Suds trims it, but a check that the
+    /// trim needs failed, so the trim waits for a later plan.
+    Blocked { reason: String },
     /// The entries hold data that no program can regenerate, so they wait
     /// for a person.
     AwaitsPerson { names: Vec<String> },
@@ -774,7 +833,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
                         reason: "the cache lies inside a checkout".to_owned(),
                     },
                     Ok((eviction, false)) => Decision::Evict { eviction },
-                    Err(reason) => Decision::Audit { reason },
+                    Err(reason) => Decision::Blocked { reason },
                 }
             }
             (StoreStatus::Present, Some(budget)) => {
@@ -805,7 +864,8 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
         entries.push(Entry {
             id: store.id.clone(),
             path: Some(NativePath::new(store.path.clone())),
-            measured_bytes: Some(measured),
+            // Suds could not examine an unreadable store, so its walk states no size.
+            measured_bytes: (store.status != StoreStatus::Unreadable).then_some(measured),
             budget_bytes: budget,
             decision,
         });
@@ -941,6 +1001,60 @@ pub struct StoresReport {
     pub status: RunStatus,
     pub freed_bytes: u64,
     pub trims: Vec<TrimOutcome>,
+    /// What became of each store of the plan, in the plan's order, whether or not the run trimmed it.
+    pub stores: Vec<StoreOutcome>,
+}
+
+/// What became of one store in a run, in a form that automation matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrimState {
+    /// Suds could not measure the store, so the run decided nothing about it.
+    NotMeasured,
+    /// The store lies within its budget.
+    WithinBudget,
+    /// This run trims no store of this kind, as maintenance trims no store through a program outside Suds.
+    NotScheduled,
+    /// A rule of the plan keeps the store, or its entries wait for a person.
+    Protected,
+    /// A check before the trim's program refused it.
+    Blocked,
+    /// The store has no budget, or its program offers no trim.
+    Unsupported,
+    /// The run's budget stopped before the trim.
+    Stopped,
+    /// The trim's program could not start.
+    FailedToLaunch,
+    /// The trim ran and failed, or Suds could not measure the store after it.
+    Failed,
+    /// The trim ran, and the store's measure did not fall.
+    FreedNothing,
+    /// The trim ran, and the store's measure fell.
+    Freed,
+}
+
+/// One store's outcome in a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreOutcome {
+    pub store: String,
+    /// The store's directory, which names it beside another store of the same identifier, or none for a store of
+    /// the container engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<NativePath>,
+    pub state: TrimState,
+    /// Why the store reached its state, where a reason exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The store's measure when Suds planned the run, or none where Suds could not measure it.
+    pub measured_bytes: Option<u64>,
+    /// The store's measure after its trim, where the trim ran and Suds measured the store again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_bytes: Option<u64>,
+    pub budget_bytes: Option<u64>,
+    /// How far the store's latest measure stands beyond its budget, or none where it stands within it or Suds
+    /// knows no measure or budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deficit_bytes: Option<u64>,
 }
 
 /// The outcome of one store's trim.
@@ -963,7 +1077,7 @@ pub fn apply(
     authority: Authority,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
-    let tracker = BudgetTracker::new(Budget::default());
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     apply_with_tracker(journal, plan, authority, &tracker, true, measure)
 }
 
@@ -974,7 +1088,7 @@ pub fn apply_with_tracker(
     journal: &mut Journal,
     plan: &StoresPlan,
     authority: Authority,
-    tracker: &BudgetTracker,
+    tracker: &Arc<BudgetTracker>,
     allow_external_trims: bool,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
@@ -985,60 +1099,35 @@ pub fn apply_with_tracker(
         authority,
     })?;
     let mut trims = Vec::new();
+    let mut stores = Vec::new();
     for entry in &plan.entries {
-        let command = match &entry.decision {
-            Decision::Trim { trim } if allow_external_trims => trim.display(),
-            Decision::Trim { .. } => continue,
-            Decision::Evict { eviction } => eviction.display(),
-            _ => continue,
+        let (state, reason) = match &entry.decision {
+            Decision::Within => (TrimState::WithinBudget, None),
+            Decision::Audit { reason } if entry.measured_bytes.is_none() => {
+                (TrimState::NotMeasured, Some(reason.clone()))
+            }
+            Decision::Audit { reason } => (TrimState::Unsupported, Some(reason.clone())),
+            Decision::Keep { reason } => (TrimState::Protected, Some(reason.clone())),
+            Decision::Blocked { reason } => (TrimState::Blocked, Some(reason.clone())),
+            Decision::AwaitsPerson { names } => (
+                TrimState::Protected,
+                Some(format!(
+                    "{} named volumes wait for a person's approval",
+                    names.len()
+                )),
+            ),
+            Decision::Trim { .. } if !allow_external_trims => (
+                TrimState::NotScheduled,
+                Some("this run trims no store through a program outside Suds".to_owned()),
+            ),
+            Decision::Trim { .. } | Decision::Evict { .. } => {
+                let (trim, outcome) = run_trim(journal, &run, entry, tracker, measure)?;
+                trims.push(trim);
+                stores.push(store_outcome(entry, outcome.0, outcome.1, outcome.2));
+                continue;
+            }
         };
-        if tracker.is_stopped() {
-            let reason = "stopped by execution budget".to_owned();
-            journal.append(Event::StoreTrimFailed {
-                run: run.clone(),
-                store: entry.id.clone(),
-                reason: reason.clone(),
-            })?;
-            trims.push(TrimOutcome {
-                store: entry.id.clone(),
-                command,
-                before_bytes: entry.measured_bytes.unwrap_or(0),
-                after_bytes: None,
-                failure: Some(reason),
-            });
-            continue;
-        }
-        journal.append(Event::StoreTrimStarted {
-            run: run.clone(),
-            store: entry.id.clone(),
-            command: command.clone(),
-        })?;
-        let ran = match &entry.decision {
-            Decision::Evict { eviction } => eviction.run(),
-            Decision::Trim { trim } => trim.run(),
-            _ => Ok(()),
-        };
-        let outcome = ran.and_then(|()| measure(entry));
-        journal.append(match &outcome {
-            Ok(after) => Event::StoreTrimmed {
-                run: run.clone(),
-                store: entry.id.clone(),
-                before_bytes: entry.measured_bytes.unwrap_or(0),
-                after_bytes: *after,
-            },
-            Err(reason) => Event::StoreTrimFailed {
-                run: run.clone(),
-                store: entry.id.clone(),
-                reason: reason.clone(),
-            },
-        })?;
-        trims.push(TrimOutcome {
-            store: entry.id.clone(),
-            command,
-            before_bytes: entry.measured_bytes.unwrap_or(0),
-            after_bytes: outcome.as_ref().ok().copied(),
-            failure: outcome.err(),
-        });
+        stores.push(store_outcome(entry, state, reason, None));
     }
     let succeeded = trims.iter().filter(|trim| trim.failure.is_none()).count();
     let freed_bytes = trims
@@ -1059,7 +1148,114 @@ pub fn apply_with_tracker(
         status,
         freed_bytes,
         trims,
+        stores,
     })
+}
+
+/// The state of a store whose trim the run attempts, its reason, and its measure after the trim.
+type Attempt = (TrimState, Option<String>, Option<u64>);
+
+/// Runs the trim or the eviction of `entry`, journals it, and measures the store again.
+fn run_trim(
+    journal: &mut Journal,
+    run: &str,
+    entry: &Entry,
+    tracker: &Arc<BudgetTracker>,
+    measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
+) -> Result<(TrimOutcome, Attempt), JournalError> {
+    let command = match &entry.decision {
+        Decision::Trim { trim } => trim.display(),
+        Decision::Evict { eviction } => eviction.display(),
+        _ => String::new(),
+    };
+    let before_bytes = entry.measured_bytes.unwrap_or(0);
+    if tracker.is_stopped() {
+        let reason = "stopped by execution budget".to_owned();
+        journal.append(Event::StoreTrimFailed {
+            run: run.to_owned(),
+            store: entry.id.clone(),
+            reason: reason.clone(),
+        })?;
+        let trim = TrimOutcome {
+            store: entry.id.clone(),
+            command,
+            before_bytes,
+            after_bytes: None,
+            failure: Some(reason.clone()),
+        };
+        return Ok((trim, (TrimState::Stopped, Some(reason), None)));
+    }
+    journal.append(Event::StoreTrimStarted {
+        run: run.to_owned(),
+        store: entry.id.clone(),
+        command: command.clone(),
+    })?;
+    let ran = match &entry.decision {
+        Decision::Evict { eviction } => eviction.run_checked().map_err(|failure| match failure {
+            crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
+            crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
+        }),
+        Decision::Trim { trim } => trim.run(),
+        _ => Ok(()),
+    };
+    // A measure that fails after a trim that ran leaves the trim's effect unknown.
+    let outcome = ran.and_then(|()| measure(entry).map_err(TrimFailure::Run));
+    journal.append(match &outcome {
+        Ok(after) => Event::StoreTrimmed {
+            run: run.to_owned(),
+            store: entry.id.clone(),
+            before_bytes,
+            after_bytes: *after,
+        },
+        Err(failure) => Event::StoreTrimFailed {
+            run: run.to_owned(),
+            store: entry.id.clone(),
+            reason: failure.reason().to_owned(),
+        },
+    })?;
+    let attempt = match &outcome {
+        Ok(after) if *after < before_bytes => (TrimState::Freed, None, Some(*after)),
+        Ok(after) => (TrimState::FreedNothing, None, Some(*after)),
+        Err(failure) => (failure.state(), Some(failure.reason().to_owned()), None),
+    };
+    let trim = TrimOutcome {
+        store: entry.id.clone(),
+        command,
+        before_bytes,
+        after_bytes: outcome.as_ref().ok().copied(),
+        failure: outcome.err().map(|failure| failure.reason().to_owned()),
+    };
+    Ok((trim, attempt))
+}
+
+/// The outcome of `entry` in a run, with its deficit.
+fn store_outcome(
+    entry: &Entry,
+    state: TrimState,
+    reason: Option<String>,
+    after_bytes: Option<u64>,
+) -> StoreOutcome {
+    // A program that ran and failed may have changed the store, so its size is unknown. A trim that never started
+    // left the store as the plan measured it, so that measure still states the deficit.
+    let latest = match state {
+        TrimState::Freed | TrimState::FreedNothing => after_bytes,
+        TrimState::Failed => None,
+        _ => entry.measured_bytes,
+    };
+    let deficit_bytes = match (latest, entry.budget_bytes) {
+        (Some(latest), Some(budget)) if latest > budget => Some(latest - budget),
+        _ => None,
+    };
+    StoreOutcome {
+        store: entry.id.clone(),
+        path: entry.path.clone(),
+        state,
+        reason,
+        measured_bytes: entry.measured_bytes,
+        after_bytes,
+        budget_bytes: entry.budget_bytes,
+        deficit_bytes,
+    }
 }
 
 /// A store's size after its trim: a directory's allocated bytes, or the

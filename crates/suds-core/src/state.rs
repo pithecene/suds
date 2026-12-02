@@ -254,6 +254,29 @@ pub struct MaintainCursor {
     pub measurement_invalidated: bool,
     pub dedup: CursorDedup,
     pub updated_at: String,
+    /// The measure of each store that an earlier slice of the pass completed, so the pass reports its deficit
+    /// although its stores phase does not run. A cursor of an earlier release names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_measures: Vec<StoreMeasure>,
+}
+
+/// One store that a slice of a maintenance pass found, with its measure where the slice measured it whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreMeasure {
+    pub id: String,
+    /// The store's directory, which names it beside another store of the same identifier. Its native form keeps a
+    /// name that is no UTF-8.
+    pub path: crate::organize::native::NativePath,
+    /// The store's size, or none where the slice could not measure it whole.
+    pub allocated_bytes: Option<u64>,
+    /// Why the slice states no size, beside a store without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured_reason: Option<String>,
+    /// The store's budget when the slice found it, so a later slice states the deficit that this slice measured.
+    pub budget_bytes: Option<u64>,
+    /// When the slice found the store, in RFC 3339 form and UTC.
+    pub measured_at: String,
 }
 
 /// Reads the maintenance progress cursor at `path`, returning `None` if absent
@@ -261,7 +284,13 @@ pub struct MaintainCursor {
 pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
     let text = fs::read(path).ok()?;
     let cursor: MaintainCursor = serde_json::from_slice(&text).ok()?;
-    (cursor.schema == MAINTAIN_CURSOR_SCHEMA).then_some(cursor)
+    // A store states a size or the reason it has none, never both and never neither, so a cursor that breaks
+    // that rule resets like any damaged cursor.
+    let consistent = cursor
+        .store_measures
+        .iter()
+        .all(|measure| measure.allocated_bytes.is_some() != measure.unmeasured_reason.is_some());
+    (cursor.schema == MAINTAIN_CURSOR_SCHEMA && consistent).then_some(cursor)
 }
 
 /// Atomically writes `cursor` to `path`.

@@ -1,0 +1,75 @@
+---
+plan: store-trims
+---
+# Store Trims
+
+A workstation can stay at `hard` pressure while its disk holds ample free
+space, because a store's trim cannot bring the store within its budget. Three
+gaps cause it. The scheduled maintenance skips the trim of every store whose
+program runs outside Suds, so only Suds' own eviction of Go's cache runs. The
+shim that mise writes refuses to run a program that only a project pins, so
+even `suds stores --apply` fails to trim such a store (#200). Conan's trim
+keeps every package, so its store stays beyond its budget (#199).
+
+The tasks follow the escalation of 1 December 2026 and the owner's review of
+this plan on the same day. Each task names its issue in Linear's workstream
+PIT-254, which holds the assignment and the order of the work. This plan and
+the decisions that it names stay normative. The units of a schedule that an
+earlier release placed follow the owner's direction in #121, and this plan
+does not take that work.
+
+## Gate
+
+The owner directed that store trims run unattended, since Suds collects the
+workstation's garbage. Suds decides what leaves a store, when, and why. The
+adapter of each store performs the removal, through the store's own program
+or directly, as its contract proves safe, and no adapter establishes its own
+authority to delete. Every mutation of a store, scheduled or approved, passes
+one common boundary first: **safeguards**.
+
+A store's budget orders its trim, and it never justifies the removal of an
+entry that is in use or that no build regenerates. A store whose remaining
+entries exceed its budget reports a deficit, and its trim removes nothing
+more. A store beyond its budget does not by itself set `hard` pressure, which
+decision 0008 derives from the arena.
+
+The tasks **conan-contract**, **safeguards**, **trim-report**, and
+**pinned-programs** start once the owner merges this plan, apart from one
+another. **conan-eviction** waits for the owner's approval of the decision of
+**conan-contract** and for **safeguards**. **docker-plans** waits for
+**safeguards** and for its design review.
+
+## Tasks
+
+- [ ] **conan-contract**: Decision on the eviction of Conan's packages (#199, PIT-256)
+  - Outcome: A decision in `docs/decisions/` states how Suds selects the package revisions that leave Conan's store, and which mechanism removes them on each supported version of Conan.
+  - Scope: Documentation alone. Suds owns the policy: from the least recently used, until the store meets its budget or no entry remains that may leave. The decision compares removal through `conan remove`, with exact package-revision references and its dry run, against a direct removal, and it chooses by demonstrated safety. It establishes five properties. The first is consistency between Conan's database and its package folders through an interruption, a cancellation, and a loss of power. The second excludes every concurrent Conan operation, a build outside Bosun included, which the registry's lock alone cannot provide. The third admits an exact package revision only on positive evidence that a build regenerates it, and the presence of a recipe is no such evidence. The fourth keeps compatibility with each supported layout of the cache, a separately configured package store and database included. The fifth keeps each revision that a lockfile references and each binary that `conan export-pkg` created. The decision amends decision 0007's statement that no other store allows such an eviction, and the list in AGENTS.md of the programs whose stores Suds evicts.
+  - Acceptance: An independent design review records its outcome, and the owner approves the decision. The decision names the tests of **conan-eviction** for each of the five properties.
+  - Rationale: Conan documents its cache as read-only to code outside it, so a removal outside its own commands maintains a protocol that Conan owns.
+- [ ] **safeguards**: One boundary for every mutation of a store (PIT-257)
+  - Outcome: Each trim and each eviction of a store passes one common boundary, whether the scheduled maintenance runs it or a person approves a saved plan. The journal records each mutation, and a measure after it verifies the result.
+  - Scope: `stores.rs`, `maintain.rs`, and the command `suds stores`. The boundary checks the run's authority, the registry's claims, the store's active consumers, the identity of the store and each entry, each path's confinement, and the budget. It invalidates a saved plan durably once its store changes. `suds stores --apply` applies the saved plan that a person inspected and builds no other plan. `--save` records that plan with an identity that binds its whole content. The apply holds the registry's coordination lock from its last reading until each removal ends. Each program under the lock runs within a deadline, and the apply stops a stalled program before it releases the lock. A store that overlaps a held checkout in either direction stays. The check compares physical paths, and it accounts for bind mounts and for mounts within either root. The boundary refuses when it cannot exclude an overlap. The preview prints the command that applies the saved plan, and the README and the stores guide follow it.
+  - Acceptance: Tests show that an apply runs the recorded plan alone and refuses a record changed after the plan, adapter-valid or not. Each overlap in either direction stays, as does a registration that races the apply. A stalled program stops at its deadline, and a waiting registration then finishes. A store whose remaining entries exceed its budget reports its deficit and loses no further entry. The printed command applies the displayed plan.
+  - Rationale: Each adapter today establishes its own reach, and `suds stores --apply` builds a fresh plan at the apply and reads no registry.
+- [ ] **trim-report**: A store beyond its budget and a trim that could not start (#199, #200, PIT-258)
+  - Outcome: Four reports name each store that stays beyond its budget: the summary of `suds maintain`, its JSON, the report of `suds stores --apply`, and the reading of `suds pressure`. Each names the largest entries that hold the store's space after its trim, and each trim that could not start, apart from a trim that freed nothing.
+  - Scope: The reports of both commands and the pressure reading's sources, for every store. The reading gains an additive field under the Pressure Compatibility section of decision 0008, which carries the last outcome of each store's trim apart from the observation that sets the level. A pass whose slices left the stores unmeasured or untrimmed marks that coverage as missing. No trim changes.
+  - Acceptance: Tests cover a store that stays beyond its budget after its trim, a reported deficit, a trim whose program refuses to start, a trim that freed nothing, and a pass in two slices. Each reads apart in its report, its JSON, and a later `suds pressure --format json`, without a new observation and without a change of level.
+  - Rationale: A trim that never started reads today as a trim that freed nothing, and nothing tells a person which entries hold a store beyond its budget.
+- [ ] **pinned-programs**: A store's program that only a project pins (#200, PIT-259)
+  - Outcome: A trim runs a program that mise installed and only a project pins, from a directory outside every project.
+  - Scope: The resolution of each store's program in `stores.rs`. When the shim names no version outside a project, Suds runs the program from its installation's own path, never through `mise exec`. It selects the newest installed version that handles the store's actual layout, under the store's effective configuration, and whose runtime dependencies an installation provides. It refuses with a stated reason otherwise. A program that starts a runtime runs with a search path that holds the selected runtime's directory and no other place of that runtime. No resolution installs a tool or falls back to a program on the ambient search path. The plan names each program that its trims run.
+  - Acceptance: Tests cover a shim that refuses outside a project, a sole compatible version, a sole incompatible version, two versions against the measured layout, and a configuration that changes the layout. Further tests cover a launcher whose runtime only a project pins, a runtime that disappears after resolution while another stands on the ambient search path, and an installation that disappears after resolution. No test installs a tool. The stores guide drops its limitation, and the maintenance guide states the launcher's search path.
+  - Rationale: Outside every project, a trim of such a store fails, so the store grows without a bound.
+- [ ] **conan-eviction**: The eviction of Conan's packages (#199, PIT-260)
+  - After: conan-contract, safeguards
+  - Outcome: The scheduled maintenance and an approved saved plan bring `conan.cache` toward its budget, as the decision of **conan-contract** states. Each removal passes the boundary of **safeguards**, and the store reports a deficit where no further entry may leave.
+  - Scope: The Conan adapter in `stores.rs` and the stores guide, on the versions of Conan that the decision qualifies. A version that the decision does not qualify refuses the eviction and names its reason.
+  - Acceptance: The tests that the decision names pass on each qualified version, among them an interruption during a removal and a concurrent Conan operation.
+  - Rationale: Conan's clean keeps every package, so a few large binaries hold the store beyond its budget.
+- [ ] **docker-plans**: Docker's trims in a saved plan (PIT-261)
+  - After: safeguards
+  - Outcome: A saved plan's trim of Docker runs only against the engine, the builder, and the images or volumes that the plan inspected, or the apply refuses it.
+  - Scope: The Docker adapter in `stores.rs`. A saved plan that names particular images or volumes never runs a broad prune, since other entries can fall unused after the inspection. Each volume's identity must match the volume that the plan inspected, and Docker's structured metadata, not a displayed label, marks a volume anonymous. Where Docker cannot guarantee an identity or exclude a concurrent change, the apply refuses that operation.
+  - Acceptance: A design review records its outcome. Tests cover a switched context, and another builder on the same engine for a trim of the build cache. Further tests cover an image or a volume that fell unused after the plan, a lookalike label, and a reused volume name. Each leaves its entries.
+  - Rationale: Docker's prunes select their entries at the moment they run, so a saved plan cannot bind them without naming each entry.

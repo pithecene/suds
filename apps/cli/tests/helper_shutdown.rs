@@ -101,6 +101,7 @@ fn cli_sigterm_terminates_separate_helper_group_and_preserves_lock_exclusion() {
         idle_seconds: 0,
         checkouts: CheckoutScope::AllLinked,
         tolerate_unreadable_processes: true,
+        every_reason: false,
     };
     let plan = plan_reclaim(&scan, &observed, &Git::default(), policy, now_seconds());
     assert!(

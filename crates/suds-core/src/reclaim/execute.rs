@@ -209,6 +209,8 @@ pub fn apply_with_bounds(
             git,
             idle_since: unchanged_since.clone(),
             tolerate_unreadable_processes: plan.tolerate_unreadable_processes,
+            // A removal needs one reason to refuse, and its last fact names it.
+            every_reason: false,
         };
         let outcome = match check(
             journal.directory(),
@@ -243,6 +245,7 @@ pub fn apply_with_bounds(
                         git,
                         idle_since: unchanged_since.clone(),
                         tolerate_unreadable_processes: plan.tolerate_unreadable_processes,
+                        every_reason: false,
                     };
                     check(
                         journal.directory(),
@@ -318,6 +321,7 @@ pub fn apply_with_bounds(
                         git,
                         idle_since: unchanged_since.clone(),
                         tolerate_unreadable_processes: plan.tolerate_unreadable_processes,
+                        every_reason: false,
                     };
                     same_owner(candidate, &judge, &plan.created_at)?;
                     let claims =
@@ -502,7 +506,7 @@ fn judged(
         ));
     }
     let (mut scan, _cap_guard) = candidate_scan(bounds);
-    let (kept, mut evidence) = match candidate.subject {
+    let (reasons, mut evidence) = match candidate.subject {
         Subject::BuildState { ecosystem } => {
             if development::build_state_at(path) != Some(ecosystem) {
                 return Err(format!(
@@ -546,23 +550,27 @@ fn judged(
                     path.display()
                 ));
             }
-            let (kept, mut evidence) = judge.checkout(
+            let mut reasons = judge.reasons();
+            let mut evidence = Vec::new();
+            judge.checkout(
                 path,
                 measure.newest_modified.as_deref(),
                 &survey,
                 &repositories,
+                &mut reasons,
+                &mut evidence,
             );
-            if kept.is_none() {
+            if reasons.first().is_none() {
                 // The entries may have changed since the plan.
-                let go_caches = judge
-                    .unaccounted(path, &mut evidence)
-                    .map_err(|_| evidence.last().cloned().unwrap_or_default())?;
+                let Some(go_caches) = judge.unaccounted(path, &mut reasons, &mut evidence) else {
+                    return Err(evidence.last().cloned().unwrap_or_default());
+                };
                 return Ok(CheckedRemoval {
                     evidence,
                     go_caches,
                 });
             }
-            (kept, evidence)
+            (reasons, evidence)
         }
         Subject::FetchedToolchain { ecosystem } => {
             if development::toolchain_at(path) != Some(ecosystem) {
@@ -590,7 +598,7 @@ fn judged(
             )
         }
     };
-    match kept {
+    match reasons.first() {
         // The judgment's last fact is the one that keeps the directory.
         Some(_) => Err(evidence.pop().unwrap_or_default()),
         None if candidate.subject == Subject::LinkedCheckout => Ok(CheckedRemoval {

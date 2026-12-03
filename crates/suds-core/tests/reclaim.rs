@@ -123,6 +123,33 @@ impl Fixture {
         scope: CheckoutScope,
         at: i64,
     ) -> ReclaimPlan {
+        self.plan_judged(liveness, scope, at, false)
+    }
+
+    /// The plan of `suds reclaim`, which names every reason that keeps a
+    /// candidate.
+    fn plan_every(&self, liveness: &Result<Liveness, String>, at: i64) -> ReclaimPlan {
+        self.plan_judged(liveness, CheckoutScope::Released, at, true)
+    }
+
+    fn plan_judged(
+        &self,
+        liveness: &Result<Liveness, String>,
+        scope: CheckoutScope,
+        at: i64,
+        every_reason: bool,
+    ) -> ReclaimPlan {
+        self.plan_counted(liveness, scope, at, every_reason).0
+    }
+
+    /// A plan and the number of times that its planning launched Git.
+    fn plan_counted(
+        &self,
+        liveness: &Result<Liveness, String>,
+        scope: CheckoutScope,
+        at: i64,
+        every_reason: bool,
+    ) -> (ReclaimPlan, u64) {
         let scan = inspect(
             std::slice::from_ref(&self.workspace),
             &Environment::default(),
@@ -131,12 +158,15 @@ impl Fixture {
             idle_seconds: IDLE,
             checkouts: scope,
             tolerate_unreadable_processes: false,
+            every_reason,
         };
         let observed = Observed {
             liveness,
             registry: &self.standings(),
         };
-        plan_reclaim(&scan, &observed, &Git::default(), policy, at)
+        let git = Git::default();
+        let plan = plan_reclaim(&scan, &observed, &git, policy, at);
+        (plan, git.runner().launches())
     }
 
     /// The registry's standings in this fixture's state directory.
@@ -500,6 +530,7 @@ fn keeps_everything_while_the_system_hides_a_process_of_this_user() {
         idle_seconds: IDLE,
         checkouts: CheckoutScope::DerivedOnly,
         tolerate_unreadable_processes: true,
+        every_reason: false,
     };
     let plan = plan_reclaim(
         &scan,
@@ -583,6 +614,7 @@ fn names_each_directory_once_when_roots_overlap() {
         idle_seconds: IDLE,
         checkouts: CheckoutScope::AllLinked,
         tolerate_unreadable_processes: false,
+        every_reason: false,
     };
     let plan = plan_reclaim(
         &scan,
@@ -1560,6 +1592,7 @@ fn an_unread_git_entry_keeps_build_state_as_unverified() {
         idle_seconds: IDLE,
         checkouts: CheckoutScope::DerivedOnly,
         tolerate_unreadable_processes: false,
+        every_reason: false,
     };
     let observed = Observed {
         liveness: &nobody(),
@@ -1986,4 +2019,237 @@ fn overlapping_registration_blocks_until_locked_removal_finishes_and_reports_mis
     let reg_result = reg_thread.expect("hook ran").join().unwrap();
     let err = reg_result.unwrap_err();
     assert!(err.contains("no longer exists"), "{err}");
+}
+
+/// The reasons that `plan` lists for the candidate at `path`, each with a
+/// fact of the candidate's evidence.
+fn listed_reasons(plan: &ReclaimPlan, path: &Path) -> Vec<Kept> {
+    let candidate = find(plan, path);
+    let listed = candidate
+        .reasons
+        .as_ref()
+        .expect("a plan of every reason lists them");
+    for reason in listed {
+        assert!(
+            candidate.evidence.contains(&reason.fact),
+            "{reason:?} names no fact of {:?}",
+            candidate.evidence
+        );
+    }
+    listed.iter().map(|listed| listed.reason).collect()
+}
+
+/// Asserts that a plan of the first reason keeps the candidate at `path` for
+/// the first reason that `every` lists, and lists none.
+fn first_reason_agrees(first: &ReclaimPlan, every: &ReclaimPlan, path: &Path) {
+    let (first, every) = (find(first, path), find(every, path));
+    assert_eq!(first.decision, every.decision);
+    assert_eq!(first.kept, every.kept);
+    assert_eq!(first.reasons, None);
+    let listed = every.reasons.as_ref().unwrap();
+    assert_eq!(listed.first().map(|listed| listed.reason), every.kept);
+    // The executor refuses with the last fact of a judgment of the first reason.
+    if let Some(first_listed) = listed.first() {
+        assert_eq!(first.evidence.last(), Some(&first_listed.fact));
+    }
+}
+
+/// No release followed the checkout's registration, so a claim alone keeps
+/// its build state, and the plan names that reason alone.
+#[test]
+fn a_plan_names_a_claim_that_alone_keeps_build_state() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.registry()).unwrap();
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&nobody(), at);
+    let target = fixture.linked.join("target");
+    assert_eq!(listed_reasons(&every, &target), [Kept::Claimed]);
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+    // The main checkout's build output has no claim and nothing else keeps it.
+    assert_eq!(listed_reasons(&every, &fixture.repo.join("target")), []);
+}
+
+/// A process works in a claimed checkout, so the claim and the process both
+/// keep its build state.
+#[test]
+fn a_plan_names_a_claim_and_a_running_process() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.registry()).unwrap();
+    let busy = Ok(Liveness::of(vec![fixture.linked.join("src")]));
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&busy, at);
+    let target = fixture.linked.join("target");
+    assert_eq!(
+        listed_reasons(&every, &target),
+        [Kept::InUse, Kept::Claimed]
+    );
+    let first = fixture.plan_with_scope(&busy, CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+}
+
+/// A build in a claimed checkout changed its output within the idle time, so
+/// the claim and the recent change both keep the output.
+#[test]
+fn a_plan_names_a_claim_and_a_recent_change() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.registry()).unwrap();
+    let at = now();
+    let every = fixture.plan_every(&nobody(), at);
+    let target = fixture.linked.join("target");
+    assert_eq!(
+        listed_reasons(&every, &target),
+        [Kept::Claimed, Kept::RecentlyModified]
+    );
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+}
+
+/// A candidate that no reason keeps lists none, and the plan of every reason
+/// removes exactly what the plan of the first reason removes.
+#[test]
+fn a_plan_of_every_reason_removes_what_a_plan_of_the_first_removes() {
+    let fixture = Fixture::new();
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&nobody(), at);
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    assert_eq!(every.candidates.len(), first.candidates.len());
+    for candidate in &every.candidates {
+        assert_eq!(candidate.decision, Decision::Remove);
+        assert_eq!(candidate.reasons.as_deref(), Some(&[][..]));
+        first_reason_agrees(&first, &every, candidate.path.as_path());
+    }
+}
+
+/// A process works in the checkout and the system hides another, so both keep
+/// its build state, and ending the visible process would not free it.
+#[test]
+fn a_plan_names_a_hidden_process_beside_a_working_one() {
+    let fixture = Fixture::new();
+    let busy = Ok(Liveness::of(vec![fixture.linked.join("src")])
+        .with_unreadable(vec!["4242 (cargo)".to_owned()]));
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&busy, at);
+    let target = fixture.linked.join("target");
+    assert_eq!(
+        listed_reasons(&every, &target),
+        [Kept::InUse, Kept::Unverified]
+    );
+    let first = fixture.plan_with_scope(&busy, CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+}
+
+/// A client registered the main checkout, and no release ended the claim on
+/// the linked checkout beneath it, so both keep the linked checkout's build
+/// state. Ending the registration above leaves the linked checkout's claim.
+#[test]
+fn a_plan_names_a_checkout_claim_beside_a_registration_above_it() {
+    use registry::Event::Registered;
+    let fixture = Fixture::new();
+    let path = fixture.registry();
+    fs::remove_file(&path).unwrap();
+    registry::append(&path, &fixture.repo, "bosun", Some("wf-1"), Registered, 0).unwrap();
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&nobody(), at);
+    let target = fixture.linked.join("target");
+    assert_eq!(
+        listed_reasons(&every, &target),
+        [Kept::Registered, Kept::Claimed]
+    );
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    first_reason_agrees(&first, &every, &target);
+    // The registration of the main checkout names its own claim alone.
+    assert_eq!(
+        listed_reasons(&every, &fixture.repo.join("target")),
+        [Kept::Registered]
+    );
+}
+
+/// A landed checkout's tracked file changed within the idle time. The recent
+/// change keeps the checkout, and the plan then runs no walk of its tree by
+/// Git, as a plan of the first reason runs none.
+#[test]
+fn a_plan_walks_no_landed_checkout_past_a_recent_change() {
+    let fixture = Fixture::new();
+    fixture.release_landed();
+    write(&fixture.linked.join("src/lib.rs"), "pub fn g() {}");
+    let at = now();
+    let every = fixture.plan_judged(&nobody(), CheckoutScope::Landed, at, true);
+    assert_eq!(
+        listed_reasons(&every, &fixture.linked),
+        [Kept::RecentlyModified]
+    );
+    let candidate = find(&every, &fixture.linked);
+    assert!(
+        !candidate
+            .evidence
+            .iter()
+            .any(|fact| fact.starts_with("Git reports")),
+        "{:?}",
+        candidate.evidence
+    );
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Landed, at);
+    first_reason_agrees(&first, &every, &fixture.linked);
+}
+
+/// Build output holds a directory that Suds cannot read, so Git's walk of the
+/// output runs over entries that Suds could not read, and the plan states no
+/// fact of that walk.
+#[test]
+fn a_plan_runs_no_walk_of_git_over_an_unread_entry() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let fixture = Fixture::new();
+    let locked = fixture.linked.join("target/locked");
+    fs::create_dir(&locked).unwrap();
+    write(&locked.join("notes.txt"), "notes");
+    // The superuser reads every directory, so the test holds only for an
+    // ordinary user.
+    if fs::symlink_metadata(&locked).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let at = now() + 2 * IDLE_SECONDS;
+    let every = fixture.plan_every(&nobody(), at);
+    let first = fixture.plan_with_scope(&nobody(), CheckoutScope::Released, at);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = fixture.linked.join("target");
+    assert_eq!(listed_reasons(&every, &target), [Kept::Unverified]);
+    let candidate = find(&every, &target);
+    assert!(
+        !candidate
+            .evidence
+            .iter()
+            .any(|fact| fact.starts_with("Git ")),
+        "{:?}",
+        candidate.evidence
+    );
+    first_reason_agrees(&first, &every, &target);
+}
+
+/// A plan of every reason calls Git at the points where a plan of the first
+/// reason calls it. Both plans launch Git equally often in each case of the
+/// task.
+#[test]
+fn a_plan_of_every_reason_launches_git_as_a_plan_of_the_first_does() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.registry()).unwrap();
+    let later = now() + 2 * IDLE_SECONDS;
+    let working = || Ok(Liveness::of(vec![fixture.linked.join("src")]));
+    let hiding = || {
+        Ok(Liveness::of(vec![fixture.linked.join("src")])
+            .with_unreadable(vec!["4242 (cargo)".to_owned()]))
+    };
+    let cases: [(&str, Result<Liveness, String>, i64); 4] = [
+        ("a claim alone", nobody(), later),
+        ("a claim and a process", working(), later),
+        ("a claim and a recent change", nobody(), now()),
+        ("a hidden process beside a working one", hiding(), later),
+    ];
+    for (case, liveness, at) in cases {
+        for scope in [CheckoutScope::Released, CheckoutScope::AllLinked] {
+            let (_, first) = fixture.plan_counted(&liveness, scope, at, false);
+            let (_, every) = fixture.plan_counted(&liveness, scope, at, true);
+            assert_eq!(every, first, "{case} in {scope:?}");
+        }
+    }
 }

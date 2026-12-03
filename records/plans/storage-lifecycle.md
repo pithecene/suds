@@ -30,11 +30,18 @@ for it.
 
 ## Tasks
 
-- [ ] **kept-reasons**: Every reason that keeps a candidate (SL-08)
+- [x] **kept-reasons**: Every reason that keeps a candidate (SL-08)
   - Outcome: A plan of `suds reclaim` names each reason that keeps a candidate, not only the first, so a person sees which build state only a claim keeps.
   - Scope: The planner's report and its JSON. A kept candidate still records its first reason in `kept`, and a new list names every reason that holds. No rule of removal changes.
   - Acceptance: Tests cover a candidate that a claim alone keeps, one that a claim and a running process both keep, and one that a claim and recent changes both keep. Each lists exactly the reasons that hold.
   - Rationale: A registered claim stops the plan's checks at the claim, so no report tells idle build output from build output in use.
+  - PR: #198
+- [ ] **kept-reasons-completeness**: Reasons beside a failed survey or Git query
+  - After: kept-reasons
+  - Outcome: A plan that names every reason also names what Git's walk of a tree, a checkout's accounting, its recency, and its head establish beside an earlier reason or a failed query.
+  - Scope: The every-reason judgment of linked and landed checkouts, the checkout survey, and the Git adapter's queries for unpushed commits and remote-tracking references. The first-reason judgment and every rule of removal stay unchanged.
+  - Acceptance: Tests cover four checkouts. One holds a nested repository beside an ignored file that its head leaves unaccounted. A landed one fails its survey on an untracked file that changed within the idle time. One has private references that Git cannot read and a head that holds an unpushed commit. The last meets a failed query of its remote-tracking reference. Each plan lists every reason that holds, and the failed query yields `unverified`, not an absent reference.
+  - Rationale: The review of kept-reasons found four omissions. A nested repository hides an ignored `.env` that the head leaves unaccounted: "this return reports `HoldsCheckout` and never checks whether the head accounts for `.env`." A failed survey "discards the completed traversal's timestamp". "`Git::unpushed` … reads `private_refs(checkout)?` before it checks `HEAD`." `record_tracking_ref` returns `false` for a timed-out query as it does for a query that found no reference, and the default branch's first-reason judgment reports that failure the same way. Each fix needs a survey that separates its safe observations from what it never reached, or a Git query that reports its own failure apart from its answer.
 - [ ] **lifecycle-contract**: Decision on the storage lifecycle (SL-01)
   - After: kept-reasons
   - Outcome: A decision in `docs/decisions/` states three separate conditions: whether an execution still owns a checkout, whether a claimant still needs its build state, and whether the checkout's work landed.

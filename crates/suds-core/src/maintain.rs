@@ -1395,6 +1395,8 @@ fn maintain_locked(
         // A checkout leaves only through a plan that a person approved.
         checkouts: CheckoutScope::DerivedOnly,
         tolerate_unreadable_processes: settings.tolerate_unreadable_processes,
+        // No person reads the plan before its removals, so it names the first reason alone.
+        every_reason: false,
     };
     // The helpers note in the tracker each stop that refuses their launch, so the report names the stop that held
     // back the reclamation.

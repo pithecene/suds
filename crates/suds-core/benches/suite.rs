@@ -414,6 +414,8 @@ fn run_system_profile(profile: &ScaleProfile, samples: usize) -> Result<Vec<Case
                     idle_seconds: 60,
                     checkouts: CheckoutScope::Released,
                     tolerate_unreadable_processes: true,
+                    // The policy of `suds reclaim`, which runs every check of a kept candidate.
+                    every_reason: true,
                 },
                 BENCH_NOW,
             );
@@ -459,6 +461,7 @@ fn run_system_profile(profile: &ScaleProfile, samples: usize) -> Result<Vec<Case
                         idle_seconds: 0,
                         checkouts: CheckoutScope::DerivedOnly,
                         tolerate_unreadable_processes: true,
+                        every_reason: false,
                     },
                     BENCH_NOW,
                 );

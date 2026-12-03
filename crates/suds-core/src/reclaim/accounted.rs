@@ -14,11 +14,13 @@ pub(super) struct Accounted {
     pub(super) go_caches: Vec<PathBuf>,
 }
 
-pub(super) fn survey(
-    git: &Git,
-    checkout: &Path,
-    commit: &str,
-) -> Result<Accounted, (Kept, String)> {
+/// One condition that keeps a checkout, and the fact that establishes the condition.
+pub(super) type Problem = (Kept, String);
+
+/// Accounts for every entry of `checkout` against the tree of `commit`. A failure names each condition that the
+/// traversal found, in a fixed order, so a first-reason judgment reads the first. Accounting waits for a traversal
+/// that found no condition, because such a traversal may have missed entries.
+pub(super) fn survey(git: &Git, checkout: &Path, commit: &str) -> Result<Accounted, Vec<Problem>> {
     let unreadable = |path: &Path, reason: &str| {
         (
             Kept::Unverified,
@@ -31,8 +33,10 @@ pub(super) fn survey(
             format!("a mount point stands at {}", path.display()),
         )
     };
-    if scan::mount_at(checkout).map_err(|err| unreadable(checkout, &err.to_string()))? {
-        return Err(mount(checkout));
+    match scan::mount_at(checkout) {
+        Ok(false) => {}
+        Ok(true) => return Err(vec![mount(checkout)]),
+        Err(err) => return Err(vec![unreadable(checkout, &err.to_string())]),
     }
     let mut scan = SharedScan::for_removal();
     let mut entries = Vec::new();
@@ -40,28 +44,46 @@ pub(super) fn survey(
         development::survey_tree_with(checkout, &mut scan, &mut |path, kind| {
             entries.push((path.to_path_buf(), kind));
         });
-    if let Some(error) = scan.errors().first() {
-        return Err(unreadable(&error.path, &error.message));
+    let mut problems = Vec::new();
+    // Each entry that the traversal could not read stays in the result. The
+    // traversal keeps a sample of their paths and counts the rest.
+    for error in scan.errors() {
+        problems.push(unreadable(&error.path, &error.message));
+    }
+    let unnamed = scan
+        .error_count()
+        .saturating_sub(scan.errors().len() as u64);
+    if unnamed > 0 {
+        problems.push((
+            Kept::Unverified,
+            format!(
+                "Suds could not read {unnamed} further entries beneath {}",
+                checkout.display()
+            ),
+        ));
     }
     if let Some(path) = scan.first_mount() {
-        return Err(mount(path));
+        problems.push(mount(path));
     }
     if let Some(path) = scan.first_foreign_directory() {
-        return Err((
+        problems.push((
             Kept::OwnedByAnotherUser,
             format!("another user owns {}", path.display()),
         ));
     }
     if let Some(nested) = repositories.first() {
-        return Err((
+        problems.push((
             Kept::HoldsCheckout,
             format!("the checkout {} lies beneath it", nested.display()),
         ));
     }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
 
     let tracked = git
         .tracked_at(checkout, commit)
-        .map_err(|reason| (Kept::Unverified, reason))?;
+        .map_err(|reason| vec![(Kept::Unverified, reason)])?;
     let mut derived = HashSet::new();
     let mut go_caches = Vec::new();
     let git_pointer = checkout.join(".git");
@@ -82,7 +104,7 @@ pub(super) fn survey(
             && let Some(ecosystem) = development::build_state_at(&path)
             && git
                 .ignores_all_entries(checkout, &path)
-                .map_err(|reason| (Kept::Unverified, reason))?
+                .map_err(|reason| vec![(Kept::Unverified, reason)])?
         {
             if ecosystem == Ecosystem::Go {
                 go_caches.push(path.clone());
@@ -90,10 +112,63 @@ pub(super) fn survey(
             derived.insert(path);
             continue;
         }
-        return Err((
+        return Err(vec![(
             Kept::UnaccountedContent,
             format!("Suds could not account for {}", path.display()),
-        ));
+        )]);
     }
     Ok(Accounted { measure, go_caches })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+
+    use super::survey;
+    use crate::reclaim::git::Git;
+    use crate::reclaim::plan::Kept;
+
+    /// A checkout that holds two unreadable directories and a repository of
+    /// its own: the survey names each unreadable directory and the
+    /// repository, in that order, before it accounts for any entry.
+    #[test]
+    fn the_survey_names_each_condition_that_its_traversal_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let checkout = fs::canonicalize(dir.path()).unwrap();
+        let initialized = Command::new("git")
+            .args(["init", "-q", "--template="])
+            .arg(checkout.join("nested"))
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        let locked = [checkout.join("locked-a"), checkout.join("locked-b")];
+        for directory in &locked {
+            fs::create_dir(directory).unwrap();
+            // The superuser reads every directory, so the test holds only for
+            // an ordinary user.
+            if fs::symlink_metadata(directory).unwrap().uid() == 0 {
+                return;
+            }
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let problems = survey(&Git::default(), &checkout, "HEAD").err();
+        for directory in &locked {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let problems = problems.expect("the survey finds each condition");
+        let reasons: Vec<Kept> = problems.iter().map(|(kept, _)| *kept).collect();
+        assert_eq!(
+            reasons,
+            [Kept::Unverified, Kept::Unverified, Kept::HoldsCheckout],
+            "{problems:?}"
+        );
+        for directory in &locked {
+            let named = problems
+                .iter()
+                .any(|(_, fact)| fact.contains(&*directory.to_string_lossy()));
+            assert!(named, "{} in {problems:?}", directory.display());
+        }
+    }
 }

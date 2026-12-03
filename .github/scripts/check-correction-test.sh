@@ -122,6 +122,29 @@ plain tagged
 plain correction
 expect fail "notes without a References section"
 
+tag "## References"
+cp "${directory}/tagged.md" "${directory}/correction.md"
+change correction '9d'
+expect fail "a second References section, which alone leaves"
+
+tag ""
+change tagged 's|pithecene/suds/compare|pithecene/bosun/compare|'
+plain correction
+change correction 's|pithecene/suds/compare|pithecene/bosun/compare|'
+expect fail "a footer that links another repository"
+
+tag ""
+change tagged 's|compare/v0.1.11...v0.1.12$|commits/v0.1.0|'
+plain correction
+change correction 's|compare/v0.1.11...v0.1.12$|commits/v0.1.0|'
+expect pass "the footer of a first release"
+
+tag ""
+printf ' \t\n' >> "${directory}/tagged.md"
+plain correction
+printf ' \t\n' >> "${directory}/correction.md"
+expect pass "a line of spaces after the footer, which stays"
+
 if [ "${failures}" -ne 0 ]; then
     exit 1
 fi

@@ -1,9 +1,9 @@
 #!/bin/sh
 #
 # Checks that a correction of a release's notes only removes the References
-# section: the heading and each bare `- pithecene/suds#N` up to the Full
-# Changelog line that ends the notes leave, and every other line stays.
-# Notes without a References section take no correction.
+# section, from its heading to the Full Changelog line that ends the notes:
+# each bare `- pithecene/suds#N` and each blank line of it. Every other line
+# stays. Notes without a References section take no correction.
 #
 # Usage: check-correction.sh <tagged-notes> <correction>
 # Exit status: 0 when the correction holds, 1 when it changes more, 2 for misuse.
@@ -36,7 +36,7 @@ awk '
         # The section ends at the footer alone, which is the last line of the notes. An earlier line of the same
         # opening would otherwise end the section early and keep the lines after it.
         footer = tagged_lines
-        while (footer > 0 && tagged[footer] == "") footer--
+        while (footer > 0 && tagged[footer] ~ /^[ \t]*$/) footer--
         release = "v[0-9]+\\.[0-9]+\\.[0-9]+"
         link = "https://github\\.com/pithecene/suds/(compare/" release "\\.\\.\\." release "|commits/" release ")"
         if (footer == 0 || tagged[footer] !~ ("^\\*\\*Full Changelog\\*\\*: " link "$")) {

@@ -110,9 +110,10 @@ steps:
    `tag.gpgSign` setting can sign it otherwise. The workflow checks no
    signature.
 
-   The notes hold no References section. Their Full Changelog link compares
-   the release's tag with the previous release's, which shows each commit
-   of the release, so the notes list no pull request.
+   The notes hold no References section. Their Full Changelog link shows
+   each commit of the release: it compares the release's tag with the
+   previous release's, and the first release's link lists that tag's
+   commits. The notes therefore list no pull request.
 3. The tag starts the release workflow. Its release check runs the release
    gate on the changelog and on the tag's notes, and confirms that
    `Cargo.toml` states the tag's version. `task check` runs at the tag on

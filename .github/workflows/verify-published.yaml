@@ -96,8 +96,8 @@ jobs:
           persist-credentials: false
 
       # The release published the notes that release-notes.sh extracts from the tag, so the body must match them. A
-      # correction in `release-notes/<tag>.md` replaces them, as the links of each reference did for 0.1.11 and
-      # 0.1.12. It may only give each bare reference its link, line for line, so every other line stays the checked one.
+      # correction in `release-notes/<tag>.md` replaces them, as the removal of the References section did for 0.1.11
+      # and 0.1.12. It may only remove that section, so every other line stays the checked one.
       - name: 🔎 Compare the Published Body with the Release's Notes
         env:
           GH_TOKEN: ${{ github.token }}

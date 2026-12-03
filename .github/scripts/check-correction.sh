@@ -1,9 +1,9 @@
 #!/bin/sh
 #
-# Checks that a correction of a release's notes only links each reference:
-# line for line, a bare `- pithecene/suds#N` may become
-# `- [#N](https://github.com/pithecene/suds/pull/N): ` and a description
-# that begins with a visible ASCII character, and every other line stays.
+# Checks that a correction of a release's notes only removes the References
+# section: the heading, each bare `- pithecene/suds#N` beneath it, and the
+# blank lines up to the `**Full Changelog**:` line leave, and every other
+# line stays.
 #
 # Usage: check-correction.sh <tagged-notes> <correction>
 # Exit status: 0 when the correction holds, 1 when it changes more, 2 for misuse.
@@ -26,23 +26,34 @@ if LC_ALL=C grep -q "$(printf '\r')" "${correction}"; then
 fi
 
 awk '
-    NR == FNR { tagged[FNR] = $0; tagged_lines = FNR; next }
+    NR == FNR {
+        # The section runs from its heading to the line before the Full Changelog line.
+        if (!section && !closed && $0 == "## References") { section = 1; next }
+        if (section && substr($0, 1, 19) == "**Full Changelog**:") { section = 0; closed = 1 }
+        if (section) {
+            if ($0 != "" && $0 !~ /^- pithecene\/suds#[0-9]+$/) {
+                printf "check-correction.sh: the References section of the tag holds more than references: %s\n", $0
+                failed = 1
+            }
+            next
+        }
+        expected[++expected_lines] = $0
+        next
+    }
     {
         corrected_lines = FNR
         # Awk compares two lines that read as numbers by their values, so each side becomes a string first.
-        if (FNR <= tagged_lines && ("" $0) == ("" tagged[FNR])) next
-        if (FNR <= tagged_lines && tagged[FNR] ~ /^- pithecene\/suds#[0-9]+$/) {
-            number = substr(tagged[FNR], length("- pithecene/suds#") + 1)
-            link = "- [#" number "](https://github.com/pithecene/suds/pull/" number "): "
-            description = substr($0, length(link) + 1)
-            if (substr($0, 1, length(link)) == link && description ~ /^[!-~]/) next
-        }
-        printf "check-correction.sh: line %d changes more than the form of a reference: %s\n", FNR, $0
+        if (FNR <= expected_lines && ("" $0) == ("" expected[FNR])) next
+        printf "check-correction.sh: line %d changes more than the removal of the References section: %s\n", FNR, $0
         failed = 1
     }
     END {
-        if (corrected_lines != tagged_lines) {
-            printf "check-correction.sh: the correction holds %d lines, and the notes of the tag hold %d\n", corrected_lines, tagged_lines
+        if (section) {
+            print "check-correction.sh: the References section of the tag ends at no Full Changelog line"
+            failed = 1
+        }
+        if (corrected_lines != expected_lines) {
+            printf "check-correction.sh: the correction holds %d lines, and the notes of the tag hold %d without their References section\n", corrected_lines, expected_lines
             failed = 1
         }
         exit failed

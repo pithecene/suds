@@ -124,7 +124,7 @@ expect fail "notes without a References section"
 
 tag "## References"
 cp "${directory}/tagged.md" "${directory}/correction.md"
-change correction '9d'
+change correction '9,10d'
 expect fail "a second References section, which alone leaves"
 
 tag ""
@@ -144,6 +144,10 @@ printf ' \t\n' >> "${directory}/tagged.md"
 plain correction
 printf ' \t\n' >> "${directory}/correction.md"
 expect pass "a line of spaces after the footer, which stays"
+
+plain correction
+printf '\n' >> "${directory}/correction.md"
+expect fail "a line of spaces after the footer, which the correction empties"
 
 if [ "${failures}" -ne 0 ]; then
     exit 1

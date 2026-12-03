@@ -369,6 +369,21 @@ impl SharedScan {
         self.walker.error_count
     }
 
+    /// Watches `path`, so `watched_failures` later names each error that the scan recorded at that path itself.
+    pub(crate) fn watch(&mut self, path: &Path) {
+        self.walker.watched = Some((path.to_path_buf(), Vec::new()));
+    }
+
+    /// The kind and text of each error that the scan recorded at the watched path since `watch`, which ends the
+    /// watch.
+    pub(crate) fn watched_failures(&mut self) -> Vec<(io::ErrorKind, String)> {
+        self.walker
+            .watched
+            .take()
+            .map(|(_, failures)| failures)
+            .unwrap_or_default()
+    }
+
     /// The first traversal errors, in traversal order.
     pub fn errors(&self) -> &[ScanError] {
         &self.walker.errors
@@ -457,6 +472,9 @@ struct Walker {
     /// Monotonic counter of newly staged hardlink or shared-extent claims.
     staged_insertions: u64,
     error_count: u64,
+    /// A path whose own failures the caller asks about, and the kind and text of each distinct one that the walk
+    /// recorded there, whatever the bounded sample of errors keeps.
+    watched: Option<(PathBuf, Vec<(io::ErrorKind, String)>)>,
     errors: Vec<ScanError>,
     mount_count: u64,
     /// The directories that belong to another user than the one who runs
@@ -488,6 +506,7 @@ impl Walker {
             staging: false,
             staged_insertions: 0,
             error_count: 0,
+            watched: None,
             errors: Vec::new(),
             mount_count: 0,
             foreign_directory_count: 0,
@@ -787,6 +806,14 @@ impl Walker {
 
     fn record_error(&mut self, path: &Path, err: &io::Error) {
         self.error_count = self.error_count.saturating_add(1);
+        if let Some((watched, failures)) = &mut self.watched
+            && watched.as_path() == path
+        {
+            let failure = (err.kind(), err.to_string());
+            if !failures.contains(&failure) {
+                failures.push(failure);
+            }
+        }
         if self.errors.len() < SAMPLE_LIMIT {
             let kind = match err.kind() {
                 io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,

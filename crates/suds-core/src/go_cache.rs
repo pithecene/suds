@@ -74,6 +74,21 @@ impl Eviction {
     /// that stood unused. A failure to remove one entry leaves the others to
     /// proceed, and the result names the first.
     pub fn run(&self) -> Result<(), String> {
+        self.run_checked().map_err(|failure| match failure {
+            EvictionFailure::Refused(reason) | EvictionFailure::Failed(reason) => reason,
+        })
+    }
+
+    /// [`Eviction::run`], which states whether the checks before any removal refused the cache or a removal failed.
+    /// The eviction removes from the directory that its checks opened.
+    pub fn run_checked(&self) -> Result<(), EvictionFailure> {
+        let root = self.checked_root().map_err(EvictionFailure::Refused)?;
+        self.evict_from(&root).map_err(EvictionFailure::Failed)
+    }
+
+    /// Opens the planned cache and checks that it is still the directory, the layout, and the place that the plan
+    /// named.
+    fn checked_root(&self) -> Result<OwnedFd, String> {
         let path = self.directory.as_path();
         let root = open_directory(rustix::fs::CWD, path)
             .map_err(|err| format!("could not open {}: {err}", path.display()))?;
@@ -104,6 +119,12 @@ impl Eviction {
         if (now.device, now.inode) != (self.device, self.inode) {
             return Err(format!("{} changed during the run", path.display()));
         }
+        Ok(root)
+    }
+
+    /// Evicts from the checked cache `root` until it meets its budget.
+    fn evict_from(&self, root: &OwnedFd) -> Result<(), String> {
+        let root = root.try_clone().map_err(|err| err.to_string())?;
         let mut candidates = Vec::new();
         let mut total = 0u64;
         for subdirectory in 0..=u8::MAX {
@@ -383,4 +404,13 @@ mod tests {
         assert_eq!(evict(&root, &candidate), Ok(Outcome::Kept));
         assert_eq!(fs::read_to_string(&path).unwrap(), "another");
     }
+}
+
+/// Why an eviction did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvictionFailure {
+    /// A check before any removal found the cache other than the plan named it.
+    Refused(String),
+    /// A removal failed after the checks passed.
+    Failed(String),
 }

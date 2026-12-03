@@ -10,8 +10,10 @@ tasks:
     cmd: cargo build --locked --release
 
   test:
-    desc: Run the core's and the command line's unit and command-line tests
-    cmd: cargo test --locked
+    desc: Run the core's and the command line's unit and command-line tests, and the release scripts' tests
+    cmds:
+      - cargo test --locked
+      - sh .github/scripts/check-correction-test.sh
 
   lint:
     desc: Check Rust formatting, Clippy lints, and YAML formatting without modifying files

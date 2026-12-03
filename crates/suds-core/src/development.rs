@@ -176,6 +176,419 @@ pub struct Store {
     /// For a toolchain that a checkout fetched into its own tree, that
     /// checkout. A store at a program's own location has no owner.
     pub owner: Option<PathBuf>,
+    /// The device and inode of the directory that the scan measured, where
+    /// it stood, so a plan binds the directory that supplied the measure.
+    pub identity: Option<(u64, u64)>,
+    /// The device and inode of the store's first marker, where it is a
+    /// directory, as npm's `_cacache` is.
+    pub marker_identity: Option<(u64, u64)>,
+}
+
+/// The device and inode of the directory at `path`, without following a
+/// link, or none where no directory stands there.
+fn directory_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some((metadata.dev(), metadata.ino()))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The identity of the directory at `path`, recording a failure of the
+/// reading in `scan`, so a store whose identity is unknown states why.
+fn recorded_identity(scan: &mut SharedScan, path: &Path) -> Option<(u64, u64)> {
+    match directory_identity(path) {
+        Ok(identity) => identity,
+        Err(err) => {
+            scan.record_error(path, &err);
+            None
+        }
+    }
+}
+
+/// The flags that open a directory of a store's path for its identity alone. Linux opens a path and macOS a search,
+/// and neither needs permission to list the directory. No started program inherits the descriptor.
+fn search_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    let base = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    {
+        base | OFlags::PATH
+    }
+    #[cfg(target_os = "macos")]
+    {
+        base | OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        base | OFlags::RDONLY
+    }
+}
+
+/// The device and inode of the directory that `descriptor` holds open.
+fn opened_identity(descriptor: &std::os::fd::OwnedFd) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::File::from(descriptor.try_clone()?).metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// What one component of a store's path proved to be when its opening as a directory failed.
+enum Refused {
+    /// Nothing stands there.
+    Absent,
+    /// A symbolic link stands there.
+    Link,
+    /// Something other than a directory or a link stands there.
+    Other,
+}
+
+/// Opens the component `name` beneath the open directory `parent` as a directory, without following a link.
+fn open_component(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<Result<std::os::fd::OwnedFd, Refused>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    match rustix::fs::openat(
+        parent,
+        name,
+        search_flags() | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => Ok(Ok(descriptor)),
+        Err(rustix::io::Errno::NOENT) => Ok(Err(Refused::Absent)),
+        // The opening refuses a link and a file alike, so a reading of the entry itself tells them apart.
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                    Ok(Err(Refused::Link))
+                }
+                Ok(_) => Ok(Err(Refused::Other)),
+                Err(rustix::io::Errno::NOENT) => Ok(Err(Refused::Absent)),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The error of a component that stands above the end of a path and is no directory.
+fn not_a_directory() -> io::Error {
+    io::Error::from_raw_os_error(rustix::io::Errno::NOTDIR.raw_os_error())
+}
+
+/// What one probe read: the store's identity where a directory stands there, and its marker's, or the failure of
+/// the marker's reading alone.
+#[derive(Debug)]
+struct Probed {
+    store: Option<(u64, u64)>,
+    marker: io::Result<Option<(u64, u64)>>,
+}
+
+/// The identities of a store and its `marker`, read from directories that the probe opens one component at a time.
+/// Beneath `home`, no opening follows a link, and a link refuses the probe as the walk refuses one. Elsewhere only
+/// the store itself opens without following one. The marker opens beneath the opened store. Two probes are two
+/// samples, not one snapshot.
+fn probe_identities(
+    store: &Path,
+    marker: Option<&Path>,
+    home: Option<&Path>,
+) -> io::Result<Probed> {
+    let root = rustix::fs::open("/", search_flags(), rustix::fs::Mode::empty())?;
+    let root_identity = opened_identity(&root)?;
+    probe_identities_between(store, marker, home, root_identity, &mut |_| {})
+}
+
+/// `probe_identities` against the filesystem root's identity `root`, which calls `opened` after each opening, so a
+/// test changes the filesystem between two openings.
+fn probe_identities_between(
+    store: &Path,
+    marker: Option<&Path>,
+    home: Option<&Path>,
+    root: (u64, u64),
+    opened: &mut dyn FnMut(&Path),
+) -> io::Result<Probed> {
+    use rustix::fs::Mode;
+    let nothing = || Probed {
+        store: None,
+        marker: Ok(None),
+    };
+    // A `..` names a directory through the one below it, which a link or a missing permission there may change. The
+    // probe refuses the spelling anywhere in the path, so the store keeps its measure and binds no operation.
+    if store
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::other(format!(
+            "{} names its store through `..`, so the probe reads no identity of it",
+            store.display()
+        )));
+    }
+    let beneath_home = home.filter(|home| store.starts_with(home) && store != *home);
+    // Outside home the system resolves the parent, and the store itself opens without following a link.
+    let (prefix, rest) = match beneath_home {
+        Some(home) => (
+            home.to_path_buf(),
+            store.strip_prefix(home).unwrap_or(store).to_path_buf(),
+        ),
+        None => match (store.parent(), store.file_name()) {
+            (Some(parent), Some(name)) => (parent.to_path_buf(), PathBuf::from(name)),
+            // The root, or a path that ends in `..`, names no entry that the probe opens without following a link,
+            // so nothing proves its identity, and no operation binds it.
+            _ => {
+                return Err(io::Error::other(format!(
+                    "{} names no directory of its own, so the probe reads no identity of it",
+                    store.display()
+                )));
+            }
+        },
+    };
+    let mut descriptor = match rustix::fs::open(&prefix, search_flags(), Mode::empty()) {
+        Ok(descriptor) => descriptor,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(nothing()),
+        Err(err) => return Err(err.into()),
+    };
+    opened(&prefix);
+    let components: Vec<_> = rest.components().collect();
+    let mut walked = prefix;
+    for (index, component) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        let name = match component {
+            std::path::Component::Normal(name) => *name,
+            std::path::Component::CurDir => continue,
+            _ => {
+                return Err(io::Error::other(format!(
+                    "{} names a component that the probe does not open",
+                    store.display()
+                )));
+            }
+        };
+        walked.push(name);
+        match open_component(&descriptor, name)? {
+            Ok(next) => descriptor = next,
+            Err(Refused::Absent) => return Ok(nothing()),
+            Err(Refused::Link) if beneath_home.is_some() => {
+                return Err(io::Error::other(format!(
+                    "{} is a symbolic link on the store's path, and the inspection follows no symbolic link",
+                    walked.display()
+                )));
+            }
+            Err(Refused::Link) => return Ok(nothing()),
+            Err(Refused::Other) if last => return Ok(nothing()),
+            Err(Refused::Other) => return Err(not_a_directory()),
+        }
+        opened(&walked);
+    }
+    let store_identity = opened_identity(&descriptor)?;
+    // The filesystem's root under any spelling proves no store, so no operation binds it.
+    if root == store_identity {
+        return Err(io::Error::other(format!(
+            "{} is the filesystem's root, so the probe reads no identity of it",
+            store.display()
+        )));
+    }
+    let marker = match marker {
+        Some(marker) => marker_beneath(&descriptor, marker.strip_prefix(store).unwrap_or(marker)),
+        None => Ok(None),
+    };
+    Ok(Probed {
+        store: Some(store_identity),
+        marker,
+    })
+}
+
+/// The identity of the marker at `relative` beneath the opened store `store`, opened without following a link. A
+/// marker that is absent, a link, or no directory has none, and a component above it that is no directory fails the
+/// reading.
+fn marker_beneath(store: &std::os::fd::OwnedFd, relative: &Path) -> io::Result<Option<(u64, u64)>> {
+    let components: Vec<_> = relative.components().collect();
+    let mut descriptor = store.try_clone()?;
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return Ok(None);
+        };
+        let last = index + 1 == components.len();
+        match open_component(&descriptor, name)? {
+            Ok(next) => descriptor = next,
+            Err(Refused::Other) if !last => return Err(not_a_directory()),
+            Err(_) => return Ok(None),
+        }
+    }
+    opened_identity(&descriptor).map(Some)
+}
+
+/// What became of a directory's identity across a store's walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Across {
+    /// The same directory, or none, stood before the walk and after it.
+    Held(Option<(u64, u64)>),
+    /// A different directory stood after the walk than before it.
+    Replaced,
+    /// A probe failed, so nothing proves the directory, and the scan records why.
+    Unknown,
+}
+
+/// The identities of a store and of its first marker across the store's walk, and whether a probe that succeeded
+/// contradicted what the walk found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalkIdentities {
+    store: Across,
+    marker: Across,
+    disagrees: bool,
+}
+
+/// What a store's walk reports beside its own result: whether it found the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalkFound {
+    present: bool,
+}
+
+/// Runs `walk` between two probes of the store and its `marker`. The scan records a probe's failure unless the walk
+/// recorded the same failure at the store's path, so one refusal counts once and a distinct one still counts. A
+/// reading counts only where the walk left the same directory standing.
+fn walk_across_identities<T>(
+    scan: &mut SharedScan,
+    store: &Path,
+    marker: Option<&Path>,
+    home: Option<&Path>,
+    walk: impl FnOnce(&mut SharedScan) -> (T, WalkFound),
+) -> (T, WalkIdentities) {
+    let before = probe_identities(store, marker, home);
+    scan.watch(store);
+    let (walked, found) = walk(scan);
+    let walk_failures = scan.watched_failures();
+    let after = probe_identities(store, marker, home);
+    // Each probe's failure counts once by its kind and text, so a second probe that fails otherwise than the first
+    // still states its own failure.
+    let mut store_failures: Vec<io::Error> = Vec::new();
+    let mut marker_failures: Vec<io::Error> = Vec::new();
+    let keep = |failures: &mut Vec<io::Error>, err: io::Error| {
+        let seen = failures
+            .iter()
+            .any(|kept| kept.kind() == err.kind() && kept.to_string() == err.to_string());
+        if !seen {
+            failures.push(err);
+        }
+    };
+    let mut samples = |probed: io::Result<Probed>| match probed {
+        Ok(probed) => {
+            let marker_sample = match probed.marker {
+                Ok(identity) => Some(identity),
+                Err(err) => {
+                    keep(&mut marker_failures, err);
+                    None
+                }
+            };
+            (Some(probed.store), marker_sample)
+        }
+        Err(err) => {
+            keep(&mut store_failures, err);
+            (None, None)
+        }
+    };
+    let (store_before, marker_before) = samples(before);
+    let (store_after, marker_after) = samples(after);
+    let recorded_by_walk = |err: &io::Error| {
+        walk_failures
+            .iter()
+            .any(|(kind, text)| *kind == err.kind() && *text == err.to_string())
+    };
+    for err in store_failures.iter().filter(|err| !recorded_by_walk(err)) {
+        scan.record_error(store, err);
+    }
+    if let Some(marker) = marker {
+        for err in &marker_failures {
+            scan.record_error(marker, err);
+        }
+    }
+    let across = |before: Option<Option<(u64, u64)>>, after: Option<Option<(u64, u64)>>| match (
+        before, after,
+    ) {
+        (Some(before), Some(after)) if before == after => Across::Held(after),
+        (Some(_), Some(_)) => Across::Replaced,
+        _ => Across::Unknown,
+    };
+    // A probe that succeeded is evidence of its own, even where the other failed.
+    let disagrees = [store_before, store_after]
+        .iter()
+        .flatten()
+        .any(|sample| sample.is_some() != found.present);
+    let identities = WalkIdentities {
+        store: across(store_before, store_after),
+        marker: across(marker_before, marker_after),
+        disagrees,
+    };
+    (walked, identities)
+}
+
+/// The identity that a plan may bind for the directory at `path`, which
+/// belongs to a store that `present` says the walk measured. A directory that
+/// changed during the walk, or that no probe could read, binds nothing, and
+/// the scan records a change.
+fn settled_identity(
+    scan: &mut SharedScan,
+    path: &Path,
+    present: bool,
+    across: Across,
+) -> Option<(u64, u64)> {
+    match across {
+        Across::Held(identity) if present => identity,
+        Across::Held(_) | Across::Unknown => None,
+        Across::Replaced => {
+            scan.record_error(
+                path,
+                &io::Error::other(
+                    "the directory changed during the store's walk, so the next pass measures it again",
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// Settles a store's walk: the identity of the store and of its marker that a plan may bind, and whether the store
+/// changed, which withholds its completion. A store or marker that another directory replaced during the walk keeps
+/// no measure of its own, and the next pass measures it again. So does a walk that disagrees with a probe, as when
+/// a directory left and came back. The scan records each change once.
+fn settle_walk(
+    scan: &mut SharedScan,
+    path: &Path,
+    marker_path: Option<&Path>,
+    present: bool,
+    identities: WalkIdentities,
+) -> Settled {
+    let identity = settled_identity(scan, path, present, identities.store);
+    // A marker that left with its whole store states no change of its own, since the store's states it.
+    let marker_identity = match marker_path {
+        Some(_) if identities.store == Across::Replaced => None,
+        Some(marker) => settled_identity(scan, marker, present, identities.marker),
+        None => None,
+    };
+    // A store that another directory replaced already states why, so its disagreement adds no error.
+    if identities.disagrees && identities.store != Across::Replaced {
+        scan.record_error(
+            path,
+            &io::Error::other(
+                "the store's walk disagreed with its readings, so the next pass measures it again",
+            ),
+        );
+    }
+    let changed = identities.disagrees
+        || identities.store == Across::Replaced
+        || identities.marker == Across::Replaced;
+    Settled {
+        identity,
+        marker_identity,
+        changed,
+    }
+}
+
+/// What a store's walk settled: the identities that a plan may bind, and whether the store changed.
+struct Settled {
+    identity: Option<(u64, u64)>,
+    marker_identity: Option<(u64, u64)>,
+    changed: bool,
 }
 
 /// One directory that the caller named as a place to look for checkouts.
@@ -1029,12 +1442,48 @@ pub(crate) fn inspect_with_tracker(
                 continue;
             }
             let deferred_before = scan.directories_deferred();
-            let examined = examine_store(&path, environment.home.as_deref());
-            if let Err(err) = &examined {
-                scan.record_error(&path, err);
-            }
+            // A plan binds the store and its first marker, as npm's `_cacache`, so each must be the directory that
+            // the walk measured.
+            let marker_path = spec.markers.first().map(|marker| path.join(marker));
+            let (walked, identities) = walk_across_identities(
+                &mut scan,
+                &path,
+                marker_path.as_deref(),
+                environment.home.as_deref(),
+                |scan| {
+                    let examined = examine_store(&path, environment.home.as_deref());
+                    if let Err(err) = &examined {
+                        scan.record_error(&path, err);
+                    }
+                    let present = matches!(examined, Ok(true));
+                    let measure = if present {
+                        measure_whole(scan, &path)
+                    } else {
+                        Measure::default()
+                    };
+                    let found = WalkFound { present };
+                    ((examined, measure), found)
+                },
+            );
+            let (examined, measure) = walked;
             let present = matches!(examined, Ok(true));
-            let status = if examined.is_err() {
+            let Settled {
+                identity,
+                marker_identity,
+                changed: replaced,
+            } = settle_walk(
+                &mut scan,
+                &path,
+                marker_path.as_deref(),
+                present,
+                identities,
+            );
+            let measure = if replaced {
+                Measure::default()
+            } else {
+                measure
+            };
+            let status = if examined.is_err() || replaced {
                 StoreStatus::Unreadable
             } else if !present {
                 StoreStatus::Absent
@@ -1052,13 +1501,8 @@ pub(crate) fn inspect_with_tracker(
             } else {
                 StoreStatus::Present
             };
-            let measure = if present {
-                measure_whole(&mut scan, &path)
-            } else {
-                Measure::default()
-            };
             let store_complete =
-                !scan.is_stopped() && deferred_before == scan.directories_deferred();
+                !replaced && !scan.is_stopped() && deferred_before == scan.directories_deferred();
             if store_complete {
                 scan.commit_dedup();
                 completed_stores.push(spec.id.to_owned());
@@ -1074,6 +1518,8 @@ pub(crate) fn inspect_with_tracker(
                 status,
                 measure,
                 owner: None,
+                identity,
+                marker_identity,
             });
             let errors = scan.error_count();
             report_stores(&mut report, &found.stores, &mut stores_reported, errors);
@@ -1328,6 +1774,7 @@ impl Found {
             }
             Claim::Toolchain(ecosystem) => {
                 let measure = measure_whole(scan, &path);
+                let identity = recorded_identity(scan, &path);
                 self.stores.push(Store {
                     id: format!("{}.checkout", ecosystem.label()),
                     class: StoreClass::Toolchain,
@@ -1336,10 +1783,13 @@ impl Found {
                     status: StoreStatus::Present,
                     measure,
                     owner: owner.map(Path::to_path_buf),
+                    identity,
+                    marker_identity: None,
                 });
             }
             Claim::Machine => {
                 let measure = measure_whole(scan, &path);
+                let identity = recorded_identity(scan, &path);
                 self.stores.push(Store {
                     id: "lima.machine".to_owned(),
                     class: StoreClass::Machine,
@@ -1348,6 +1798,8 @@ impl Found {
                     status: StoreStatus::Present,
                     measure,
                     owner: owner.map(Path::to_path_buf),
+                    identity,
+                    marker_identity: None,
                 });
             }
             // Build state outside a checkout has no owner, so the profile
@@ -1552,7 +2004,14 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Budget, Environment, Part, Workspace, inspect_from};
+    use super::{
+        Across, Budget, Environment, Part, WalkFound, WalkIdentities, Workspace,
+        directory_identity, inspect_from, probe_identities, probe_identities_between, settle_walk,
+        settled_identity, walk_across_identities,
+    };
+    use crate::scan::SharedScan;
+    use std::io;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn a_cancelled_scan_reports_each_workspace_that_it_skips() {
@@ -1580,5 +2039,474 @@ mod tests {
         assert_eq!(scan.workspaces.len(), 2);
         assert!(scan.workspaces.iter().all(|workspace| !workspace.measured));
         assert_eq!(reported, scan.workspaces);
+    }
+
+    /// An npm store and its `_cacache` in a directory of the test's own, after
+    /// a walk that `change` performs on the store and its marker.
+    struct Walked {
+        _directory: TempDir,
+        store: PathBuf,
+        marker: PathBuf,
+        scan: SharedScan,
+        identities: WalkIdentities,
+    }
+
+    fn walked_npm_store(change: impl FnOnce(&Path, &Path)) -> Walked {
+        let directory = TempDir::new().unwrap();
+        let store = directory.path().join("npm");
+        let marker = store.join("_cacache");
+        fs::create_dir_all(&marker).unwrap();
+        let mut scan = SharedScan::default();
+        let ((), identities) =
+            walk_across_identities(&mut scan, &store, Some(&marker), None, |_scan| {
+                change(&store, &marker);
+                ((), WalkFound { present: true })
+            });
+        Walked {
+            _directory: directory,
+            store,
+            marker,
+            scan,
+            identities,
+        }
+    }
+
+    /// A store whose marker, as npm's `_cacache`, another directory replaces
+    /// during the walk binds no marker, so no plan binds an unmeasured
+    /// directory.
+    #[test]
+    fn a_marker_replaced_during_the_walk_binds_nothing() {
+        let mut walked = walked_npm_store(|store, marker| {
+            fs::rename(marker, store.join("_cacache.measured")).unwrap();
+            fs::create_dir(marker).unwrap();
+        });
+        let store_identity = directory_identity(&walked.store).unwrap();
+        assert_eq!(walked.identities.store, Across::Held(store_identity));
+        assert_eq!(walked.identities.marker, Across::Replaced);
+        let marker = walked.marker.clone();
+        let settled = settled_identity(&mut walked.scan, &marker, true, walked.identities.marker);
+        assert_eq!(settled, None);
+        assert!(
+            walked
+                .scan
+                .errors()
+                .iter()
+                .any(|error| error.path == marker)
+        );
+    }
+
+    /// A store that another directory replaces during its walk binds nothing.
+    #[test]
+    fn a_store_replaced_during_the_walk_binds_nothing() {
+        let mut walked = walked_npm_store(|store, marker| {
+            fs::rename(store, store.with_file_name("npm.measured")).unwrap();
+            fs::create_dir_all(marker).unwrap();
+        });
+        assert_eq!(walked.identities.store, Across::Replaced);
+        assert_eq!(walked.identities.marker, Across::Replaced);
+        let store = walked.store.clone();
+        let settled = settled_identity(&mut walked.scan, &store, true, walked.identities.store);
+        assert_eq!(settled, None);
+        assert!(walked.scan.errors().iter().any(|error| error.path == store));
+    }
+
+    /// A link in the store's place leads no marker reading through it, and a
+    /// file there records no error.
+    #[test]
+    fn a_store_that_is_no_directory_reads_no_marker() {
+        let directory = TempDir::new().unwrap();
+        let target = directory.path().join("target");
+        fs::create_dir_all(target.join("_cacache")).unwrap();
+        let link = directory.path().join("npm");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, "").unwrap();
+        for store in [link, file] {
+            let mut scan = SharedScan::default();
+            let marker = store.join("_cacache");
+            let ((), identities) =
+                walk_across_identities(&mut scan, &store, Some(&marker), None, |_scan| {
+                    ((), WalkFound { present: false })
+                });
+            assert_eq!(identities.store, Across::Held(None));
+            assert_eq!(identities.marker, Across::Held(None));
+            assert!(scan.errors().is_empty(), "{:?}", scan.errors());
+        }
+    }
+
+    /// A link above the store beneath home leads no reading of the store or
+    /// its marker through it, and the scan records the refusal.
+    #[test]
+    fn a_link_above_the_store_leads_no_reading() {
+        let directory = TempDir::new().unwrap();
+        let home = directory.path().join("home");
+        let target = directory.path().join("target");
+        fs::create_dir_all(target.join("cache/_cacache")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&target, home.join("linked")).unwrap();
+        let store = home.join("linked/cache");
+        let marker = store.join("_cacache");
+        let mut scan = SharedScan::default();
+        let ((), identities) =
+            walk_across_identities(&mut scan, &store, Some(&marker), Some(&home), |_scan| {
+                ((), WalkFound { present: false })
+            });
+        assert_eq!(identities.store, Across::Unknown);
+        assert_eq!(identities.marker, Across::Unknown);
+        assert!(
+            scan.errors().iter().any(|error| error.path == store),
+            "{:?}",
+            scan.errors()
+        );
+    }
+
+    /// A store and marker that stand through the walk bind the directories
+    /// that the walk measured.
+    #[test]
+    fn a_store_that_stands_through_the_walk_binds_its_marker() {
+        let mut walked = walked_npm_store(|_store, _marker| ());
+        let marker_identity = directory_identity(&walked.marker).unwrap();
+        assert!(marker_identity.is_some());
+        assert_eq!(walked.identities.marker, Across::Held(marker_identity));
+        let marker = walked.marker.clone();
+        let settled = settled_identity(&mut walked.scan, &marker, true, walked.identities.marker);
+        assert_eq!(settled, marker_identity);
+        assert!(walked.scan.errors().is_empty());
+    }
+
+    /// A home with `a/npm/_cacache`, and an outside directory of the same shape whose directories differ.
+    struct Substitution {
+        _directory: TempDir,
+        home: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn substitution() -> Substitution {
+        let directory = TempDir::new().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let home = root.join("home");
+        let outside = root.join("outside");
+        fs::create_dir_all(home.join("a/npm/_cacache")).unwrap();
+        fs::create_dir_all(outside.join("a/npm/_cacache")).unwrap();
+        Substitution {
+            _directory: directory,
+            home,
+            outside,
+        }
+    }
+
+    fn identity(path: &Path) -> Option<(u64, u64)> {
+        directory_identity(path).unwrap()
+    }
+
+    /// The identity of the filesystem's root, as the probe compares it.
+    fn root_identity() -> (u64, u64) {
+        identity(Path::new("/")).unwrap()
+    }
+
+    /// A link that replaces an opened ancestor beneath home leads no reading elsewhere. The probe reads through the
+    /// opened directory, and the next probe refuses the link.
+    #[test]
+    fn an_ancestor_replaced_after_its_opening_leads_no_reading_elsewhere() {
+        let fixture = substitution();
+        let ancestor = fixture.home.join("a");
+        let store = ancestor.join("npm");
+        let marker = store.join("_cacache");
+        let (original_store, original_marker) = (identity(&store), identity(&marker));
+        let moved = fixture.home.join("a.moved");
+        let probed = probe_identities_between(
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            root_identity(),
+            &mut |opened| {
+                if opened == ancestor {
+                    fs::rename(&ancestor, &moved).unwrap();
+                    std::os::unix::fs::symlink(fixture.outside.join("a"), &ancestor).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (probed.store, probed.marker.unwrap()),
+            (original_store, original_marker)
+        );
+        assert_ne!(original_store, identity(&fixture.outside.join("a/npm")));
+        let refused = probe_identities(&store, Some(&marker), Some(&fixture.home));
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    /// A store that a link replaces after the probe opened it keeps its marker: the probe resolves the marker beneath
+    /// the opened store, never through the path.
+    #[test]
+    fn a_store_replaced_after_its_opening_keeps_its_own_marker() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
+        let original_marker = identity(&marker);
+        let probed = probe_identities_between(
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            root_identity(),
+            &mut |opened| {
+                if opened == store {
+                    fs::rename(&store, fixture.home.join("a/npm.moved")).unwrap();
+                    std::os::unix::fs::symlink(fixture.outside.join("a/npm"), &store).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(probed.marker.unwrap(), original_marker);
+        assert_ne!(
+            original_marker,
+            identity(&fixture.outside.join("a/npm/_cacache"))
+        );
+    }
+
+    /// A marker that a link replaces before the probe reads it has no identity, so the probe follows no link to
+    /// another cache.
+    #[test]
+    fn a_marker_replaced_by_a_link_has_no_identity() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
+        let probed = probe_identities_between(
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            root_identity(),
+            &mut |opened| {
+                if opened == store {
+                    fs::rename(&marker, store.join("_cacache.moved")).unwrap();
+                    std::os::unix::fs::symlink(fixture.outside.join("a/npm/_cacache"), &marker)
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (probed.store, probed.marker.unwrap()),
+            (identity(&store), None)
+        );
+    }
+
+    /// The probe reads the identities that the path names where nothing changes, refuses a link beneath home,
+    /// opens a store outside home through its resolved parent, and reads no identity of a file.
+    #[test]
+    fn the_probe_reads_a_plain_path_and_refuses_a_link_beneath_home() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
+        let probed = probe_identities(&store, Some(&marker), Some(&fixture.home)).unwrap();
+        let marker_identity = probed.marker.unwrap();
+        assert_eq!(
+            (probed.store, marker_identity),
+            (identity(&store), identity(&marker))
+        );
+        assert!(marker_identity.is_some());
+
+        std::os::unix::fs::symlink(&store, fixture.home.join("linked")).unwrap();
+        let linked = fixture.home.join("linked");
+        let refused =
+            probe_identities(&linked, Some(&linked.join("_cacache")), Some(&fixture.home));
+        assert!(refused.is_err(), "{refused:?}");
+
+        let elsewhere = fixture.outside.join("through");
+        std::os::unix::fs::symlink(fixture.outside.join("a"), &elsewhere).unwrap();
+        let outside_store = elsewhere.join("npm");
+        let probed = probe_identities(&outside_store, None, Some(&fixture.home)).unwrap();
+        assert_eq!(probed.store, identity(&fixture.outside.join("a/npm")));
+
+        let file = fixture.home.join("file");
+        fs::write(&file, "").unwrap();
+        let probed =
+            probe_identities(&file, Some(&file.join("_cacache")), Some(&fixture.home)).unwrap();
+        assert_eq!((probed.store, probed.marker.unwrap()), (None, None));
+    }
+
+    /// A store's path that climbs by `..`, beneath home or above it, refuses the probe, so the store binds no
+    /// operation.
+    #[test]
+    fn the_probe_refuses_a_parent_component() {
+        let fixture = substitution();
+        fs::create_dir_all(fixture.home.join("build")).unwrap();
+        let spelled = fixture.home.join("build/../a/npm");
+        assert!(probe_identities(&spelled, None, Some(&fixture.home)).is_err());
+        let above = fixture.home.join("../outside/a/npm");
+        assert!(probe_identities(&above, None, Some(&fixture.home)).is_err());
+        fs::create_dir_all(fixture.outside.join("build")).unwrap();
+        let elsewhere = fixture.outside.join("build/../a/npm");
+        assert!(probe_identities(&elsewhere, None, Some(&fixture.home)).is_err());
+    }
+
+    /// A marker that the probe cannot read keeps the store's identity, and a component above a nested marker that is
+    /// no directory fails the marker's reading alone.
+    #[test]
+    fn a_marker_failure_keeps_the_store_identity() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        fs::write(store.join("cache"), "").unwrap();
+        let nested = store.join("cache/download");
+        let probed = probe_identities(&store, Some(&nested), Some(&fixture.home)).unwrap();
+        assert_eq!(probed.store, identity(&store));
+        assert!(probed.marker.is_err(), "{:?}", probed.marker);
+
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(
+            &mut scan,
+            &store,
+            Some(&nested),
+            Some(&fixture.home),
+            |_scan| ((), WalkFound { present: true }),
+        );
+        assert_eq!(identities.store, Across::Held(identity(&store)));
+        assert_eq!(identities.marker, Across::Unknown);
+        assert!(scan.errors().iter().any(|error| error.path == nested));
+        assert!(!scan.errors().iter().any(|error| error.path == store));
+    }
+
+    /// A parent that grants search but no listing still lets the probe read the store beneath it.
+    #[test]
+    fn the_probe_reads_a_store_beneath_a_parent_without_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = substitution();
+        let parent = fixture.home.join("a");
+        let store = parent.join("npm");
+        let expected = identity(&store);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o311)).unwrap();
+        let probed = probe_identities(&store, None, None);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probed.unwrap().store, expected);
+    }
+
+    /// A walk that recorded the probe's own refusal at the store's path keeps the probe from recording it again, and
+    /// a distinct failure there still counts. The sample of errors is full first, so the count, not the sample, shows
+    /// the difference.
+    #[test]
+    fn a_refusal_that_the_walk_recorded_counts_once() {
+        for same in [true, false] {
+            let fixture = substitution();
+            std::os::unix::fs::symlink(fixture.outside.join("a"), fixture.home.join("linked"))
+                .unwrap();
+            let store = fixture.home.join("linked/npm");
+            let mut scan = SharedScan::default();
+            for index in 0..10 {
+                let other = fixture.home.join(format!("other-{index}"));
+                scan.record_error(&other, &io::Error::other("another failure"));
+            }
+            let home = fixture.home.clone();
+            let ((), _) = walk_across_identities(&mut scan, &store, None, Some(&home), |scan| {
+                let failure = if same {
+                    super::examine_store(&store, Some(&home)).unwrap_err()
+                } else {
+                    io::Error::from(io::ErrorKind::PermissionDenied)
+                };
+                scan.record_error(&store, &failure);
+                ((), WalkFound { present: false })
+            });
+            let expected = if same { 11 } else { 12 };
+            assert_eq!(scan.error_count(), expected, "{same}");
+        }
+    }
+
+    /// The filesystem's root names no directory of its own, so the probe reads no identity of it, and no operation
+    /// binds it.
+    #[test]
+    fn the_probe_reads_no_identity_of_the_root() {
+        assert!(probe_identities(Path::new("/"), None, None).is_err());
+    }
+
+    /// A probe that succeeded and contradicts the walk withholds completion, even where the other probe failed.
+    #[test]
+    fn a_successful_probe_that_contradicts_the_walk_disagrees() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let mut scan = SharedScan::default();
+        let moved = fixture.home.join("a.moved");
+        let ((), identities) =
+            walk_across_identities(&mut scan, &store, None, Some(&fixture.home), |_scan| {
+                // The walk found the store, and then a link stands above it, so the second probe fails.
+                fs::rename(fixture.home.join("a"), &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, fixture.home.join("a")).unwrap();
+                ((), WalkFound { present: false })
+            });
+        assert_eq!(identities.store, Across::Unknown);
+        assert!(identities.disagrees);
+    }
+
+    /// A store whose resolved identity is the filesystem root's, as an alias of the root would have, reads no
+    /// identity.
+    #[test]
+    fn a_store_that_resolves_to_the_root_reads_no_identity() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let posing_root = identity(&store).unwrap();
+        let probed =
+            probe_identities_between(&store, None, Some(&fixture.home), posing_root, &mut |_| {});
+        assert!(probed.is_err(), "{probed:?}");
+    }
+
+    /// A store present for the first probe and gone for the walk and the second probe counts as one change, with
+    /// one error, although its marker left with it. A marker that another directory replaced on its own states its
+    /// own change.
+    #[test]
+    fn a_store_that_disappears_counts_one_change() {
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(
+            &mut scan,
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            |_scan| {
+                fs::rename(&store, fixture.home.join("a/npm.gone")).unwrap();
+                ((), WalkFound { present: false })
+            },
+        );
+        let settled = settle_walk(&mut scan, &store, Some(&marker), false, identities);
+        assert_eq!(settled.identity, None);
+        assert!(settled.changed);
+        assert_eq!(scan.error_count(), 1, "{:?}", scan.errors());
+
+        let fixture = substitution();
+        let store = fixture.home.join("a/npm");
+        let marker = store.join("_cacache");
+        let mut scan = SharedScan::default();
+        let ((), identities) = walk_across_identities(
+            &mut scan,
+            &store,
+            Some(&marker),
+            Some(&fixture.home),
+            |_scan| {
+                fs::rename(&marker, store.join("_cacache.moved")).unwrap();
+                fs::create_dir(&marker).unwrap();
+                ((), WalkFound { present: true })
+            },
+        );
+        let settled = settle_walk(&mut scan, &store, Some(&marker), true, identities);
+        assert!(settled.changed);
+        assert!(scan.errors().iter().any(|error| error.path == marker));
+        assert_eq!(scan.error_count(), 1, "{:?}", scan.errors());
+    }
+
+    /// Two probes that fail for different reasons each state their own failure.
+    #[test]
+    fn two_distinct_probe_failures_each_count() {
+        let fixture = substitution();
+        let linked = fixture.home.join("linked");
+        std::os::unix::fs::symlink(fixture.outside.join("a"), &linked).unwrap();
+        let store = linked.join("npm");
+        let mut scan = SharedScan::default();
+        let ((), identities) =
+            walk_across_identities(&mut scan, &store, None, Some(&fixture.home), |_scan| {
+                fs::remove_file(&linked).unwrap();
+                fs::write(&linked, "").unwrap();
+                ((), WalkFound { present: false })
+            });
+        assert_eq!(identities.store, Across::Unknown);
+        assert_eq!(scan.error_count(), 2, "{:?}", scan.errors());
     }
 }

@@ -1,10 +1,9 @@
 #!/bin/sh
 #
 # Checks that a correction of a release's notes only removes the References
-# section: the heading, each bare `- pithecene/suds#N` beneath it, and the
-# blank lines up to the Full Changelog line that ends the notes leave, and
-# every other line stays. Notes without a References section take no
-# correction.
+# section: the heading and each bare `- pithecene/suds#N` up to the Full
+# Changelog line that ends the notes leave, and every other line stays.
+# Notes without a References section take no correction.
 #
 # Usage: check-correction.sh <tagged-notes> <correction>
 # Exit status: 0 when the correction holds, 1 when it changes more, 2 for misuse.

@@ -110,8 +110,9 @@ steps:
    `tag.gpgSign` setting can sign it otherwise. The workflow checks no
    signature.
 
-   The notes hold no References section. Their Full Changelog link lists
-   each pull request of the release, so the notes repeat none.
+   The notes hold no References section. Their Full Changelog link compares
+   the release's tag with the previous release's, which shows each commit
+   of the release, so the notes list no pull request.
 3. The tag starts the release workflow. Its release check runs the release
    gate on the changelog and on the tag's notes, and confirms that
    `Cargo.toml` states the tag's version. `task check` runs at the tag on
@@ -128,7 +129,8 @@ A published release keeps its tag, so a correction of its notes goes into
 `release-notes/vX.Y.Z.md`, and a person then sets the release's body on
 GitHub to that file. A correction may only remove the References section
 of the tag's notes, and every other line stays, which
-`.github/scripts/check-correction.sh` checks.
+`.github/scripts/check-correction.sh` checks. Notes without that section
+take no correction.
 The `Verify Published` workflow compares the body with the correction where
 one exists, and with the tag's notes otherwise.
 

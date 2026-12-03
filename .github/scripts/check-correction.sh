@@ -2,8 +2,9 @@
 #
 # Checks that a correction of a release's notes only removes the References
 # section: the heading, each bare `- pithecene/suds#N` beneath it, and the
-# blank lines up to the `**Full Changelog**:` line leave, and every other
-# line stays.
+# blank lines up to the Full Changelog line that ends the notes leave, and
+# every other line stays. Notes without a References section take no
+# correction.
 #
 # Usage: check-correction.sh <tagged-notes> <correction>
 # Exit status: 0 when the correction holds, 1 when it changes more, 2 for misuse.
@@ -26,35 +27,46 @@ if LC_ALL=C grep -q "$(printf '\r')" "${correction}"; then
 fi
 
 awk '
-    NR == FNR {
-        # The section runs from its heading to the line before the Full Changelog line.
-        if (!section && !closed && $0 == "## References") { section = 1; next }
-        if (section && substr($0, 1, 19) == "**Full Changelog**:") { section = 0; closed = 1 }
-        if (section) {
-            if ($0 != "" && $0 !~ /^- pithecene\/suds#[0-9]+$/) {
-                printf "check-correction.sh: the References section of the tag holds more than references: %s\n", $0
-                failed = 1
-            }
-            next
-        }
-        expected[++expected_lines] = $0
-        next
-    }
-    {
-        corrected_lines = FNR
-        # Awk compares two lines that read as numbers by their values, so each side becomes a string first.
-        if (FNR <= expected_lines && ("" $0) == ("" expected[FNR])) next
-        printf "check-correction.sh: line %d changes more than the removal of the References section: %s\n", FNR, $0
+    function fail(message) {
+        print "check-correction.sh: " message
         failed = 1
     }
+    FILENAME == ARGV[1] { tagged[++tagged_lines] = $0; next }
+    { corrected[++corrected_lines] = $0 }
     END {
-        if (section) {
-            print "check-correction.sh: the References section of the tag ends at no Full Changelog line"
-            failed = 1
+        # The section ends at the footer alone, which is the last line of the notes. An earlier line of the same
+        # opening would otherwise end the section early and keep the lines after it.
+        footer = tagged_lines
+        while (footer > 0 && tagged[footer] == "") footer--
+        release = "v[0-9]+\\.[0-9]+\\.[0-9]+"
+        link = "https://github\\.com/pithecene/suds/(compare/" release "\\.\\.\\." release "|commits/" release ")"
+        if (footer == 0 || tagged[footer] !~ ("^\\*\\*Full Changelog\\*\\*: " link "$")) {
+            fail("the notes of the tag end at no Full Changelog line")
+            exit 1
+        }
+        for (i = 1; i < footer; i++) {
+            if (tagged[i] == "## References") { headings++; if (!heading) heading = i }
+        }
+        if (headings != 1) {
+            fail("the notes of the tag hold " headings + 0 " References sections, and a correction removes exactly one")
+            exit 1
+        }
+        for (i = heading + 1; i < footer; i++) {
+            if (tagged[i] != "" && tagged[i] !~ /^- pithecene\/suds#[0-9]+$/) {
+                fail("the References section of the tag holds more than references: " tagged[i])
+            }
+        }
+        for (i = 1; i <= tagged_lines; i++) {
+            if (i < heading || i >= footer) expected[++expected_lines] = tagged[i]
+        }
+        for (i = 1; i <= corrected_lines; i++) {
+            # Awk compares two lines that read as numbers by their values, so each side becomes a string first.
+            if (i > expected_lines || ("" corrected[i]) != ("" expected[i])) {
+                fail("line " i " changes more than the removal of the References section: " corrected[i])
+            }
         }
         if (corrected_lines != expected_lines) {
-            printf "check-correction.sh: the correction holds %d lines, and the notes of the tag hold %d without their References section\n", corrected_lines, expected_lines
-            failed = 1
+            fail("the correction holds " corrected_lines + 0 " lines, and the notes of the tag hold " expected_lines " without their References section")
         }
         exit failed
     }

@@ -41,7 +41,7 @@ tag() {
     mv "${directory}/changed.md" "${directory}/tagged.md"
 }
 
-# Replaces the file that `$1` names with its text under the sed script `$2`.
+# Sed cannot write the file that it reads, so the changed text passes through a file of its own.
 change() {
     sed "$2" "${directory}/$1.md" > "${directory}/changed.md"
     mv "${directory}/changed.md" "${directory}/$1.md"
@@ -87,6 +87,9 @@ plain correction
 change correction 's/001 caches/1 caches/'
 expect fail "a changed line outside References"
 
+# Both sides hold the same carriage return, so the lines agree and the rule against the character alone refuses.
+tag ""
+change tagged "s/^## Summary\$/## Summary$(printf '\r')## Upgrade Notes/"
 plain correction
 change correction "s/^## Summary\$/## Summary$(printf '\r')## Upgrade Notes/"
 expect fail "a carriage return"
@@ -94,6 +97,20 @@ expect fail "a carriage return"
 tag "- The archive of this release"
 plain correction
 expect fail "a References section that holds more than references"
+
+# The lookalike line would end the section early, and the correction keeps every line from it on.
+tag "**Full Changelog**: pending"
+plain correction
+change correction '5s|^$|\
+**Full Changelog**: pending\
+|'
+expect fail "a line inside References that opens as the footer does"
+
+tag ""
+change tagged '$d'
+plain correction
+change correction '$d'
+expect fail "notes that end at no Full Changelog line"
 
 tag ""
 change tagged 's/^Suds trims 001 caches.$/001/'
@@ -103,7 +120,7 @@ expect fail "a line that reads as the same number"
 
 plain tagged
 plain correction
-expect pass "notes without a References section"
+expect fail "notes without a References section"
 
 if [ "${failures}" -ne 0 ]; then
     exit 1

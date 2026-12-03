@@ -110,13 +110,10 @@ steps:
    `tag.gpgSign` setting can sign it otherwise. The workflow checks no
    signature.
 
-   The notes' References section links each pull request to its page,
-   followed by what the change does, as in
-   `[#174](https://github.com/pithecene/suds/pull/174): trim the Conan, uv, pip, and npm caches`.
-   The author runs `git fetch origin --tags` and takes each reference from
-   `git log vW.X.Y..origin/main`, where `vW.X.Y` is the previous release.
-   Bosun tags the head of `origin/main`, so each reference names a commit
-   that the tag holds.
+   The notes hold no References section. Their Full Changelog link shows
+   each commit of the release: it compares the release's tag with the
+   previous release's, and the first release's link lists that tag's
+   commits. The notes therefore list no pull request.
 3. The tag starts the release workflow. Its release check runs the release
    gate on the changelog and on the tag's notes, and confirms that
    `Cargo.toml` states the tag's version. `task check` runs at the tag on
@@ -131,9 +128,10 @@ steps:
 
 A published release keeps its tag, so a correction of its notes goes into
 `release-notes/vX.Y.Z.md`, and a person then sets the release's body on
-GitHub to that file. A correction may only turn each bare reference into
-its link and what the change does, line for line, which
-`.github/scripts/check-correction.sh` checks.
+GitHub to that file. A correction may only remove the References section
+of the tag's notes, and every other line stays, which
+`.github/scripts/check-correction.sh` checks. Notes without that section
+take no correction.
 The `Verify Published` workflow compares the body with the correction where
 one exists, and with the tag's notes otherwise.
 

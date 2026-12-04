@@ -6,6 +6,7 @@
 //! derived state and eligible landed checkouts and trims stores under the
 //! standing approval of decision 0002. The journal records that authority.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1144,17 +1145,20 @@ fn maintain_locked(
         .stores
         .iter()
         .any(|store| store.status != StoreStatus::Absent);
-    // The scan's completion, not the reclamation's, states which stores this slice measured whole.
-    let slice_measures = slice_store_measures(
-        &slice_stores(
-            &scan,
-            &completed_checkout_set,
-            &completed_store_set,
-            count_workspaces,
-        ),
-        &budgets_of(settings),
-        initial_now,
-    );
+    // The scan's completion, not the reclamation's, states which stores this slice measured whole. The first use
+    // builds the measures, so a pass that writes no cursor and skips no store builds none.
+    let slice_measures = LazyCell::new(|| {
+        slice_store_measures(
+            &slice_stores(
+                &scan,
+                &completed_checkout_set,
+                &completed_store_set,
+                count_workspaces,
+            ),
+            &budgets_of(settings),
+            initial_now,
+        )
+    });
     let persist_cursor = |completed_now: &[PathBuf],
                           pending_now: &[PathBuf],
                           reclaimed_paths: &HashSet<PathBuf>,
@@ -1235,7 +1239,7 @@ fn maintain_locked(
                     updated_at: timestamp::format_utc(initial_now),
                     store_measures: store_measures_after(
                         &prior_store_measures,
-                        slice_measures.clone(),
+                        slice_measures.to_vec(),
                     ),
                 },
             )?;
@@ -1323,7 +1327,7 @@ fn maintain_locked(
             &mut report,
             reason,
             &prior_store_measures,
-            slice_measures.clone(),
+            slice_measures.to_vec(),
         );
         conclude(
             &mut report,
@@ -1358,7 +1362,7 @@ fn maintain_locked(
             &mut report,
             &unfinished_reason,
             &prior_store_measures,
-            slice_measures.clone(),
+            slice_measures.to_vec(),
         );
         conclude(
             &mut report,
@@ -1470,7 +1474,7 @@ fn maintain_locked(
             &mut report,
             reason,
             &prior_store_measures,
-            slice_measures.clone(),
+            slice_measures.to_vec(),
         );
     }
     if stores_allowed {

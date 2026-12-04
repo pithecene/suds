@@ -16,6 +16,9 @@ use suds_core::registry;
 use suds_core::state::{Directories, Settings};
 use suds_core::stores::Programs;
 
+mod support;
+use support::half_full_filesystem;
+
 static SERIAL: Mutex<()> = Mutex::new(());
 const GATE_NOW: i64 = 2_000_000_000;
 
@@ -318,11 +321,4 @@ fn maintenance_budget_enforces_single_reader_and_entry_cap() {
     );
     assert!(report.entries_visited <= cap);
     assert_eq!(report.draining_workers, 0);
-}
-
-/// A filesystem of 1000 GiB with half free, so the pressure level follows
-/// the arena alone and not the host's disk.
-fn half_full_filesystem(_: &std::path::Path) -> Option<(u64, u64)> {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    Some((1000 * GIB, 500 * GIB))
 }

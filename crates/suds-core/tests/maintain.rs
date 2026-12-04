@@ -23,39 +23,12 @@ use suds_core::stores::Programs;
 use tempfile::TempDir;
 
 mod support;
+use support::{git, half_full_filesystem};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 /// A time long after the fixture's files changed.
 const LATER: i64 = 4_000_000_000;
 const PULL_HEAD: &str = "refs/pull/42/head";
-
-fn git(directory: &Path, arguments: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args([
-            "-c",
-            "user.name=Suds",
-            "-c",
-            "user.email=suds@example.invalid",
-        ])
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-            // Git's own maintenance removes files in the background after
-            // a commit, which a scan in progress would report as vanished.
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
-        ])
-        .args(arguments)
-        .output()
-        .expect("run git");
-    assert!(output.status.success(), "git {arguments:?}");
-}
 
 /// A workspace with one checkout that holds Cargo's build output, an empty
 /// home directory, and a stub of Docker that reports no usage.
@@ -793,12 +766,6 @@ fn lock_wait_does_not_backdate_initial_observation_or_bypass_transition() {
         Some("1970-01-01T00:26:40Z"),
         "recovery transition must start at the fresh post-lock observation"
     );
-}
-
-/// A filesystem of 1000 GiB with half free, so the pressure level follows
-/// the arena alone and not the host's disk.
-fn half_full_filesystem(_: &Path) -> Option<(u64, u64)> {
-    Some((1000 * GIB, 500 * GIB))
 }
 
 /// The record of the last run, as JSON.

@@ -25,6 +25,9 @@ use suds_core::reclaim::plan::{
 use suds_core::registry;
 use tempfile::TempDir;
 
+mod support;
+use support::half_full_filesystem;
+
 const FUTURE_NOW: i64 = 2_000_000_000;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -1393,13 +1396,6 @@ fn incomplete_checkout_dedup_stays_active_for_same_slice_without_persisting_to_c
         cursor.dedup.linked.is_empty(),
         "uncommitted hardlink from incomplete checkout must not persist to cursor"
     );
-}
-
-/// A filesystem of 1000 GiB with half free, so the pressure level follows
-/// the arena alone and not the host's disk.
-fn half_full_filesystem(_: &std::path::Path) -> Option<(u64, u64)> {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    Some((1000 * GIB, 500 * GIB))
 }
 
 #[test]

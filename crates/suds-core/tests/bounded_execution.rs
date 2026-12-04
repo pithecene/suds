@@ -16,6 +16,9 @@ use suds_core::state::{Directories, PAUSE_SCHEMA, PauseState, Settings, write_pa
 use suds_core::stores::Programs;
 use tempfile::TempDir;
 
+mod support;
+use support::half_full_filesystem;
+
 #[test]
 fn oversized_single_directory_is_deferred_and_never_complete() {
     let dir = TempDir::new().unwrap();
@@ -420,11 +423,4 @@ fn concurrent_cancellation_leaves_no_additional_work_admitted() {
     ));
     assert!(scan.entries_visited <= 15);
     assert!(!cancel.load(Ordering::Acquire));
-}
-
-/// A filesystem of 1000 GiB with half free, so the pressure level follows
-/// the arena alone and not the host's disk.
-fn half_full_filesystem(_: &std::path::Path) -> Option<(u64, u64)> {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    Some((1000 * GIB, 500 * GIB))
 }

@@ -139,11 +139,6 @@ pub fn record_plan(journal: &mut Journal, plan: &MovePlan) -> Result<(), Operati
     Ok(())
 }
 
-/// The plan that the journal records under `plan`.
-pub fn recorded_plan(journal: &Journal, plan: &str) -> Option<MovePlan> {
-    journal.state().plans.remove(plan)
-}
-
 /// Applies `plan`, calling `on_move` after each move. Each move verifies its
 /// own preconditions, so one refusal leaves the others to proceed. A journal
 /// failure stops the run, and the next invocation reconciles its rename.

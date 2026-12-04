@@ -5,7 +5,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use suds_core::budget::Budget;
 use suds_core::development::{Environment, inspect};
@@ -14,6 +13,9 @@ use suds_core::reclaim::git::Git;
 use suds_core::state::{Directories, Settings, read_maintain_cursor};
 use suds_core::stores::Programs;
 use tempfile::TempDir;
+
+mod support;
+use support::{git, half_full_filesystem};
 
 const FUTURE_NOW: i64 = 2_000_000_000;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -152,25 +154,6 @@ fn create_repository(repo: &Path) {
         )
         .unwrap();
     }
-}
-
-fn git(directory: &Path, arguments: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(arguments)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {arguments:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// A filesystem of 1000 GiB with half free, so the level follows the arena alone.
-fn half_full_filesystem(_: &Path) -> Option<(u64, u64)> {
-    Some((1000 * GIB, 500 * GIB))
 }
 
 #[test]

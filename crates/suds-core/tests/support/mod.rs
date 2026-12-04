@@ -55,3 +55,10 @@ pub fn git(directory: &Path, arguments: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// A filesystem of 1000 GiB with half free, so the pressure level follows
+/// the arena alone and not the host's disk.
+pub fn half_full_filesystem(_: &Path) -> Option<(u64, u64)> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    Some((1000 * GIB, 500 * GIB))
+}

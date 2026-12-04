@@ -6,6 +6,7 @@
 //! derived state and eligible landed checkouts and trims stores under the
 //! standing approval of decision 0002. The journal records that authority.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -484,11 +485,8 @@ fn report_skipped_stores(
     report: &mut MaintenanceReport,
     reason: &str,
     prior: &[state::StoreMeasure],
-    slice: &SliceStores<'_>,
-    settings: &Settings,
-    now: i64,
+    current: Vec<state::StoreMeasure>,
 ) {
-    let current = slice_store_measures(slice, &budgets_of(settings), now);
     report.unscheduled_stores = unscheduled_outcomes(prior, current, reason);
     report.stores_skipped = Some(reason.to_owned());
 }
@@ -1147,6 +1145,20 @@ fn maintain_locked(
         .stores
         .iter()
         .any(|store| store.status != StoreStatus::Absent);
+    // The scan's completion, not the reclamation's, states which stores this slice measured whole. The first use
+    // builds the measures, so a pass that writes no cursor and skips no store builds none.
+    let slice_measures = LazyCell::new(|| {
+        slice_store_measures(
+            &slice_stores(
+                &scan,
+                &completed_checkout_set,
+                &completed_store_set,
+                count_workspaces,
+            ),
+            &budgets_of(settings),
+            initial_now,
+        )
+    });
     let persist_cursor = |completed_now: &[PathBuf],
                           pending_now: &[PathBuf],
                           reclaimed_paths: &HashSet<PathBuf>,
@@ -1227,18 +1239,7 @@ fn maintain_locked(
                     updated_at: timestamp::format_utc(initial_now),
                     store_measures: store_measures_after(
                         &prior_store_measures,
-                        slice_store_measures(
-                            // The scan's completion, not the reclamation's, states which stores this slice
-                            // measured whole.
-                            &slice_stores(
-                                &scan,
-                                &completed_checkout_set,
-                                &completed_store_set,
-                                count_workspaces,
-                            ),
-                            &budgets_of(settings),
-                            initial_now,
-                        ),
+                        slice_measures.to_vec(),
                     ),
                 },
             )?;
@@ -1326,14 +1327,7 @@ fn maintain_locked(
             &mut report,
             reason,
             &prior_store_measures,
-            &slice_stores(
-                &scan,
-                &completed_checkout_set,
-                &completed_store_set,
-                count_workspaces,
-            ),
-            settings,
-            initial_now,
+            slice_measures.to_vec(),
         );
         conclude(
             &mut report,
@@ -1368,14 +1362,7 @@ fn maintain_locked(
             &mut report,
             &unfinished_reason,
             &prior_store_measures,
-            &slice_stores(
-                &scan,
-                &completed_checkout_set,
-                &completed_store_set,
-                count_workspaces,
-            ),
-            settings,
-            initial_now,
+            slice_measures.to_vec(),
         );
         conclude(
             &mut report,
@@ -1487,21 +1474,11 @@ fn maintain_locked(
             &mut report,
             reason,
             &prior_store_measures,
-            &slice_stores(
-                &scan,
-                &completed_checkout_set,
-                &completed_store_set,
-                count_workspaces,
-            ),
-            settings,
-            initial_now,
+            slice_measures.to_vec(),
         );
     }
     if stores_allowed {
-        let mut budgets = Budgets::default();
-        for (id, bytes) in &settings.budgets {
-            budgets.set(id, *bytes);
-        }
+        let budgets = budgets_of(settings);
         let engine = Err(
             "external container engine telemetry skipped during automatic maintenance".to_owned(),
         );

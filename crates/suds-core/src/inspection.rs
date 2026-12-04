@@ -112,11 +112,6 @@ pub struct ScanError {
 }
 
 impl RootScan {
-    /// Whether the scan measured the root, completely or in part.
-    pub fn is_measured(&self) -> bool {
-        matches!(self.status, RootStatus::Complete | RootStatus::Partial)
-    }
-
     /// The root's entry in a `suds.inspection/v1` report.
     pub fn to_result(&self) -> RootResult {
         RootResult {

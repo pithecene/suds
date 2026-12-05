@@ -64,7 +64,10 @@ resolved Suds state.
    workspace's unclassified contents. A record names the unit's stable key
    within the scope, its native path, its filesystem identity, its
    classification, its status, the start and the end of its observation, and
-   its raw allocation facts.
+   its raw allocation facts. The key names the root or the store's
+   location that holds the unit, and the unit's canonical path relative to
+   it in the platform's own bytes. Two roots that each hold a path of one
+   name thus keep two keys, and a path that is no text keeps its key.
 3. **Metrics.** The arena's usage is the numerator that meets the ceiling. It
    counts the unique allocation that the effective scope's units reference,
    counted as decision 4 states, and it keeps the current usage's inclusions.
@@ -81,6 +84,103 @@ resolved Suds state.
    reference leaves. Suds subtracts no discounted bytes, keeps no first-owner
    charge, and uses checked arithmetic. A provider that cannot establish a
    fact labels its method and its limits.
+   - **Two identities.** An object's identity qualifies its inode number by
+     the namespace that numbers it, which on Btrfs is one subvolume. An
+     allocation's identity lies in an allocation domain, the space in which
+     a provider's allocation evidence is comparable, which on Btrfs spans
+     every subvolume of one filesystem. The two never stand for each other.
+   - **Continuity.** An observation of an object carries the inode's change
+     time, and Suds claims no generation that a platform does not offer. An
+     identity outlives no reuse of its number. A reused number whose change
+     time and allocation both equal the earlier object's reads as that
+     object, and each provider states this limit.
+   - **Evidence.** A contribution states what its provider proved, and
+     every count is of distinct allocated bytes. A provider counts each
+     allocated byte of an object in one form of evidence alone, so a mapped
+     extent that it proved private adds no unshared bytes. Unshared bytes have no
+     other reference. A mapped extent has a place in its domain. A
+     whole-allocation equivalence states that every member of one group
+     holds the same allocation, and a provider states one only where it
+     proves that. An equivalence names no place, so Suds encodes no group as
+     an extent at an invented address. A file holds its unestablished bytes,
+     and their sharing within the domain stays open. Estimated bytes come
+     from a method that proves no count, and an object's estimate stays
+     with its identity. A file below a provider's size floor, an extent
+     without a known place, and a file whose attributes the filesystem
+     leaves out never yield unshared bytes. Each yields unestablished bytes
+     where the provider proves the file's allocated count, and an estimate
+     elsewhere. An encoded extent's length before compression and a delayed
+     extent's length prove no allocated count.
+   - **Bounds.** The aggregate is a lower and an upper bound. Evidence
+     without a place, which is a group or unestablished bytes, may lie
+     within the mapped extents or within other such evidence of its domain.
+     One object counts each byte in one form, so its mapped extents, its
+     group's bytes, and its unestablished bytes add up to one proven piece.
+     An object that maps 60 MiB and holds 40 MiB of open sharing thus
+     proves 100 MiB. A domain's identified figure is therefore its
+     objects' unshared bytes, plus the greater of its mapped union and its
+     greatest object. Its lower bound is the greater of that figure and the
+     largest object of a sum without identity. Its upper bound sums the
+     unshared bytes, the mapped union, each group, and every unestablished
+     byte. A group counts once where its members state one
+     size. Members that state unequal sizes establish no equivalence: each
+     member's bytes then read as unestablished, and Suds queues a refresh
+     of their observing units. Unshared bytes of no file object add to both
+     bounds. Two files of 100 MiB whose
+     sharing stays open thus bound the usage between 100 and 200 MiB. One
+     estimate of any size, zero included, leaves the lower bound and
+     removes the upper one.
+   - **Certainty from the bounds.** The bounds are of the observed units.
+     Where they agree, the observed allocation is exact. That value is the
+     arena's usage under complete coverage, and under partial coverage it
+     is the arena's lower bound alone. Where they differ, the reading states an interval and keeps
+     both bounds, and each bound establishes what decision 7 gives a bound
+     of its direction. The lower bound holds from partial coverage, since a
+     missing unit only adds allocation. The upper bound covers the arena
+     only under complete coverage, so it establishes nothing of a threshold
+     before that. Where an estimate takes part, the reading states its
+     proven lower bound as a lower bound. The estimate stays an unbounded
+     estimate, the reading reports it apart, and no figure adds the two.
+     Decision 8's thresholds and transitions stay unchanged.
+   - **Conflicts.** Two observations of one object that differ in their
+     change time or their allocation conflict, and Suds detects each
+     conflict in the order of the identities. A conflict qualifies no
+     aggregate. Reconciliation marks each unit that observes the object as
+     dirty and queues its refresh. It keeps every other unit's observation,
+     chooses no observation by its age, and reports no complete coverage
+     while a dirty unit remains.
+   - **The record and the live filesystem.** The bounds hold of the
+     recorded observations taken together. Suds observes units at different
+     times, so the record can describe a state that the filesystem never
+     held. The bounds become a claim of the live filesystem only as far as
+     decision 7 qualifies the evidence beneath them, and a known
+     invalidation revokes that qualification. Two cases follow from the
+     accounting itself. A hard link changes its object's change time. Where
+     the two change times differ, two units that hold the object by
+     identity conflict, and both refresh. Where the filesystem's clock gives
+     both one time and both state one allocation, the two observations
+     agree and the object counts once. A differing allocation conflicts
+     under either clock.
+     A clone changes nothing of its source. An observation of sharing whose
+     partner the record holds by no place and no group therefore revokes
+     the qualification of the unshared bytes that its domain recorded
+     earlier, until their units refresh.
+   - **Evidence without identity.** A provider may sum objects of one link
+     each without their identities only as unestablished bytes. An object
+     of such a sum may reach the record again by identity, after it gains
+     a link or a clone, and its later observation may even prove its bytes
+     unshared. The sum therefore joins the upper bound in full, and it
+     raises the lower bound only where its largest object exceeds
+     everything that the domain's identified objects prove, their unshared
+     bytes included. Such an object thus loosens the upper bound and breaks
+     neither bound. Two events trigger a refresh. An identified
+     object arrives with a second link, or it arrives with sharing whose
+     partner the record holds by no place and no group. Suds then queues
+     every unit that holds such a sum in the object's allocation domain.
+     The trigger names the domain because a clone's source may lie in
+     another namespace.
+     Unshared bytes without identity belong to no file object, as a
+     directory's own blocks do, so no later link or clone reaches them.
 5. **Replacement.** A unit's new observation replaces its old one whole. A
    unit leaves the state only once Suds proves its absence, and Suds resolves
    each path relative to a descriptor that follows no link. A permission
@@ -114,8 +214,10 @@ resolved Suds state.
      observation, a discovery of the scope's membership, or a proof of an
      empty scope supplies. Evidence whose age exceeds its limit is stale
      whatever the coverage.
-   - Allocation certainty is exact, a lower bound, an upper bound, or an
-     unbounded estimate, by the provider's method. A qualified lower bound at
+   - Allocation certainty is exact, an interval, a lower bound, an upper
+     bound, or an unbounded estimate, by the provider's method. An interval
+     holds a lower and an upper bound, as decision 4 derives them, and each
+     of the two establishes what a bound of its direction establishes. A qualified lower bound at
      or above a threshold establishes that level. A qualified upper bound
      below a threshold establishes that the arena lies below it. An exact
      value establishes both. A bound that straddles a threshold, or an
@@ -240,8 +342,11 @@ measurements stay outside the repository.
   bound only with proof that its method cannot undercount, and a lower bound
   only with proof that it cannot overcount. A method without such proof, and
   a total that combines bounds of both directions, yields an unbounded
-  estimate. Neither bound raises nor lowers a level beyond what it
-  establishes.
+  estimate. An interval of decision 4 combines no such bounds: its lower
+  bound rests on proven lower figures alone, and its upper bound on proven
+  upper figures alone. An interval is therefore no unbounded estimate, and
+  an estimate that takes part removes the upper bound and stays apart.
+  Neither bound raises nor lowers a level beyond what it establishes.
 - **The store's form: one staged file for each generation**, written through
   the existing staged-file pattern and renamed into place, as the initial
   choice. The rename replaces the previous generation atomically, and the
@@ -276,7 +381,9 @@ Bosun's released reader ignores fields that it does not know.
   holds null when no evidence qualifies. `evidence_max_age` states the
   evidence's limit. `coverage`, `certainty`, `generation`, and `identity`
   state decision 7's coverage and allocation certainty, the generation, and a
-  fingerprint of decision 1's identity. `physical_oldest_at` states when Suds
+  fingerprint of decision 1's identity. A reading of interval certainty
+  carries both of its bounds, and a reading with an estimate carries the
+  estimate apart from its lower bound. `physical_oldest_at` states when Suds
   took the oldest of the samples that every relevant volume needs. It holds
   null when any relevant volume lacks a sample, and a null value makes the
   reading ineligible. `eligible` states the reading's
@@ -322,6 +429,18 @@ Bosun's released reader ignores fields that it does not know.
   that the arena never reached.
 - **Recover only through a single complete pass.** A pass on a large arena
   outlasts the run's budget, so the level would never fall.
+- **Encode a clone group as an extent at an invented address.** The current
+  APFS scanner gives each group a span of 4 GiB of addresses. A larger
+  allocation has no encoding, and the form presents an equivalence as a
+  place that no provider mapped.
+- **Count bytes of open sharing as zero, or in full.** The first undercounts
+  the arena and the second overcounts it, and each then reads as exact, so
+  a threshold could rest on a figure that no evidence proves.
+- **Refuse the whole inventory on one conflict.** Objects change while a
+  workstation runs, so a reading would rarely qualify.
+- **Keep the newer of two conflicting observations.** An observation's age
+  proves nothing of the object's present state, so the choice would report
+  complete coverage that no evidence holds.
 
 ## Consequences
 

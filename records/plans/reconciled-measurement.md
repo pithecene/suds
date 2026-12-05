@@ -74,7 +74,7 @@ Pure algebra and policy take unit tests, and controlled slice and mutation
 boundaries take deterministic fixtures. An independent reference calculation
 checks each normalized contribution, and each provider's behavior needs a
 real filesystem. A fresh inspection serves as a parity check and never as the
-only oracle. Logical timing tests inject a clock and budget hooks and never
+only reference. Logical timing tests inject a clock and budget hooks and never
 sleep.
 
 ## Evidence
@@ -124,17 +124,18 @@ the review, and the record names the new commit.
   - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task and **pressure-evidence** pass, so a recently published reading whose evidence is stale never qualifies.
   - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites. On each platform, at least one run uses independent requesters that take no lock of a client, beside the installed scheduler, so the coalescing and the shared retry deadline come from Suds alone.
   - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
-- [ ] **oracle**: Pure reversible accounting oracle (S02a)
+- [x] **accounting-model**: Reference calculation of the accounting (S02a)
   - After: contract
-  - Outcome: A pure model inserts, replaces, and removes normalized unit contributions and recomputes the aggregate from them.
-  - Scope: No filesystem and no pressure. The model uses checked arithmetic, deduplicates hard-linked objects by qualified identity, unions overlapping ranges, and keeps unknown allocation apart from exclusive allocation. It keeps no persistent index and charges no first owner.
-  - Acceptance: Tests check every small interval exhaustively, permute operations, and compare seeded random operations against an independent simple oracle, with overflowing and malformed inputs.
-  - Rationale: The incremental index of a later task needs an oracle that a reviewer can verify by reading.
+  - Outcome: A reference calculation in the tests' support inserts, replaces, and removes normalized unit contributions and derives the bounds of decision 0008 from them.
+  - Scope: No filesystem, no pressure, and no production module. The calculation uses checked arithmetic and keeps an object's identity apart from its allocation domain. It counts hard-linked objects once, unions mapped extents, counts an agreeing equivalence once in the upper bound, and assumes no evidence without a place to lie apart from other evidence. It adds up the forms of one object as one proven piece, and it reads members of unequal size as no equivalence. It names each object whose observations conflict, with its observing units. It keeps no index and charges no first owner.
+  - Acceptance: Tests check every small extent exhaustively, permute operations, and compare seeded random operations against a second calculation, with overflowing and malformed inputs. They cover an equivalence beyond 4 GiB, one inode number in two namespaces, and two namespaces in one domain. They also cover a conflict by change time alone, a zero estimate, and a key that is no text. Three fixtures cover an object of mixed forms, a pooled object that gains a link, and a pooled object that returns with unshared bytes. A further test hides the places of known allocations and requires the bounds to contain each known union. The checkpoint records the measured time and memory of the bounds at the baseline's inventory size.
+  - Rationale: The contributions and every later aggregate need a calculation that a reviewer can verify by reading. Its measured cost decides whether a later task needs an index at all.
+  - PR: #216
 - [ ] **contributions**: Capture of allocation before its discount (S02b)
-  - After: oracle
+  - After: accounting-model
   - Outcome: The scanners record each unit's raw contributions beside the current output, which stays unchanged.
   - Scope: `scan.rs`, `clones.rs`, `bulk_macos.rs`, and the development scanners. The capture keeps a repeated reference that the current aggregate charges at zero, exposes each provider's limits, revalidates identity on the opened descriptor, and budgets extent paging. It changes no pressure.
-  - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. On a quiet fixture the shadow aggregate matches the current one. The record measures the memory, the disk, and the aggregation time.
+  - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. They also cover a file below the size floor, an encoded extent, and attributes that the filesystem leaves out. Where a provider cannot establish such a file's sharing, the case appears twice. A provider that can prove the file's allocated count states unestablished bytes, and a provider that cannot states an estimate. The test compares each provider's bounds with the fixture's independently known allocation. Each provider proves the evidence that it states, and an APFS clone group reaches the contributions as an equivalence and never as an extent. On a quiet fixture the fixture's known allocation lies within the shadow aggregate's bounds. On a fixture whose evidence establishes an exact result, both bounds equal the known allocation. A fresh inspection by the current method serves as a parity check where that method is also exact. Further fixtures create a hard link and a clone between two slices, and each shows the invalidation that decision 0008 names. The record measures the memory, the disk, and the aggregation time of the representation that production would hold, at the baseline's inventory size. A qualification on a representative macOS workstation and on a representative Linux workstation records each arena's two bounds beside its ceiling. The qualification states whether the arena's evidence meets its own part of eligibility, which is to establish a side of the hard threshold. It concludes nothing of admission, which also rests on the other inputs of eligibility, the held level, and Bosun's own setting. It changes no threshold and no admission rule. The task inventory starts only once the owner accepts that qualification.
   - Rationale: The durable format records what the providers capture, so the provider model comes first.
 - [ ] **inventory**: Versioned durable inventory (S03)
   - After: contributions, observation-contract

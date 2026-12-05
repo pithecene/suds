@@ -14,7 +14,7 @@ use std::path::Path;
 
 use crate::contribution::{Allocation, Domain};
 #[cfg(target_os = "macos")]
-use crate::contribution::{ApfsAnswer, from_apfs};
+use crate::contribution::{ApfsAnswer, from_apfs, from_places};
 #[cfg(target_os = "linux")]
 use crate::contribution::{Mapped, from_map};
 
@@ -181,6 +181,41 @@ pub(crate) fn apfs_allocation(
             shares_all: flags & apfs::SHARES_ALL != 0,
         },
     )
+}
+
+/// The allocation of the file at `path` by the places of its data on
+/// `device`, where the file is still the object `inode` and holds
+/// `allocated` bytes. The places belong to the opened file. The function
+/// returns none where Suds cannot open the file, where another file took
+/// the path, or where the filesystem states no place for a run of data.
+#[cfg(target_os = "macos")]
+pub(crate) fn placed(path: &Path, device: u64, inode: u64, allocated: u64) -> Option<Allocation> {
+    use rustix::fs::{Mode, OFlags, SeekFrom, fstat, fstatfs, open, seek};
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = open(path, flags, Mode::empty()).ok()?;
+    let opened = fstat(&file).ok()?;
+    if (u64::from(opened.st_dev.cast_unsigned()), opened.st_ino) != (device, inode) {
+        return None;
+    }
+    let block = u64::from(fstatfs(&file).ok()?.f_bsize);
+    let size = u64::try_from(opened.st_size).ok()?;
+    let mut pieces = Vec::new();
+    // A file without data answers no first run.
+    let mut at = seek(&file, SeekFrom::Data(0)).unwrap_or(size);
+    while at < size {
+        let hole = seek(&file, SeekFrom::Hole(at)).unwrap_or(size).min(size);
+        while at < hole {
+            let (place, length) = apfs::place(&file, at, hole - at)?;
+            pieces.push((place, length));
+            at += length;
+        }
+        match seek(&file, SeekFrom::Data(hole)) {
+            Ok(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    from_places(Domain::Device(device), allocated, block, &pieces)
 }
 
 /// The allocation of the regular file at `path`, whose metadata the scan
@@ -529,6 +564,31 @@ mod apfs {
         /// The number that the file shares with its whole clones.
         pub clone: u64,
         pub flags: u64,
+    }
+
+    /// The first place on the device of the run of `file` that starts at
+    /// byte `at`, with the bytes that lie there in one piece, at most
+    /// `length`. The system's headers name the request `F_LOG2PHYS_EXT`.
+    #[expect(
+        unsafe_code,
+        reason = "no safe interface reads the places of a file on APFS"
+    )]
+    pub fn place(file: &OwnedFd, at: u64, length: u64) -> Option<(u64, u64)> {
+        let mut answer = libc::log2phys {
+            l2p_flags: 0,
+            l2p_contigbytes: i64::try_from(length).ok()?,
+            l2p_devoffset: i64::try_from(at).ok()?,
+        };
+        // SAFETY: the descriptor is open, and the request reads and writes
+        // the one `log2phys` that the pointer names.
+        let status =
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &raw mut answer) };
+        if status != 0 {
+            return None;
+        }
+        let piece = u64::try_from(answer.l2p_contigbytes).ok()?.min(length);
+        (piece > 0).then_some(())?;
+        Some((u64::try_from(answer.l2p_devoffset).ok()?, piece))
     }
 
     /// The sharing of the file at `path`, or none where the filesystem

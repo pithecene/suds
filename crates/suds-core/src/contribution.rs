@@ -243,9 +243,103 @@ pub(crate) fn from_apfs(domain: Domain, answer: ApfsAnswer) -> Allocation {
     }
 }
 
+/// The allocation of a file that may share, by the places of its data.
+/// Each of `pieces` is a run of the file's bytes with its first place on
+/// the device, and `block` is the size of the filesystem's blocks.
+///
+/// A file occupies whole blocks, so each piece widens to its blocks'
+/// bounds, and two clones then name one block alike. The widened pieces
+/// reach the allocation as mapped places, whether another file shares them
+/// or not, since a place counts once however many files name it. The
+/// allocation beyond them, such as another fork, has no place, and its
+/// sharing stays open. Pieces that exceed the allocation describe a file
+/// that changed under the scan, and the function then returns none.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn from_places(
+    domain: Domain,
+    allocated: u64,
+    block: u64,
+    pieces: &[(u64, u64)],
+) -> Option<Allocation> {
+    if block == 0 {
+        return None;
+    }
+    let mut widened = Vec::with_capacity(pieces.len());
+    for &(start, length) in pieces {
+        if length == 0 {
+            continue;
+        }
+        let end = start.checked_add(length)?.checked_next_multiple_of(block)?;
+        widened.push((start - start % block, end));
+    }
+    widened.sort_unstable();
+    let mut extents: Vec<Extent> = Vec::new();
+    let mut mapped = 0_u64;
+    let mut covered = 0_u64;
+    for (start, end) in widened {
+        let start = start.max(covered);
+        if end <= start {
+            continue;
+        }
+        mapped = mapped.checked_add(end - start)?;
+        match extents.last_mut() {
+            Some(last) if last.start + last.length == start => last.length += end - start,
+            _ => extents.push(Extent {
+                start,
+                length: end - start,
+            }),
+        }
+        covered = end;
+    }
+    Some(Allocation {
+        extents,
+        unestablished_bytes: allocated.checked_sub(mapped)?,
+        ..Allocation::empty(domain)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Allocation, ApfsAnswer, Domain, Equivalence, Extent, Mapped, from_apfs, from_map};
+    use super::{
+        Allocation, ApfsAnswer, Domain, Equivalence, Extent, Mapped, from_apfs, from_map,
+        from_places,
+    };
+
+    #[test]
+    fn places_widen_to_their_blocks_and_join() {
+        // A file of 100 bytes occupies one block, as its clone does.
+        let tiny = from_places(DOMAIN, 4096, 4096, &[(8192, 100)]).unwrap();
+        assert_eq!(
+            tiny.extents,
+            vec![Extent {
+                start: 8192,
+                length: 4096
+            }]
+        );
+        assert_eq!(tiny.unestablished_bytes, 0);
+        // Two runs that touch after widening are one place, and a fork
+        // beyond the data keeps its sharing open.
+        let joined = from_places(DOMAIN, 16384, 4096, &[(4096, 4000), (8192, 4096)]).unwrap();
+        assert_eq!(
+            joined.extents,
+            vec![Extent {
+                start: 4096,
+                length: 8192
+            }]
+        );
+        assert_eq!(joined.unestablished_bytes, 8192);
+        assert_eq!(joined.unshared_bytes, 0);
+    }
+
+    #[test]
+    fn places_beyond_the_allocation_state_nothing() {
+        assert_eq!(from_places(DOMAIN, 4096, 4096, &[(0, 8192)]), None);
+        assert_eq!(from_places(DOMAIN, 4096, 0, &[(0, 4096)]), None);
+        assert_eq!(
+            from_places(DOMAIN, 4096, 4096, &[(u64::MAX - 10, 100)]),
+            None
+        );
+    }
 
     const DOMAIN: Domain = Domain::Device(7);
     const MIB: u64 = 1 << 20;
@@ -573,16 +667,9 @@ mod fixtures {
         if !proven(&observed, "a diverged clone") {
             return;
         }
-        let bounds = bounds(&observed);
-        assert!(bounds.lower_bytes <= known, "{bounds:?}");
-        assert!(
-            bounds.upper_bytes.is_some_and(|upper| upper >= known),
-            "{bounds:?}"
-        );
-        // The kernel's map names the shared place, so Linux proves the sum.
-        if cfg!(target_os = "linux") {
-            assert_eq!(bounds.exact(), Some(known));
-        }
+        // Both filesystems name the shared place, so the evidence proves
+        // the sum.
+        assert_eq!(bounds(&observed).exact(), Some(known));
     }
 
     #[test]

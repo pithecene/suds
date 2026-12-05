@@ -576,6 +576,9 @@ struct Walker {
     /// Each captured file that the scan counted since its caller last took
     /// them, in the traversal's order. Every link to a file appears.
     observed: Vec<Observation>,
+    /// The placed allocation of each captured object with several links.
+    #[cfg(target_os = "macos")]
+    placed: HashMap<ObjectId, Allocation>,
     tracker: Arc<BudgetTracker>,
 }
 
@@ -607,6 +610,8 @@ impl Walker {
             cancelled: false,
             capture: false,
             observed: Vec::new(),
+            #[cfg(target_os = "macos")]
+            placed: HashMap::new(),
             tracker,
         }
     }
@@ -886,16 +891,59 @@ impl Walker {
         if self.capture
             && let Some(captured) = captured
         {
+            let id = ObjectId {
+                namespace: Namespace(meta.dev),
+                inode: meta.ino,
+            };
+            let allocation = self.place(path, meta, id, &captured.allocation);
             self.observed.push(Observation {
-                id: ObjectId {
-                    namespace: Namespace(meta.dev),
-                    inode: meta.ino,
-                },
+                id,
                 changed: captured.changed,
-                allocation: captured.allocation.clone(),
+                allocation,
             });
         }
         Some(EntryRevision::from_entry_meta(*meta, *kind))
+    }
+
+    /// The allocation of a captured file by the places of its data, where
+    /// its filesystem names clones without a place and states the places
+    /// on request. A file that shares nothing keeps `captured`, and so does
+    /// a file whose places the filesystem does not state. The request costs
+    /// an open file, so each object with several links asks once.
+    #[cfg(target_os = "macos")]
+    fn place(
+        &mut self,
+        path: &Path,
+        meta: &EntryMeta,
+        id: ObjectId,
+        captured: &Allocation,
+    ) -> Allocation {
+        if captured.equivalence.is_none() && captured.unestablished_bytes == 0 {
+            return captured.clone();
+        }
+        if meta.nlink > 1
+            && let Some(placed) = self.placed.get(&id)
+        {
+            return placed.clone();
+        }
+        let placed = clones::placed(path, meta.dev, meta.ino, meta.allocated_bytes)
+            .unwrap_or_else(|| captured.clone());
+        if meta.nlink > 1 {
+            self.placed.insert(id, placed.clone());
+        }
+        placed
+    }
+
+    /// No other system needs a second request for a file's places.
+    #[cfg(not(target_os = "macos"))]
+    fn place(
+        &mut self,
+        _path: &Path,
+        _meta: &EntryMeta,
+        _id: ObjectId,
+        captured: &Allocation,
+    ) -> Allocation {
+        captured.clone()
     }
 
     /// Lists a directory's entry names in byte order.

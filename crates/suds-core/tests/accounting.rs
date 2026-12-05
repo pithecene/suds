@@ -131,17 +131,21 @@ type Form = (
 /// 128 bits, or the least identity whose observations disagree.
 fn expected(
     units: &BTreeMap<Vec<u8>, Vec<Contribution>>,
-) -> Result<(u128, Option<u128>), ObjectId> {
+) -> Result<(u128, Option<u128>, Option<u128>), ObjectId> {
     let mut forms: HashMap<ObjectId, Form> = HashMap::new();
     let mut disagree: BTreeSet<ObjectId> = BTreeSet::new();
     let mut unshared = 0_u128;
     let mut estimates = 0_u32;
+    let mut estimated = 0_u128;
     let mut sums: HashMap<u64, u128> = HashMap::new();
     let mut pieces: HashMap<u64, Vec<u128>> = HashMap::new();
     for contribution in units.values().flatten() {
         match contribution {
             Contribution::Unshared { bytes } => unshared += u128::from(*bytes),
-            Contribution::Estimated { .. } => estimates += 1,
+            Contribution::Estimated { bytes } => {
+                estimates += 1;
+                estimated += u128::from(*bytes);
+            }
             Contribution::Unestablished {
                 domain,
                 bytes,
@@ -183,6 +187,7 @@ fn expected(
     for (_, domain, alone, bytes, equivalence, open, estimate) in forms.into_values() {
         unshared += u128::from(alone);
         estimates += u32::from(estimate.is_some());
+        estimated += u128::from(estimate.unwrap_or(0));
         marked.entry(domain).or_default().extend(bytes);
         if let Some((group, held)) = equivalence {
             groups.entry((domain, group)).or_default().push(held);
@@ -208,14 +213,20 @@ fn expected(
             .map(|held| held.iter().copied().max().unwrap_or(0))
             .sum::<u128>();
     let upper = unshared + sums.values().sum::<u128>();
-    Ok((lower, (estimates == 0).then_some(upper)))
+    Ok((
+        lower,
+        (estimates == 0).then_some(upper),
+        (estimates > 0).then_some(estimated),
+    ))
 }
 
 /// Compares the reference with the second calculation on the same units.
 fn agrees(reference: &Reference, units: &BTreeMap<Vec<u8>, Vec<Contribution>>) -> bool {
     match (reference.bounds(), expected(units)) {
-        (Ok(bounds), Ok((lower, upper))) => {
-            u128::from(bounds.lower_bytes) == lower && bounds.upper_bytes.map(u128::from) == upper
+        (Ok(bounds), Ok((lower, upper, estimated))) => {
+            u128::from(bounds.lower_bytes) == lower
+                && bounds.upper_bytes.map(u128::from) == upper
+                && bounds.estimated_bytes.map(u128::from) == estimated
         }
         (Err(Error::Conflict { id }), Err(least)) => id == least,
         _ => false,
@@ -479,16 +490,24 @@ fn two_splits_of_the_same_bytes_agree() {
 #[test]
 fn the_least_identity_names_a_conflict_before_an_overflow() {
     let reference = holding(&[
-        (b"a", &[unshared(u64::MAX), unshared(1)]),
+        (
+            b"a",
+            &[unshared(u64::MAX), unshared(1), open(id(1, 1), 0, 1)],
+        ),
         (b"b", &[open(id(1, 1), 0, 1), open(id(0, 2), 0, 1)]),
         (b"c", &[open(id(1, 1), 0, 2), open(id(0, 2), 0, 2)]),
     ]);
     assert_eq!(reference.bounds(), Err(Error::Conflict { id: id(0, 2) }));
-    let units = vec![b"b".to_vec(), b"c".to_vec()];
-    let both = [id(0, 2), id(1, 1)].map(|id| Conflict {
-        id,
-        units: units.clone(),
-    });
+    let both = [
+        Conflict {
+            id: id(0, 2),
+            units: vec![b"b".to_vec(), b"c".to_vec()],
+        },
+        Conflict {
+            id: id(1, 1),
+            units: vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+        },
+    ];
     assert_eq!(reference.conflicts().unwrap(), both);
 }
 
@@ -667,30 +686,31 @@ fn the_cost_of_the_bounds_on_a_large_inventory() {
     };
     for objects in sizes {
         let units = 1_000_u64;
-        let each = objects / units;
         let mut sequence = Sequence(objects);
         let started = Instant::now();
         let mut reference = Reference::new();
+        let mut built_objects = 0_u64;
         for unit in 0..units {
+            let each = objects / units + u64::from(unit < objects % units);
             let stated: Vec<Contribution> = (0..each)
                 .map(|index| {
-                    let inode = unit * each + index;
+                    let inode = built_objects + index;
                     let start = sequence.below(1 << 40);
                     let extents = [(start, 1 << 16), (start + GIB, 1 << 16)];
                     match index % 3 {
                         0 => mapped(id(0, inode), 0, &extents),
-                        1 => cloned(id(0, inode), 0, sequence.below(objects / 6), MIB),
+                        1 => cloned(id(0, inode), 0, sequence.below(1 + objects / 6), MIB),
                         _ => open(id(0, inode), 0, 1 << 15),
                     }
                 })
                 .collect();
+            built_objects += each;
             reference.insert(&unit.to_be_bytes(), &stated).unwrap();
         }
         let built = started.elapsed();
         let started = Instant::now();
         let bounds = reference.bounds().unwrap();
         let derived = started.elapsed();
-        let built_objects = each * units;
         println!("{built_objects} objects, {units} units: built {built:?}, derived {derived:?}");
         println!("{bounds:?}");
     }
@@ -797,6 +817,21 @@ fn the_bounds_contain_every_known_allocation_whose_places_stay_hidden() {
                 5 if sequence.below(4) == 0 => {
                     let mut observed = allocation(0);
                     observed.estimated_bytes = Some(sequence.below(20));
+                    stated.push(self::object(object, observed));
+                }
+                // One object that maps a part and leaves the rest open.
+                6 => {
+                    let cut = bytes.len() / 2;
+                    let front: BTreeSet<u64> = bytes.iter().copied().take(cut).collect();
+                    let mut observed = allocation(0);
+                    observed.extents = runs(&front)
+                        .iter()
+                        .map(|(start, length)| Extent {
+                            start: *start,
+                            length: *length,
+                        })
+                        .collect();
+                    observed.unestablished_bytes = count - cut as u64;
                     stated.push(self::object(object, observed));
                 }
                 _ => stated.push(open(object, 0, count)),

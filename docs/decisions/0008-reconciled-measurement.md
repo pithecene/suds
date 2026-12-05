@@ -168,11 +168,12 @@ resolved Suds state.
      raises the lower bound only where its largest object exceeds
      everything that the domain's identified objects prove, their unshared
      bytes included. Such an object thus loosens the upper bound and breaks
-     neither bound. Suds queues a refresh of the units that hold such sums
-     in an allocation domain once an object of that domain reaches the
-     record by identity with a second link, or with sharing whose partner
-     the record holds by no place and no group. The trigger names the
-     domain because a clone's source may lie in another namespace.
+     neither bound. Two events trigger a refresh. An identified
+     object arrives with a second link, or it arrives with sharing whose
+     partner the record holds by no place and no group. Suds then queues
+     every unit that holds such a sum in the object's allocation domain.
+     The trigger names the domain because a clone's source may lie in
+     another namespace.
      Unshared bytes without identity belong to no file object, as a
      directory's own blocks do, so no later link or clone reaches them.
 5. **Replacement.** A unit's new observation replaces its old one whole. A

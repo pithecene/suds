@@ -922,7 +922,8 @@ fn a_pooled_object_that_returns_with_private_bytes_counts_once_below() {
         bytes: 100,
         largest: 100,
     };
-    // The later unit proves the file private: both links name one inode.
+    // A new link brings the file back by identity. Apart from that, the
+    // later provider proved its bytes private.
     let reference = holding(&[(b"a", &[pooled]), (b"b", &[alone(id(0, 1), 100)])]);
     let bounds = reference.bounds().unwrap();
     assert_eq!((bounds.lower_bytes, bounds.upper_bytes), (100, Some(200)));

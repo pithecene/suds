@@ -117,13 +117,16 @@ resolved Suds state.
      One object counts each byte in one form, so its mapped extents, its
      group's bytes, and its unestablished bytes add up to one proven piece.
      An object that maps 60 MiB and holds 40 MiB of open sharing thus
-     proves 100 MiB. A domain's lower bound is therefore its greatest
-     single piece: the union of its mapped extents, or the greatest object.
-     Its upper bound sums the mapped union, each group, and every
-     unestablished byte. A group counts once where its members state one
+     proves 100 MiB. A domain's identified figure is therefore its
+     objects' unshared bytes, plus the greater of its mapped union and its
+     greatest object. Its lower bound is the greater of that figure and the
+     largest object of a sum without identity. Its upper bound sums the
+     unshared bytes, the mapped union, each group, and every unestablished
+     byte. A group counts once where its members state one
      size. Members that state unequal sizes establish no equivalence: each
      member's bytes then read as unestablished, and Suds queues a refresh
-     of their observing units. Unshared bytes add to both bounds. Two files of 100 MiB whose
+     of their observing units. Unshared bytes of no file object add to both
+     bounds. Two files of 100 MiB whose
      sharing stays open thus bound the usage between 100 and 200 MiB. One
      estimate of any size, zero included, leaves the lower bound and
      removes the upper one.
@@ -155,7 +158,9 @@ resolved Suds state.
      accounting itself. A hard link changes its object's change time. Where
      the two change times differ, two units that hold the object by
      identity conflict, and both refresh. Where the filesystem's clock gives
-     both one time, the two observations agree and the object counts once.
+     both one time and both state one allocation, the two observations
+     agree and the object counts once. A differing allocation conflicts
+     under either clock.
      A clone changes nothing of its source. An observation of sharing whose
      partner the record holds by no place and no group therefore revokes
      the qualification of the unshared bytes that its domain recorded

@@ -41,9 +41,9 @@ pub struct Extent {
     pub length: u64,
 }
 
-/// The provider's statement that the object references the one allocation
-/// of `group`, of which the object holds `bytes`. The statement names no
-/// place, so the allocation may lie within any other evidence of its domain.
+/// The provider's statement that the object holds the whole allocation of
+/// `group`, which is `bytes` long. The statement names no place. Members
+/// that state unequal sizes establish no equivalence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Equivalence {
     pub group: u64,
@@ -79,12 +79,13 @@ pub struct Observation {
 /// One normalized fact of a unit's allocation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Contribution {
-    /// Bytes outside every observed object that the provider proved no
-    /// other reference shares.
+    /// Bytes of no file object, such as a directory's own blocks, which no
+    /// later link or clone can reach.
     Unshared { bytes: u64 },
-    /// The summed allocation of objects with one link each, whose sharing
-    /// within the domain the provider left open. The field `largest` holds
-    /// the greatest allocation among them.
+    /// The summed allocation of objects with one link each, which keep no
+    /// identity. The sum joins only bounds that tolerate an overlap, so a
+    /// later link or clone of such an object breaks neither bound. The field
+    /// `largest` holds the greatest allocation among them.
     Unestablished {
         domain: Domain,
         bytes: u64,
@@ -137,7 +138,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The bounds that the contributions prove of the arena's usage.
+/// The bounds that the recorded contributions prove together. Decision
+/// 0008 states when they qualify as a claim of the live filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     /// The usage is at least this many bytes.
@@ -163,7 +165,8 @@ struct Evidence {
     groups: BTreeMap<u64, Vec<u64>>,
     /// The sum of the open bytes, or none once it exceeds a `u64`.
     open_sum: Option<u64>,
-    open_largest: u64,
+    /// The greatest allocation that one object or one pooled object proves.
+    largest_piece: u64,
 }
 
 impl Default for Evidence {
@@ -172,7 +175,7 @@ impl Default for Evidence {
             extents: Vec::new(),
             groups: BTreeMap::new(),
             open_sum: Some(0),
-            open_largest: 0,
+            largest_piece: 0,
         }
     }
 }
@@ -180,7 +183,7 @@ impl Default for Evidence {
 impl Evidence {
     fn leave_open(&mut self, bytes: u64, largest: u64) {
         self.open_sum = self.open_sum.and_then(|sum| sum.checked_add(bytes));
-        self.open_largest = self.open_largest.max(largest);
+        self.largest_piece = self.largest_piece.max(largest);
     }
 }
 
@@ -321,8 +324,16 @@ impl Reference {
                     .or_default()
                     .push(equivalence.bytes);
             }
-            let open = allocation.unestablished_bytes;
-            evidence.leave_open(open, open);
+            // One object counts each byte in one form, so its forms add up.
+            let mut whole = Some(allocation.unestablished_bytes);
+            for extent in union(allocation.extents.clone())? {
+                whole = whole.and_then(|sum| sum.checked_add(extent.length));
+            }
+            if let Some(equivalence) = allocation.equivalence {
+                whole = whole.and_then(|sum| sum.checked_add(equivalence.bytes));
+            }
+            let whole = whole.ok_or(Error::Overflow)?;
+            evidence.leave_open(allocation.unestablished_bytes, whole);
         }
         let mut lower = unshared;
         let mut upper = unshared;
@@ -354,13 +365,13 @@ fn domain_bounds(evidence: Evidence) -> Result<(u64, Option<u64>), Error> {
     }
     // Evidence without a place may lie within the mapped bytes or within
     // other such evidence, so the union holds at least the greatest piece.
-    let mut lower = mapped.max(evidence.open_largest);
+    let mut lower = mapped.max(evidence.largest_piece);
     let mut upper = evidence.open_sum.and_then(|sum| sum.checked_add(mapped));
     for bytes in evidence.groups.values() {
         let greatest = bytes.iter().copied().max().unwrap_or(0);
         let agree = bytes.iter().all(|held| *held == greatest);
-        // Agreeing members hold one allocation. Where sizes differ, the
-        // union holds at least the greatest member and at most the sum.
+        // Agreeing members hold one allocation. Members whose sizes differ
+        // establish no equivalence, so each counts as bytes of open sharing.
         let most = if agree {
             Some(greatest)
         } else {

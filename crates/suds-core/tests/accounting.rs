@@ -188,12 +188,15 @@ fn expected(
         unshared += u128::from(alone);
         estimates += u32::from(estimate.is_some());
         estimated += u128::from(estimate.unwrap_or(0));
+        let whole = bytes.len() as u128
+            + equivalence.map_or(0, |(_, held)| u128::from(held))
+            + u128::from(open);
+        pieces.entry(domain).or_default().push(whole);
         marked.entry(domain).or_default().extend(bytes);
         if let Some((group, held)) = equivalence {
             groups.entry((domain, group)).or_default().push(held);
         }
         *sums.entry(domain).or_default() += u128::from(open);
-        pieces.entry(domain).or_default().push(open.into());
     }
     for (domain, bytes) in &marked {
         let count = bytes.len() as u128;
@@ -387,7 +390,7 @@ fn the_members_of_one_group_count_their_allocation_once() {
 }
 
 #[test]
-fn members_of_unequal_size_leave_their_group_between_two_bounds() {
+fn members_of_unequal_size_establish_no_equivalence() {
     let figures = bounds(&[
         (b"a", &[cloned(id(0, 1), 0, 7, 100)]),
         (b"b", &[cloned(id(0, 2), 0, 7, 50)]),
@@ -868,4 +871,33 @@ fn the_bounds_contain_every_known_allocation_whose_places_stay_hidden() {
         lower_only > 100,
         "{lower_only} results without an upper bound"
     );
+}
+
+#[test]
+fn one_object_proves_the_sum_of_its_own_forms() {
+    let mut mixed = allocation(0);
+    mixed.extents = vec![Extent {
+        start: 0,
+        length: 60 * MIB,
+    }];
+    mixed.unestablished_bytes = 40 * MIB;
+    let alone = [object(id(0, 1), mixed.clone())];
+    assert_eq!(bounds(&[(b"a", &alone)]), (100 * MIB, Some(100 * MIB)));
+    let beside = [object(id(0, 1), mixed), open(id(0, 2), 0, 30 * MIB)];
+    assert_eq!(bounds(&[(b"a", &beside)]), (100 * MIB, Some(130 * MIB)));
+}
+
+#[test]
+fn a_pooled_object_that_gains_a_link_only_loosens_the_upper_bound() {
+    let pooled = Contribution::Unestablished {
+        domain: Domain(0),
+        bytes: 100,
+        largest: 100,
+    };
+    let mut reference = holding(&[(b"a", &[pooled])]);
+    assert_eq!(reference.bounds().unwrap().exact(), Some(100));
+    // A later unit observes the same file by its identity, through a new link.
+    reference.insert(b"b", &[open(id(0, 1), 0, 100)]).unwrap();
+    let bounds = reference.bounds().unwrap();
+    assert_eq!((bounds.lower_bytes, bounds.upper_bytes), (100, Some(200)));
 }

@@ -95,7 +95,9 @@ resolved Suds state.
      time and allocation both equal the earlier object's reads as that
      object, and each provider states this limit.
    - **Evidence.** A contribution states what its provider proved, and
-     every count is of distinct allocated bytes. Unshared bytes have no
+     every count is of distinct allocated bytes. A provider counts each
+     allocated byte of an object in one kind of evidence alone, so a mapped
+     extent that it proved private adds no unshared bytes. Unshared bytes have no
      other reference. A mapped extent has a place in its domain. A
      whole-allocation equivalence states that every member of one group
      holds the same allocation, and a provider states one only where it
@@ -121,13 +123,16 @@ resolved Suds state.
      sharing stays open thus bound the usage between 100 and 200 MiB. One
      estimate of any size, zero included, leaves the lower bound and
      removes the upper one.
-   - **Certainty from the bounds.** Each bound is a qualified bound of
-     decision 7 by itself, and a reading keeps both. The lower bound alone
-     can establish a level, and the upper bound alone can establish that
-     the arena lies below a threshold. The usage is exact where the two
-     agree. A reading with both bounds is no unbounded estimate, a term
-     that stays for one figure that adds bounds of unlike direction. Decision
-     8's thresholds and transitions stay unchanged.
+   - **Certainty from the bounds.** The usage is exact where the two bounds
+     agree. Where they differ, the reading states an interval and keeps
+     both bounds, and each bound establishes what decision 7 gives a bound
+     of its direction. The lower bound holds from partial coverage, since a
+     missing unit only adds allocation. The upper bound covers the arena
+     only under complete coverage, so it establishes nothing of a threshold
+     before that. Where an estimate takes part, the reading states its
+     proven lower bound as a lower bound. The estimate stays an unbounded
+     estimate, the reading reports it apart, and no figure adds the two.
+     Decision 8's thresholds and transitions stay unchanged.
    - **Conflicts.** Two observations of one object that differ in their
      change time or their allocation conflict, and Suds detects each
      conflict in the order of the identities. A conflict qualifies no
@@ -168,8 +173,10 @@ resolved Suds state.
      observation, a discovery of the scope's membership, or a proof of an
      empty scope supplies. Evidence whose age exceeds its limit is stale
      whatever the coverage.
-   - Allocation certainty is exact, a lower bound, an upper bound, or an
-     unbounded estimate, by the provider's method. A qualified lower bound at
+   - Allocation certainty is exact, an interval, a lower bound, an upper
+     bound, or an unbounded estimate, by the provider's method. An interval
+     holds a lower and an upper bound, as decision 4 derives them, and each
+     of the two establishes what a bound of its direction establishes. A qualified lower bound at
      or above a threshold establishes that level. A qualified upper bound
      below a threshold establishes that the arena lies below it. An exact
      value establishes both. A bound that straddles a threshold, or an
@@ -330,7 +337,9 @@ Bosun's released reader ignores fields that it does not know.
   holds null when no evidence qualifies. `evidence_max_age` states the
   evidence's limit. `coverage`, `certainty`, `generation`, and `identity`
   state decision 7's coverage and allocation certainty, the generation, and a
-  fingerprint of decision 1's identity. `physical_oldest_at` states when Suds
+  fingerprint of decision 1's identity. A reading of interval certainty
+  carries both of its bounds, and a reading with an estimate carries the
+  estimate apart from its lower bound. `physical_oldest_at` states when Suds
   took the oldest of the samples that every relevant volume needs. It holds
   null when any relevant volume lacks a sample, and a null value makes the
   reading ineligible. `eligible` states the reading's

@@ -64,9 +64,10 @@ resolved Suds state.
    workspace's unclassified contents. A record names the unit's stable key
    within the scope, its native path, its filesystem identity, its
    classification, its status, the start and the end of its observation, and
-   its raw allocation facts. The key is the unit's canonical path relative
-   to the scope in the platform's own bytes, so a path that is no text keeps
-   its key.
+   its raw allocation facts. The key names the root or the store's
+   location that holds the unit, and the unit's canonical path relative to
+   it in the platform's own bytes. Two roots that each hold a path of one
+   name thus keep two keys, and a path that is no text keeps its key.
 3. **Metrics.** The arena's usage is the numerator that meets the ceiling. It
    counts the unique allocation that the effective scope's units reference,
    counted as decision 4 states, and it keeps the current usage's inclusions.
@@ -93,28 +94,40 @@ resolved Suds state.
      identity outlives no reuse of its number. A reused number whose change
      time and allocation both equal the earlier object's reads as that
      object, and each provider states this limit.
-   - **Evidence.** A contribution states what its provider proved. Unshared
-     bytes have no other reference. A mapped extent has a place in its
-     domain. A whole-allocation equivalence states that the members of one
-     group reference one allocation, and it names no place, so Suds encodes
-     no group as an extent at an invented address. A file holds its
-     unestablished bytes, and their sharing within the domain stays open. Estimated
-     bytes come from a method that proves no bound. A file below a
-     provider's size floor, an extent without a known place, an encoded or
-     delayed extent, and a file whose attributes the filesystem leaves out
-     each yield unestablished bytes, never unshared ones.
-   - **Bounds.** The aggregate is a lower and an upper bound. Within one
-     domain the established allocation is the union of the mapped extents
-     and each group's allocation once. A group whose members state unequal
-     sizes lies between its greatest member and the sum of its members.
-     Unestablished bytes may lie within the established allocation or
-     within each other. The domain's lower bound is therefore the greater of
-     its established allocation and its largest unestablished object, and
-     its upper bound adds every unestablished byte. Two files of 100 MiB
-     whose sharing stays open thus bound the usage between 100 and 200 MiB.
-     An estimate leaves the lower bound and removes the upper one. Decision
-     7's allocation certainty derives from these bounds, and the usage is
-     exact where they agree.
+   - **Evidence.** A contribution states what its provider proved, and
+     every count is of distinct allocated bytes. Unshared bytes have no
+     other reference. A mapped extent has a place in its domain. A
+     whole-allocation equivalence states that every member of one group
+     holds the same allocation, and a provider states one only where it
+     proves that. An equivalence names no place, so Suds encodes no group as
+     an extent at an invented address. A file holds its unestablished bytes,
+     and their sharing within the domain stays open. Estimated bytes come
+     from a method that proves no count, and an object's estimate stays
+     with its identity. A file below a provider's size floor, an extent
+     without a known place, and a file whose attributes the filesystem
+     leaves out never yield unshared bytes. Each yields unestablished bytes
+     where the provider proves the file's allocated count, and an estimate
+     elsewhere. An encoded extent's length before compression and a delayed
+     extent's length prove no allocated count.
+   - **Bounds.** The aggregate is a lower and an upper bound. Evidence
+     without a place, which is a group or unestablished bytes, may lie
+     within the mapped extents or within other such evidence of its domain.
+     A domain's lower bound is therefore its greatest single piece: the
+     union of its mapped extents, the greatest member of a group, or its
+     largest unestablished object. Its upper bound sums the mapped union,
+     each group, and every unestablished byte. A group counts once where
+     its members agree, and as the sum of its members where their sizes
+     differ. Unshared bytes add to both bounds. Two files of 100 MiB whose
+     sharing stays open thus bound the usage between 100 and 200 MiB. One
+     estimate of any size, zero included, leaves the lower bound and
+     removes the upper one.
+   - **Certainty from the bounds.** Each bound is a qualified bound of
+     decision 7 by itself, and a reading keeps both. The lower bound alone
+     can establish a level, and the upper bound alone can establish that
+     the arena lies below a threshold. The usage is exact where the two
+     agree. A reading with both bounds is no unbounded estimate, a term
+     that stays for one figure that adds bounds of unlike direction. The
+     thresholds and transitions of decision 8 stay as they are.
    - **Conflicts.** Two observations of one object that differ in their
      change time or their allocation conflict, and Suds detects each
      conflict in the order of the identities. A conflict qualifies no

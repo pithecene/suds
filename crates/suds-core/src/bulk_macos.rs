@@ -128,16 +128,24 @@ impl<'a> RecordCursor<'a> {
 
 /// Lists `dir` with `getattrlistbulk(2)` while enforcing `max_entries` and
 /// cancellation, returning pre-probed metadata and APFS clone info for regular
-/// files while preserving traversal errors.
+/// files while preserving traversal errors. With `capture`, the listing
+/// also asks for each file's change time and private bytes, which only a
+/// capturing scan reads.
 pub(crate) fn read_dir_bulk(
     dir: &Path,
     device: u64,
     max_entries: Option<usize>,
     tracker: &BudgetTracker,
+    capture: bool,
 ) -> io::Result<BulkOutcome> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let fd = open(dir, flags, Mode::empty()).map_err(io::Error::from)?;
 
+    let (changed, private) = if capture {
+        (libc::ATTR_CMN_CHGTIME, libc::ATTR_CMNEXT_PRIVATESIZE)
+    } else {
+        (0, 0)
+    };
     let mut request = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -146,7 +154,7 @@ pub(crate) fn read_dir_bulk(
             | libc::ATTR_CMN_DEVID
             | libc::ATTR_CMN_OBJTYPE
             | libc::ATTR_CMN_MODTIME
-            | libc::ATTR_CMN_CHGTIME
+            | changed
             | libc::ATTR_CMN_OWNERID
             | libc::ATTR_CMN_FILEID
             | ATTR_CMN_ERROR,
@@ -156,9 +164,7 @@ pub(crate) fn read_dir_bulk(
             | libc::ATTR_FILE_ALLOCSIZE
             | libc::ATTR_FILE_DATALENGTH
             | libc::ATTR_FILE_DATAALLOCSIZE,
-        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE
-            | libc::ATTR_CMNEXT_CLONEID
-            | libc::ATTR_CMNEXT_EXT_FLAGS,
+        forkattr: private | libc::ATTR_CMNEXT_CLONEID | libc::ATTR_CMNEXT_EXT_FLAGS,
     };
 
     BULK_BUF.with(|cell| {
@@ -406,6 +412,7 @@ fn build_probed(raw: RawAttrs) -> Option<Probed> {
                         raw.clone_id,
                         raw.ext_flags,
                     ),
+                    failure: None,
                 });
             Some(Probed {
                 captured,
@@ -467,8 +474,17 @@ mod tests {
         }
 
         let tracker = BudgetTracker::new(Budget::default());
+        // A listing without the capture asks for no evidence and keeps none.
+        let BulkOutcome::Listed { entries: plain, .. } =
+            read_dir_bulk(root, device, None, &tracker, false).unwrap()
+        else {
+            panic!("expected Listed from getattrlistbulk on macOS");
+        };
+        assert!(plain.iter().all(|entry| {
+            !matches!(&entry.probed, Some(Ok(probed)) if probed.captured.is_some())
+        }));
         let BulkOutcome::Listed { entries, unnamed } =
-            read_dir_bulk(root, device, None, &tracker).unwrap()
+            read_dir_bulk(root, device, None, &tracker, true).unwrap()
         else {
             panic!("expected Listed from getattrlistbulk on macOS");
         };

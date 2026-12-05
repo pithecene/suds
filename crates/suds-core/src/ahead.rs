@@ -608,6 +608,7 @@ impl Ahead {
             self.device,
             self.tracker.budget().max_dir_entries,
             &self.tracker,
+            self.capture,
         ) {
             Ok(ListOutcome::Listed(listing, preprobed, unnamed)) => {
                 head.listing = Some(Arc::new(listing));
@@ -672,9 +673,17 @@ impl Ahead {
             }
             let path = dir.join(name);
             let cached = preprobed.as_mut().and_then(|iter| iter.next()).flatten();
+            // A listing that left a file's change time out captured no
+            // evidence for it, so a capturing scan probes that file itself.
+            let uncaptured = |probed: &io::Result<Probed>| {
+                self.capture
+                    && probed.as_ref().is_ok_and(|probed| {
+                        probed.kind == EntryKind::File && !probed.mount && probed.captured.is_none()
+                    })
+            };
             let probed = match cached {
-                Some(probed) => probed,
-                None => probe_with(
+                Some(probed) if !uncaptured(&probed) => probed,
+                _ => probe_with(
                     &path,
                     false,
                     self.device,
@@ -723,15 +732,23 @@ enum ListOutcome {
 
 /// Lists a directory's names in byte order while enforcing per-directory entry
 /// limits and cancellation before allocating or probing an oversized directory.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        unused_variables,
+        reason = "only the bulk listing of macOS reads the capture switch"
+    )
+)]
 fn list_bounded(
     dir: &Path,
     device: u64,
     max_entries: Option<usize>,
     tracker: &BudgetTracker,
+    capture: bool,
 ) -> io::Result<ListOutcome> {
     #[cfg(target_os = "macos")]
     if !crate::bench::reference_scan_enabled() {
-        match crate::bulk_macos::read_dir_bulk(dir, device, max_entries, tracker)? {
+        match crate::bulk_macos::read_dir_bulk(dir, device, max_entries, tracker, capture)? {
             crate::bulk_macos::BulkOutcome::Listed { entries, unnamed } => {
                 let mut names = Vec::with_capacity(entries.len());
                 let mut kinds = Vec::with_capacity(entries.len());
@@ -793,7 +810,7 @@ fn list_bounded(
 #[cfg(test)]
 fn list(dir: &Path) -> io::Result<(Listing, Vec<io::Error>)> {
     let tracker = BudgetTracker::new(crate::budget::Budget::default());
-    match list_bounded(dir, 0, None, &tracker)? {
+    match list_bounded(dir, 0, None, &tracker, false)? {
         ListOutcome::Listed(listing, _, unnamed) => Ok((listing, unnamed)),
         ListOutcome::Deferred(_) | ListOutcome::Stopped => {
             Err(io::Error::other("unexpected stop in unbounded list"))

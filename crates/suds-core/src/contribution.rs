@@ -108,7 +108,7 @@ impl Allocation {
     }
 
     /// An allocation that no other object shares.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(test)]
     pub(crate) fn unshared(domain: Domain, bytes: u64) -> Self {
         Allocation {
             unshared_bytes: bytes,
@@ -141,44 +141,107 @@ pub(crate) struct Mapped {
     pub(crate) inline: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl Mapped {
+    /// The file's last extent, which states nothing of its allocation.
+    pub(crate) const LAST: u32 = 0x1;
+    /// The extent's place on the disk is unknown.
+    pub(crate) const UNKNOWN: u32 = 0x2;
+    /// The filesystem has assigned the extent no place yet.
+    const DELAYED: u32 = 0x4;
+    /// The filesystem compressed or otherwise encoded the extent.
+    pub(crate) const ENCODED: u32 = 0x8;
+    /// The filesystem encrypted the extent, which is encoded too.
+    const ENCRYPTED: u32 = 0x80;
+    /// The extent's bounds lie on no block boundary.
+    const UNALIGNED: u32 = 0x100;
+    /// The data lies inside the filesystem's metadata, whole or as a tail.
+    const INLINE: u32 = 0x200 | 0x400;
+    /// The extent holds allocated blocks without written data.
+    const UNWRITTEN: u32 = 0x800;
+    /// The filesystem reports several extents as this one.
+    const MERGED: u32 = 0x1000;
+    /// Another object holds the extent too.
+    pub(crate) const SHARED: u32 = 0x2000;
+
+    /// The flags whose meaning the capture knows.
+    const KNOWN: u32 = Self::LAST
+        | Self::UNKNOWN
+        | Self::DELAYED
+        | Self::ENCODED
+        | Self::ENCRYPTED
+        | Self::UNALIGNED
+        | Self::INLINE
+        | Self::UNWRITTEN
+        | Self::MERGED
+        | Self::SHARED;
+
+    /// One extent of the kernel's map by its raw `flags`. A flag that the
+    /// capture does not know could change what the extent's length means,
+    /// so such an extent has no count.
+    pub(crate) fn from_flags(physical: u64, length: u64, flags: u32) -> Self {
+        let uncounted = Self::UNKNOWN | Self::DELAYED | Self::ENCODED | Self::ENCRYPTED;
+        Mapped {
+            physical,
+            length,
+            shared: flags & Self::SHARED != 0,
+            uncounted: flags & uncounted != 0 || flags & !Self::KNOWN != 0,
+            inline: flags & Self::INLINE != 0,
+        }
+    }
+}
+
 /// The allocation of a file whose complete map is `mapped` and whose
 /// blocks `stat` counts as `allocated` bytes.
 ///
-/// The kernel states sharing per extent, so each shared extent keeps its
-/// place and the rest of the allocation is unshared. An extent without a
+/// The kernel states sharing for each extent. A shared extent keeps its
+/// place, and an extent that no other object holds is unshared. The map
+/// covers the file's data alone, so the allocation beyond it, such as a
+/// block of extended attributes, has no place, and its sharing stays open.
+/// So does inline data that the kernel marks shared. An extent without a
 /// count leaves the whole file an estimate, since `stat` then reports
-/// bytes that the file may not occupy. A map whose shared extents exceed
-/// the allocation describes a file that changed under the scan, which is
-/// an estimate too.
+/// bytes that the file may not occupy. A map that exceeds the allocation
+/// describes a file that changed under the scan, which is an estimate too.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> Allocation {
+    let estimate = || Allocation::estimated(domain, allocated);
     if mapped.iter().any(|extent| extent.uncounted) {
-        return Allocation::estimated(domain, allocated);
+        return estimate();
     }
     let mut extents = Vec::new();
-    let mut shared = 0_u64;
+    let mut placed = 0_u64;
+    let mut unshared_bytes = 0_u64;
     for extent in mapped {
-        if !extent.shared || extent.inline || extent.length == 0 {
-            continue;
-        }
-        if extent.physical.checked_add(extent.length).is_none() {
-            return Allocation::estimated(domain, allocated);
-        }
-        let Some(sum) = shared.checked_add(extent.length) else {
-            return Allocation::estimated(domain, allocated);
+        let sum = match (extent.shared, extent.inline) {
+            (true, true) => continue,
+            (true, false) if extent.length > 0 => {
+                if extent.physical.checked_add(extent.length).is_none() {
+                    return estimate();
+                }
+                extents.push(Extent {
+                    start: extent.physical,
+                    length: extent.length,
+                });
+                &mut placed
+            }
+            (true, false) => continue,
+            (false, _) => &mut unshared_bytes,
         };
-        shared = sum;
-        extents.push(Extent {
-            start: extent.physical,
-            length: extent.length,
-        });
+        let Some(next) = sum.checked_add(extent.length) else {
+            return estimate();
+        };
+        *sum = next;
     }
-    let Some(unshared_bytes) = allocated.checked_sub(shared) else {
-        return Allocation::estimated(domain, allocated);
+    let rest = placed
+        .checked_add(unshared_bytes)
+        .and_then(|counted| allocated.checked_sub(counted));
+    let Some(unestablished_bytes) = rest else {
+        return estimate();
     };
     Allocation {
         unshared_bytes,
         extents,
+        unestablished_bytes,
         ..Allocation::empty(domain)
     }
 }
@@ -195,19 +258,18 @@ pub(crate) struct ApfsAnswer {
     pub(crate) private: u64,
     /// The number that the file shares with its whole clones.
     pub(crate) clone: u64,
-    /// The file may share a block with another file.
-    pub(crate) may_share: bool,
     /// The file's data shares every block with another file.
     pub(crate) shares_all: bool,
 }
 
 /// The allocation of a file by what APFS answered about it.
 ///
-/// A file that may share no block is unshared in full, whatever a snapshot
-/// holds of it. A file that shares every block of its data is a member of
-/// its clone group, without a place. Of any other file, the private bytes
-/// are unshared and the sharing of the rest stays open, because APFS names
-/// no partner for them.
+/// A file that shares every block of its data is a member of its clone
+/// group, without a place. Of any other file, the private bytes are
+/// unshared, since a removal of the file would free them at once. The
+/// sharing of the rest stays open: a clone or a snapshot holds those
+/// bytes, and the attributes name neither. A file that no clone and no
+/// snapshot holds states its whole allocation private.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn from_apfs(domain: Domain, answer: ApfsAnswer) -> Allocation {
     let ApfsAnswer {
@@ -215,12 +277,8 @@ pub(crate) fn from_apfs(domain: Domain, answer: ApfsAnswer) -> Allocation {
         data_allocated,
         private,
         clone,
-        may_share,
         shares_all,
     } = answer;
-    if !may_share && !shares_all {
-        return Allocation::unshared(domain, allocated);
-    }
     let data = data_allocated.min(allocated);
     if shares_all && data > 0 {
         let rest = allocated - data;
@@ -391,10 +449,49 @@ mod tests {
 
     #[test]
     fn inline_data_reaches_no_place() {
-        let mut inline = extent(0, 4096, true);
+        let mut inline = extent(0, 4096, false);
         inline.inline = true;
         let allocation = from_map(DOMAIN, 4096, &[inline]);
         assert_eq!(allocation, Allocation::unshared(DOMAIN, 4096));
+
+        // Inline data that another object holds has no place to count once.
+        inline.shared = true;
+        let allocation = from_map(DOMAIN, 4096, &[inline]);
+        assert!(allocation.extents.is_empty());
+        assert_eq!(allocation.unshared_bytes, 0);
+        assert_eq!(allocation.unestablished_bytes, 4096);
+    }
+
+    #[test]
+    fn allocation_beyond_the_map_stays_open() {
+        // A block of extended attributes counts in the file's blocks and in
+        // no extent of its data.
+        let mapped = [extent(100 * MIB, 4 * MIB, false)];
+        let allocation = from_map(DOMAIN, 4 * MIB + 4096, &mapped);
+        assert_eq!(allocation.unshared_bytes, 4 * MIB);
+        assert_eq!(allocation.unestablished_bytes, 4096);
+        assert_eq!(allocation.estimated_bytes, None);
+
+        let allocation = from_map(DOMAIN, MIB, &mapped);
+        assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
+    }
+
+    #[test]
+    fn a_flag_that_the_capture_does_not_know_leaves_no_count() {
+        let known = Mapped::from_flags(MIB, MIB, Mapped::SHARED | Mapped::LAST | 0x800 | 0x1000);
+        assert!(known.shared && !known.uncounted && !known.inline);
+        let inline = Mapped::from_flags(0, 4096, 0x100 | 0x200 | Mapped::LAST);
+        assert!(inline.inline && !inline.uncounted && !inline.shared);
+        for flags in [Mapped::UNKNOWN, 0x4, Mapped::ENCODED, 0x80] {
+            assert!(Mapped::from_flags(MIB, MIB, flags).uncounted, "{flags:#x}");
+        }
+        // No header names these bits, with or without a shared extent.
+        for flags in [0x10, 0x4000, 0x8000_0000, Mapped::SHARED | 0x4000] {
+            let extent = Mapped::from_flags(MIB, MIB, flags);
+            assert!(extent.uncounted, "{flags:#x}");
+            let allocation = from_map(DOMAIN, MIB, &[extent]);
+            assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
+        }
     }
 
     #[test]
@@ -405,26 +502,34 @@ mod tests {
         assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
     }
 
-    fn answer(private: u64, may_share: bool, shares_all: bool) -> ApfsAnswer {
+    fn answer(private: u64, shares_all: bool) -> ApfsAnswer {
         ApfsAnswer {
             allocated: 4 * MIB,
             data_allocated: 4 * MIB,
             private,
             clone: 42,
-            may_share,
             shares_all,
         }
     }
 
     #[test]
-    fn a_file_that_may_share_nothing_is_unshared_whatever_a_snapshot_holds() {
-        let allocation = from_apfs(DOMAIN, answer(0, false, false));
+    fn a_file_that_nothing_else_holds_is_unshared() {
+        let allocation = from_apfs(DOMAIN, answer(4 * MIB, false));
         assert_eq!(allocation, Allocation::unshared(DOMAIN, 4 * MIB));
     }
 
     #[test]
+    fn bytes_that_a_snapshot_holds_are_not_unshared() {
+        // The file has no clone, and a snapshot keeps three of its four
+        // mebibytes, which a removal of the file would not free.
+        let allocation = from_apfs(DOMAIN, answer(MIB, false));
+        assert_eq!(allocation.unshared_bytes, MIB);
+        assert_eq!(allocation.unestablished_bytes, 3 * MIB);
+    }
+
+    #[test]
     fn a_whole_clone_is_a_member_of_its_group() {
-        let allocation = from_apfs(DOMAIN, answer(0, true, true));
+        let allocation = from_apfs(DOMAIN, answer(0, true));
         assert_eq!(
             allocation.equivalence,
             Some(Equivalence {
@@ -438,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_whole_clone_keeps_its_other_forks_apart() {
-        let mut forked = answer(MIB / 2, true, true);
+        let mut forked = answer(MIB / 2, true);
         forked.allocated = 5 * MIB;
         let allocation = from_apfs(DOMAIN, forked);
         assert_eq!(allocation.unshared_bytes, MIB / 2);
@@ -451,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_diverged_clone_proves_its_private_bytes_alone() {
-        let allocation = from_apfs(DOMAIN, answer(MIB, true, false));
+        let allocation = from_apfs(DOMAIN, answer(MIB, false));
         assert_eq!(allocation.unshared_bytes, MIB);
         assert_eq!(allocation.unestablished_bytes, 3 * MIB);
         assert_eq!(allocation.equivalence, None);
@@ -459,7 +564,7 @@ mod tests {
 
     #[test]
     fn private_bytes_beyond_the_allocation_never_exceed_it() {
-        let allocation = from_apfs(DOMAIN, answer(9 * MIB, true, false));
+        let allocation = from_apfs(DOMAIN, answer(9 * MIB, false));
         assert_eq!(allocation.unshared_bytes, 4 * MIB);
         assert_eq!(allocation.unestablished_bytes, 0);
     }
@@ -612,16 +717,51 @@ mod fixtures {
             .collect()
     }
 
-    /// Whether the filesystem proved the count of every file. A filesystem
-    /// that maps no file proves none, and the fixture then states so.
-    fn proven(observed: &[Observation], fixture: &str) -> bool {
-        let proven = observed
+    /// Whether the filesystem of the temporary directory, which holds every
+    /// fixture, maps a file's data. The answer comes from the filesystem's
+    /// own name, and from nothing that the capture returned.
+    #[cfg(target_os = "linux")]
+    fn maps_files() -> bool {
+        // The numbers of Btrfs, of ext4 with its predecessors, and of XFS.
+        const MAPPING: [i64; 3] = [0x9123_683E, 0xEF53, 0x5846_5342];
+        let kind = rustix::fs::statfs(std::env::temp_dir()).unwrap().f_type;
+        MAPPING.contains(&i64::from(kind))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn maps_files() -> bool {
+        let name = rustix::fs::statfs(std::env::temp_dir())
+            .unwrap()
+            .f_fstypename;
+        let name: Vec<u8> = name
             .iter()
-            .all(|observation| observation.allocation.estimated_bytes.is_none());
-        if !proven {
-            eprintln!("skipped {fixture}: the filesystem proves no file's allocated count");
+            .take_while(|byte| **byte != 0)
+            .map(|byte| byte.to_le_bytes()[0])
+            .collect();
+        name == b"apfs"
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn maps_files() -> bool {
+        false
+    }
+
+    /// Whether the fixture's filesystem maps files, in which case the
+    /// capture must have proved the count of every file of `observed`. A
+    /// filesystem that maps no file proves none, and the fixture then
+    /// states that it skipped.
+    fn proven(observed: &[Observation], fixture: &str) -> bool {
+        if !maps_files() {
+            eprintln!("skipped {fixture}: the filesystem maps no file's data");
+            return false;
         }
-        proven
+        for observation in observed {
+            assert_eq!(
+                observation.allocation.estimated_bytes, None,
+                "{fixture}: a mapping filesystem proves each file's count"
+            );
+        }
+        true
     }
 
     #[test]
@@ -819,14 +959,20 @@ mod fixtures {
         if !proven(&earlier, "a hard link into another unit") {
             return;
         }
-        // A filesystem stamps a change with a clock of a few milliseconds.
-        std::thread::sleep(std::time::Duration::from_millis(50));
         fs::hard_link(first.join("file"), second.join("link")).unwrap();
         let known = allocated(&first.join("file"));
-        let later = observe(&second);
+        let mut later = observe(&second);
         assert_eq!(earlier[0].id, later[0].id);
-        assert_ne!(earlier[0].changed, later[0].changed);
 
+        // A filesystem stamps a change with a clock of a few milliseconds,
+        // so the link may show the earlier time. The two records then
+        // agree, and decision 0008 counts the object once.
+        if earlier[0].changed == later[0].changed {
+            assert_eq!(bounds_of(&[&earlier, &later]).exact(), Some(known));
+            // The conflict needs a later time, which the fixture states
+            // where the clock gave none.
+            later[0].changed.nanoseconds = (later[0].changed.nanoseconds + 1) % 1_000_000_000;
+        }
         let mut domains = Vec::new();
         let mut stale = Reference::new();
         stale
@@ -844,7 +990,8 @@ mod fixtures {
         assert!(stale.bounds().is_err());
 
         let refreshed = observe(&first);
-        assert_eq!(bounds_of(&[&refreshed, &later]).exact(), Some(known));
+        let relinked = observe(&second);
+        assert_eq!(bounds_of(&[&refreshed, &relinked]).exact(), Some(known));
     }
 
     /// The scan reads a file's metadata before it asks for the file's
@@ -857,16 +1004,58 @@ mod fixtures {
         fill(&found, 2 * MIB, 10);
         let meta = fs::symlink_metadata(&read).unwrap();
 
-        let allocation = crate::clones::allocation(&found, &meta, &|| false);
-        assert_eq!(allocation.unshared_bytes, 0);
-        assert!(allocation.extents.is_empty());
-        assert_eq!(allocation.equivalence, None);
-        // Linux proves no count without the file's map, and APFS proved the
-        // count that the scan read.
-        let open = allocation
-            .estimated_bytes
-            .unwrap_or(allocation.unestablished_bytes);
-        assert_eq!(open, allocated(&read));
+        let open = |allocation: &super::Allocation| {
+            assert_eq!(allocation.unshared_bytes, 0);
+            assert!(allocation.extents.is_empty());
+            assert_eq!(allocation.equivalence, None);
+            // Linux proves no count without the file's map, and APFS
+            // proved the count that the scan read.
+            allocation
+                .estimated_bytes
+                .unwrap_or(allocation.unestablished_bytes)
+        };
+        let evidence = crate::clones::evidence(&found, &meta, &|| false);
+        assert_eq!(open(&evidence.allocation), allocated(&read));
+        assert!(evidence.failure.is_none(), "a replaced file is no error");
+
+        // The same file in another state proves as little: here it grew
+        // in place after the scan read its metadata.
+        let before = allocated(&read);
+        fill(&read, 256 * 1024, 16);
+        assert_ne!(allocated(&read), before);
+        let evidence = crate::clones::evidence(&read, &meta, &|| false);
+        assert_eq!(open(&evidence.allocation), before);
+    }
+
+    /// A request of the capture alone that fails reaches the unit's
+    /// failures, while the measure's errors stay as they were.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_the_capture_cannot_open_is_a_failure_of_the_unit_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let path = root.join("closed");
+        fill(&path, 4096, 17);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&path).is_ok() {
+            eprintln!("skipped a file that the capture cannot open: this user opens any file");
+            return;
+        }
+
+        let mut plain = SharedScan::default();
+        plain.measure(root, Arc::new(|_| false)).unwrap();
+        let mut scan = SharedScan::default().capturing();
+        scan.measure(root, Arc::new(|_| false)).unwrap();
+        assert_eq!(scan.error_count(), plain.error_count());
+        let units = scan.take_units();
+        assert_eq!(units[0].failure_count, 1);
+        assert_eq!(units[0].failures[0].path, path);
+        assert_eq!(
+            units[0].observed[0].allocation.estimated_bytes,
+            Some(allocated(&path))
+        );
     }
 
     /// The requests for a file's map and for its places end once the
@@ -880,17 +1069,16 @@ mod fixtures {
 
         #[cfg(target_os = "linux")]
         {
-            let allocation = crate::clones::allocation(&path, &meta, &|| true);
+            let allocation = crate::clones::evidence(&path, &meta, &|| true).allocation;
             assert_eq!(allocation.estimated_bytes, Some(allocated(&path)));
             assert!(allocation.extents.is_empty());
         }
         #[cfg(target_os = "macos")]
         {
-            let stopped =
-                crate::clones::placed(&path, meta.dev(), meta.ino(), allocated(&path), &|| true);
+            let state = crate::clones::State::of(&meta);
+            let stopped = crate::clones::placed(&path, state, &|| true).unwrap();
             assert_eq!(stopped, None);
-            let running =
-                crate::clones::placed(&path, meta.dev(), meta.ino(), allocated(&path), &|| false);
+            let running = crate::clones::placed(&path, state, &|| false).unwrap();
             assert!(running.is_some_and(|allocation| !allocation.extents.is_empty()));
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -916,11 +1104,13 @@ mod fixtures {
         file.write_all(&vec![b'a'; MIB]).unwrap();
         file.sync_all().unwrap();
 
+        // A megabyte of one letter compresses on any filesystem that took
+        // the flag, so the capture owes the estimate.
         let observed = observe(root);
-        let Some(estimated) = observed[0].allocation.estimated_bytes else {
-            eprintln!("skipped a compressed file: the filesystem compressed nothing");
-            return;
-        };
+        let estimated = observed[0]
+            .allocation
+            .estimated_bytes
+            .expect("a compressed file's count is unproven");
         assert_eq!(estimated, allocated(&path));
         let bounds = bounds(&observed);
         assert_eq!(bounds.upper_bytes, None);
@@ -981,6 +1171,11 @@ mod fixtures {
         fs::create_dir_all(checkout.join(".git")).unwrap();
         fs::create_dir_all(checkout.join("source")).unwrap();
         fs::write(checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        // A file that the system has not yet placed proves no count.
+        File::open(checkout.join(".git/HEAD"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
         fill(&workspace.join("notes"), MIB, 13);
         fill(&checkout.join("source/one"), 2 * MIB, 14);
         fs::hard_link(checkout.join("source/one"), checkout.join("one-again")).unwrap();
@@ -998,6 +1193,16 @@ mod fixtures {
             fill(&checkout.join("source/notes"), MIB, 15);
             known += allocated(&checkout.join("source/notes"));
         }
+        // Each directory holds blocks of its own, which the scanner's
+        // figures count and which reach a unit beside its files.
+        let directories = [
+            workspace.clone(),
+            checkout.clone(),
+            checkout.join(".git"),
+            checkout.join("source"),
+        ];
+        let other: u64 = directories.iter().map(|path| allocated(path)).sum();
+        known += other;
 
         let inspect = |capture: bool| {
             let (checkouts, stores) = (HashSet::new(), HashSet::new());
@@ -1036,21 +1241,31 @@ mod fixtures {
         assert!(starts.contains(&workspace.as_path()), "{starts:?}");
         assert!(starts.contains(&checkout.as_path()), "{starts:?}");
         assert!(captured.units.iter().all(|unit| unit.complete));
-        let observed: Vec<&[Observation]> = captured
+        assert!(captured.units.iter().all(|unit| unit.failure_count == 0));
+        let unshared: u64 = captured.units.iter().map(|unit| unit.other_bytes).sum();
+        assert_eq!(unshared, other, "each directory's blocks reach a unit");
+        if !captured
             .units
             .iter()
-            .map(|unit| unit.observed.as_slice())
-            .collect();
-        if !observed
-            .iter()
-            .all(|unit| proven(unit, "the scanner's units"))
+            .all(|unit| proven(&unit.observed, "the scanner's units"))
         {
             return;
         }
-        assert_eq!(bounds_of(&observed).exact(), Some(known));
+        let mut domains = Vec::new();
+        let mut shadow = Reference::new();
+        for unit in &captured.units {
+            let mut contributions = contributions(&unit.observed, &mut domains);
+            contributions.push(Contribution::Unshared {
+                bytes: unit.other_bytes,
+            });
+            let key = unit.start.as_os_str().as_encoded_bytes();
+            shadow.insert(key, &contributions).unwrap();
+        }
+        assert_eq!(shadow.bounds().unwrap().exact(), Some(known));
 
-        // The scanner's own figures discount a clone above its floor and a
-        // hard link, so they sum to the same allocation here.
+        // The scanner's own figures count the same entries. They discount
+        // a clone above its floor and a hard link, so they sum to the same
+        // allocation here.
         let scan = &captured.scan;
         let own: u64 = scan
             .workspaces
@@ -1077,26 +1292,45 @@ mod fixtures {
         };
         let root = Path::new(&root);
         let started = std::time::Instant::now();
-        let observed = observe(root);
+        let mut scan = SharedScan::default().capturing();
+        scan.measure(root, Arc::new(|_| false)).unwrap();
+        let units = scan.take_units();
         let captured = started.elapsed();
-        // A live tree changes under the scan, so the measurement keeps the
-        // first observation of each object.
-        let mut seen = std::collections::HashSet::new();
-        let first: Vec<Observation> = observed
-            .iter()
-            .filter(|observation| seen.insert(observation.id))
-            .cloned()
-            .collect();
-        let started = std::time::Instant::now();
-        let bounds = bounds(&first);
-        let derived = started.elapsed();
-        let survey = crate::scan::survey_allocation(root).unwrap();
         println!("root: {}", root.display());
-        println!("links: {}, objects: {}", observed.len(), first.len());
-        println!("capture: {captured:?}, bounds: {derived:?}");
+        println!(
+            "capture: {captured:?}, complete: {}, traversal errors: {}, capture failures: {}",
+            units.iter().all(|unit| unit.complete),
+            scan.error_count(),
+            units.iter().map(|unit| unit.failure_count).sum::<u64>(),
+        );
+        let observed = flatten(units);
+        report("with places", &observed);
+        let survey = crate::scan::survey_allocation(root).unwrap();
         println!("{survey:#?}");
-        println!("{bounds:#?}");
-        attributes_alone(root, &first);
+        attributes_alone(root, &observed);
+    }
+
+    /// Prints the bounds of `observed` as one unit, or the conflicts that
+    /// leave it none. Decision 0008 qualifies no aggregate over a conflict,
+    /// and a live tree can show one object in two states.
+    fn report(label: &str, observed: &[Observation]) {
+        let started = std::time::Instant::now();
+        let mut reference = Reference::new();
+        reference
+            .insert(b"tree", &contributions(observed, &mut Vec::new()))
+            .unwrap();
+        let conflicts = reference.conflicts().unwrap();
+        println!("{label}: {} links", observed.len());
+        if conflicts.is_empty() {
+            println!("{label}: {:#?}", reference.bounds().unwrap());
+        } else {
+            println!(
+                "{label}: no bounds, since {} objects showed two states, the first {:?}",
+                conflicts.len(),
+                conflicts[0].id
+            );
+        }
+        println!("{label}: bounds in {:?}", started.elapsed());
     }
 
     /// Captures `root` again from the attributes of APFS alone, and prints
@@ -1107,15 +1341,14 @@ mod fixtures {
         let mut scan = SharedScan::default().capturing().without_places();
         scan.measure(root, Arc::new(|_| false)).unwrap();
         let observed = flatten(scan.take_units());
-        let captured = started.elapsed();
+        println!("attributes alone, capture: {:?}", started.elapsed());
+        report("attributes alone", &observed);
+        // The comparison of places reads each object once.
         let mut seen = std::collections::HashSet::new();
         let first: Vec<Observation> = observed
             .into_iter()
             .filter(|observation| seen.insert(observation.id))
             .collect();
-        println!("attributes alone, objects: {}", first.len());
-        println!("attributes alone, capture: {captured:?}");
-        println!("attributes alone, {:#?}", bounds(&first));
 
         // A clone group states that its members share every block of their
         // data. The places either agree with that or name the members

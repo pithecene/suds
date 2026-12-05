@@ -1,9 +1,10 @@
 # 0008 Reconciled Measurement
 
 Status: Accepted (2026-12-01). The owner approved the decision as a whole.
-An independent review of this design, which the owner keeps required, comes
-before any task that changes production code. This decision changes no
-contract of Bosun.
+The owner kept an independent review of this design required before any
+task that changes production code. That review passed on 2026-12-05, on the
+amendments of decision 4 and with its reference calculation. This decision
+changes no contract of Bosun.
 
 ## Context
 

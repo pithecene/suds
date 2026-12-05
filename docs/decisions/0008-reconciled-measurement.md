@@ -96,7 +96,7 @@ resolved Suds state.
      object, and each provider states this limit.
    - **Evidence.** A contribution states what its provider proved, and
      every count is of distinct allocated bytes. A provider counts each
-     allocated byte of an object in one kind of evidence alone, so a mapped
+     allocated byte of an object in one form of evidence alone, so a mapped
      extent that it proved private adds no unshared bytes. Unshared bytes have no
      other reference. A mapped extent has a place in its domain. A
      whole-allocation equivalence states that every member of one group

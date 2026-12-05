@@ -34,8 +34,8 @@ fn unknown(bytes: u64) -> Contribution {
 }
 
 /// The aggregate by a second method, which shares no step with the model.
-/// It marks every byte of every range in a set and sums in 128 bits. It
-/// serves small coordinates alone.
+/// The method marks every byte of every range in a set and sums in 128
+/// bits, so it serves small coordinates alone.
 fn reference(units: &Units) -> Result<Aggregate, Error> {
     let mut exclusive_bytes = 0_u128;
     let mut unknown_bytes = 0_u128;

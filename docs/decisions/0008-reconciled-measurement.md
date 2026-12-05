@@ -64,7 +64,9 @@ resolved Suds state.
    workspace's unclassified contents. A record names the unit's stable key
    within the scope, its native path, its filesystem identity, its
    classification, its status, the start and the end of its observation, and
-   its raw allocation facts.
+   its raw allocation facts. The key is the unit's canonical path relative
+   to the scope in the platform's own bytes, so a path that is no text keeps
+   its key.
 3. **Metrics.** The arena's usage is the numerator that meets the ceiling. It
    counts the unique allocation that the effective scope's units reference,
    counted as decision 4 states, and it keeps the current usage's inclusions.
@@ -81,6 +83,45 @@ resolved Suds state.
    reference leaves. Suds subtracts no discounted bytes, keeps no first-owner
    charge, and uses checked arithmetic. A provider that cannot establish a
    fact labels its method and its limits.
+   - **Two identities.** An object's identity qualifies its inode number by
+     the namespace that numbers it, which on Btrfs is one subvolume. An
+     allocation's identity lies in an allocation domain, the space in which
+     a provider's allocation evidence is comparable, which on Btrfs spans
+     every subvolume of one filesystem. The two never stand for each other.
+   - **Continuity.** An observation of an object carries the inode's change
+     time, and Suds claims no generation that a platform does not offer. An
+     identity outlives no reuse of its number. A reused number whose change
+     time and allocation both equal the earlier object's reads as that
+     object, and each provider states this limit.
+   - **Evidence.** A contribution states what its provider proved. Unshared
+     bytes have no other reference. A mapped extent has a place in its
+     domain. A whole-allocation equivalence states that the members of one
+     group reference one allocation, and it names no place, so Suds encodes
+     no group as an extent at an invented address. Unestablished bytes are
+     allocated, and their sharing within the domain stays open. Estimated
+     bytes come from a method that proves no bound. A file below a
+     provider's size floor, an extent without a known place, an encoded or
+     delayed extent, and a file whose attributes the filesystem leaves out
+     each yield unestablished bytes, never unshared ones.
+   - **Bounds.** The aggregate is a lower and an upper bound. Within one
+     domain the established allocation is the union of the mapped extents
+     and each group's allocation once. A group whose members state unequal
+     sizes lies between its greatest member and the sum of its members.
+     Unestablished bytes may lie within the established allocation or
+     within each other. The domain's lower bound is therefore the greater of
+     its established allocation and its largest unestablished object, and
+     its upper bound adds every unestablished byte. Two files of 100 MiB
+     whose sharing stays open thus bound the usage between 100 and 200 MiB.
+     An estimate leaves the lower bound and removes the upper one. Decision
+     7's allocation certainty derives from these bounds, and the usage is
+     exact where they agree.
+   - **Conflicts.** Two observations of one object that differ in their
+     change time or their allocation conflict, and Suds detects each
+     conflict in the order of the identities. A conflict qualifies no
+     aggregate. Reconciliation marks each unit that observes the object as
+     dirty and queues its refresh. It keeps every other unit's observation,
+     chooses no observation by its age, and reports no complete coverage
+     while a dirty unit remains.
 5. **Replacement.** A unit's new observation replaces its old one whole. A
    unit leaves the state only once Suds proves its absence, and Suds resolves
    each path relative to a descriptor that follows no link. A permission
@@ -322,6 +363,18 @@ Bosun's released reader ignores fields that it does not know.
   that the arena never reached.
 - **Recover only through a single complete pass.** A pass on a large arena
   outlasts the run's budget, so the level would never fall.
+- **Encode a clone group as an extent at an invented address.** The current
+  APFS scanner gives each group a span of 4 GiB of addresses. A larger
+  allocation has no encoding, and the form presents an equivalence as a
+  place that no provider mapped.
+- **Count bytes of open sharing as zero, or in full.** The first undercounts
+  the arena and the second overcounts it, and each then reads as exact, so
+  a threshold could rest on a figure that no evidence proves.
+- **Refuse the whole inventory on one conflict.** Objects change while a
+  workstation runs, so a reading would rarely qualify.
+- **Keep the newer of two conflicting observations.** An observation's age
+  proves nothing of the object's present state, so the choice would report
+  complete coverage that no evidence holds.
 
 ## Consequences
 

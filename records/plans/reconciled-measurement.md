@@ -124,18 +124,18 @@ the review, and the record names the new commit.
   - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task and **pressure-evidence** pass, so a recently published reading whose evidence is stale never qualifies.
   - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites. On each platform, at least one run uses independent requesters that take no lock of a client, beside the installed scheduler, so the coalescing and the shared retry deadline come from Suds alone.
   - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
-- [x] **accounting-model**: Pure reversible accounting model (S02a)
+- [x] **accounting-model**: Reference calculation of the accounting (S02a)
   - After: contract
-  - Outcome: A pure model inserts, replaces, and removes normalized unit contributions and recomputes the aggregate from them.
-  - Scope: No filesystem and no pressure. The model uses checked arithmetic, deduplicates hard-linked objects by qualified identity, unions overlapping ranges, and keeps unknown allocation apart from exclusive allocation. It keeps no persistent index and charges no first owner.
-  - Acceptance: Tests check every small interval exhaustively, permute operations, and compare seeded random operations against an independent simple reference, with overflowing and malformed inputs.
-  - Rationale: The incremental index of a later task needs a model that a reviewer can verify by reading.
+  - Outcome: A reference calculation in the tests' support inserts, replaces, and removes normalized unit contributions and derives the bounds of decision 0008 from them.
+  - Scope: No filesystem, no pressure, and no production module. The calculation uses checked arithmetic and keeps an object's identity apart from its allocation domain. It counts hard-linked objects once, unions mapped extents, counts a whole-allocation equivalence once, and bounds unestablished bytes from both sides. It names each object whose observations conflict, with the units that observe it. It keeps no index and charges no first owner.
+  - Acceptance: Tests check every small extent exhaustively, permute operations, and compare seeded random operations against a second calculation, with overflowing and malformed inputs. They cover an equivalence beyond 4 GiB, one inode number in two namespaces, two namespaces of one domain, a conflict by change time alone, and a key that is no text. The checkpoint records the measured time and memory of the bounds at the baseline's inventory size.
+  - Rationale: The contributions and every later aggregate need a calculation that a reviewer can verify by reading. Its measured cost decides whether a later task needs an index at all.
   - PR: #216
 - [ ] **contributions**: Capture of allocation before its discount (S02b)
   - After: accounting-model
   - Outcome: The scanners record each unit's raw contributions beside the current output, which stays unchanged.
   - Scope: `scan.rs`, `clones.rs`, `bulk_macos.rs`, and the development scanners. The capture keeps a repeated reference that the current aggregate charges at zero, exposes each provider's limits, revalidates identity on the opened descriptor, and budgets extent paging. It changes no pressure.
-  - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. On a quiet fixture the shadow aggregate matches the current one. The record measures the memory, the disk, and the aggregation time.
+  - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. They also cover a file below the size floor, an encoded extent, and attributes that the filesystem leaves out, each as unestablished bytes. Each provider proves the evidence that it states, and an APFS clone group reaches the contributions as an equivalence and never as an extent. On a quiet fixture the shadow aggregate matches the fixture's known allocation, and it matches the current aggregate only where the current method is exact. The record measures the memory, the disk, and the aggregation time.
   - Rationale: The durable format records what the providers capture, so the provider model comes first.
 - [ ] **inventory**: Versioned durable inventory (S03)
   - After: contributions, observation-contract

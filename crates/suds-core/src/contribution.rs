@@ -723,5 +723,84 @@ mod fixtures {
         println!("capture: {captured:?}, bounds: {derived:?}");
         println!("{survey:#?}");
         println!("{bounds:#?}");
+        attributes_alone(root, &first);
     }
+
+    /// Captures `root` again from the attributes of APFS alone, and prints
+    /// the bounds of that evidence for a comparison on one tree.
+    #[cfg(target_os = "macos")]
+    fn attributes_alone(root: &Path, placed: &[Observation]) {
+        let started = std::time::Instant::now();
+        let mut scan = SharedScan::default().capturing().without_places();
+        scan.measure(root, Arc::new(|_| false)).unwrap();
+        let observed = scan.take_observed();
+        let captured = started.elapsed();
+        let mut seen = std::collections::HashSet::new();
+        let first: Vec<Observation> = observed
+            .into_iter()
+            .filter(|observation| seen.insert(observation.id))
+            .collect();
+        println!("attributes alone, objects: {}", first.len());
+        println!("attributes alone, capture: {captured:?}");
+        println!("attributes alone, {:#?}", bounds(&first));
+
+        // A clone group states that its members share every block of their
+        // data. The places either agree with that or name the members
+        // whose places differ.
+        let places: std::collections::HashMap<_, _> = placed
+            .iter()
+            .map(|observation| (observation.id, &observation.allocation))
+            .collect();
+        let mut groups: std::collections::BTreeMap<u64, Vec<&Observation>> =
+            std::collections::BTreeMap::new();
+        for observation in &first {
+            if let Some(group) = observation.allocation.equivalence {
+                groups.entry(group.group).or_default().push(observation);
+            }
+        }
+        let (mut apart, mut unplaced, mut shown) = (0_u64, 0_u64, 0);
+        for (group, members) in &groups {
+            let mut seen: Vec<&Vec<super::Extent>> = Vec::new();
+            for member in members {
+                match places.get(&member.id) {
+                    Some(allocation) if allocation.equivalence.is_none() => {
+                        if !seen.contains(&&allocation.extents) {
+                            seen.push(&allocation.extents);
+                        }
+                    }
+                    _ => unplaced += 1,
+                }
+            }
+            if seen.len() > 1 {
+                apart += 1;
+                if shown < 5 {
+                    shown += 1;
+                    println!(
+                        "group {group}: {} members, {} distinct places",
+                        members.len(),
+                        seen.len()
+                    );
+                    for member in members.iter().take(4) {
+                        let allocation = places.get(&member.id);
+                        println!(
+                            "   inode {} states {:?}, placed {:?}",
+                            member.id.inode,
+                            member.allocation.equivalence,
+                            allocation.map(|allocation| (
+                                &allocation.extents,
+                                allocation.unestablished_bytes
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+        println!(
+            "groups: {}, groups whose members' places differ: {apart}, members without places: {unplaced}",
+            groups.len()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn attributes_alone(_root: &Path, _placed: &[Observation]) {}
 }

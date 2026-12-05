@@ -362,6 +362,14 @@ impl SharedScan {
         self
     }
 
+    /// Makes the capture keep what the attributes of APFS state, and ask
+    /// for no file's places.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn without_places(mut self) -> Self {
+        self.walker.places = false;
+        self
+    }
+
     /// Takes each file that the scan captured since the last taking, in the
     /// traversal's order. A caller takes them after each measurement, so
     /// the files of one measurement stay together.
@@ -579,6 +587,10 @@ struct Walker {
     /// The placed allocation of each captured object with several links.
     #[cfg(target_os = "macos")]
     placed: HashMap<ObjectId, Allocation>,
+    /// Whether the capture asks for the places of a file that may share.
+    /// A measurement turns it off to compare the two kinds of evidence.
+    #[cfg(target_os = "macos")]
+    places: bool,
     tracker: Arc<BudgetTracker>,
 }
 
@@ -612,6 +624,8 @@ impl Walker {
             observed: Vec::new(),
             #[cfg(target_os = "macos")]
             placed: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            places: true,
             tracker,
         }
     }
@@ -918,7 +932,7 @@ impl Walker {
         id: ObjectId,
         captured: &Allocation,
     ) -> Allocation {
-        if captured.equivalence.is_none() && captured.unestablished_bytes == 0 {
+        if !self.places || (captured.equivalence.is_none() && captured.unestablished_bytes == 0) {
             return captured.clone();
         }
         if meta.nlink > 1

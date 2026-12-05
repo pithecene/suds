@@ -27,17 +27,19 @@ pub struct AllocationRange {
     pub length: u64,
 }
 
-/// What one observation states of an object's allocation.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Allocation {
-    /// The object holds this many bytes, and no other object shares them.
-    Whole { bytes: u64 },
-    /// The object holds these ranges, which another object may also hold.
-    /// The aggregate counts the union of every object's ranges.
-    Ranges(Vec<AllocationRange>),
-    /// The object holds this many bytes, and the provider could not
-    /// establish whether another object shares them.
-    Unknown { bytes: u64 },
+/// What one observation states of an object's allocation. An object can
+/// hold all three parts at once, as a clone on APFS holds a shared data
+/// fork beside a resource fork of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Allocation {
+    /// The bytes that the object holds and no other object shares.
+    pub private_bytes: u64,
+    /// The ranges that the object holds, which another object may also
+    /// hold. The aggregate counts the union of every object's ranges.
+    pub ranges: Vec<AllocationRange>,
+    /// The bytes that the object holds and whose sharing with another
+    /// object the provider could not establish.
+    pub unknown_bytes: u64,
 }
 
 /// One normalized fact of a unit's allocation.
@@ -114,7 +116,7 @@ impl std::error::Error for Error {}
 pub struct Aggregate {
     /// The sum of the exclusive contributions.
     pub exclusive_bytes: u64,
-    /// The size of each distinct object that states its whole size.
+    /// The private bytes of each distinct object.
     pub object_bytes: u64,
     /// The size of the union of every object's ranges.
     pub range_bytes: u64,
@@ -125,8 +127,8 @@ pub struct Aggregate {
 
 impl Aggregate {
     /// The allocation that the contributions establish: the exclusive
-    /// bytes, the whole objects, and the ranges. It leaves the unknown
-    /// bytes out.
+    /// bytes, the objects' private bytes, and the ranges. It leaves the
+    /// unknown bytes out.
     pub fn established_bytes(&self) -> Result<u64, Error> {
         self.exclusive_bytes
             .checked_add(self.object_bytes)
@@ -222,15 +224,11 @@ impl Model {
         let mut object_bytes = 0_u64;
         let mut ranges: Vec<AllocationRange> = Vec::new();
         for allocation in objects.values() {
-            match allocation {
-                Allocation::Whole { bytes } => {
-                    object_bytes = object_bytes.checked_add(*bytes).ok_or(Error::Overflow)?;
-                }
-                Allocation::Unknown { bytes } => {
-                    unknown_bytes = unknown_bytes.and_then(|sum| sum.checked_add(*bytes));
-                }
-                Allocation::Ranges(held) => ranges.extend(held),
-            }
+            object_bytes = object_bytes
+                .checked_add(allocation.private_bytes)
+                .ok_or(Error::Overflow)?;
+            unknown_bytes = unknown_bytes.and_then(|sum| sum.checked_add(allocation.unknown_bytes));
+            ranges.extend(&allocation.ranges);
         }
         let mut range_bytes = 0_u64;
         for range in union(ranges)? {
@@ -258,14 +256,10 @@ fn validate_key(key: &str) -> Result<(), Error> {
 /// Refuses a range that holds no byte or ends beyond a `u64`.
 fn validate(contributions: &[Contribution]) -> Result<(), Error> {
     for contribution in contributions {
-        let Contribution::Object {
-            allocation: Allocation::Ranges(ranges),
-            ..
-        } = contribution
-        else {
+        let Contribution::Object { allocation, .. } = contribution else {
             continue;
         };
-        for range in ranges {
+        for range in &allocation.ranges {
             if range.length == 0 {
                 return Err(Error::EmptyRange {
                     space: range.space,
@@ -293,10 +287,11 @@ fn end_of(range: AllocationRange) -> Result<u64, Error> {
 /// The allocation with its ranges as their union, so two observations that
 /// split the same bytes differently compare as equal.
 fn merged(allocation: &Allocation) -> Result<Allocation, Error> {
-    match allocation {
-        Allocation::Ranges(ranges) => Ok(Allocation::Ranges(union(ranges.clone())?)),
-        Allocation::Whole { .. } | Allocation::Unknown { .. } => Ok(allocation.clone()),
-    }
+    Ok(Allocation {
+        private_bytes: allocation.private_bytes,
+        ranges: union(allocation.ranges.clone())?,
+        unknown_bytes: allocation.unknown_bytes,
+    })
 }
 
 /// The union of the ranges: ranges in the order of their spaces and their

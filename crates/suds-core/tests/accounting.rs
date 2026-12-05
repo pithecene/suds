@@ -16,8 +16,14 @@ fn id(filesystem: u64, inode: u64) -> ObjectId {
     ObjectId { filesystem, inode }
 }
 
-/// An object that holds ranges, each as its space, start, and length.
-fn mapped(filesystem: u64, inode: u64, ranges: &[(u64, u64, u64)]) -> Contribution {
+/// An object that holds private bytes, ranges, and bytes of unknown
+/// sharing together. Each range states its space, start, and length.
+fn forked(
+    object: ObjectId,
+    private_bytes: u64,
+    ranges: &[(u64, u64, u64)],
+    unknown_bytes: u64,
+) -> Contribution {
     let ranges = ranges
         .iter()
         .map(|(space, start, length)| AllocationRange {
@@ -27,23 +33,28 @@ fn mapped(filesystem: u64, inode: u64, ranges: &[(u64, u64, u64)]) -> Contributi
         })
         .collect();
     Contribution::Object {
-        id: id(filesystem, inode),
-        allocation: Allocation::Ranges(ranges),
+        id: object,
+        allocation: Allocation {
+            private_bytes,
+            ranges,
+            unknown_bytes,
+        },
     }
 }
 
+/// An object that holds ranges alone.
+fn mapped(filesystem: u64, inode: u64, ranges: &[(u64, u64, u64)]) -> Contribution {
+    forked(id(filesystem, inode), 0, ranges, 0)
+}
+
+/// An object that holds private bytes alone.
 fn whole(filesystem: u64, inode: u64, bytes: u64) -> Contribution {
-    Contribution::Object {
-        id: id(filesystem, inode),
-        allocation: Allocation::Whole { bytes },
-    }
+    forked(id(filesystem, inode), bytes, &[], 0)
 }
 
+/// An object that holds bytes of unknown sharing alone.
 fn unshared_unknown(filesystem: u64, inode: u64, bytes: u64) -> Contribution {
-    Contribution::Object {
-        id: id(filesystem, inode),
-        allocation: Allocation::Unknown { bytes },
-    }
+    forked(id(filesystem, inode), 0, &[], bytes)
 }
 
 fn exclusive(bytes: u64) -> Contribution {
@@ -63,13 +74,13 @@ fn figures(exclusive: u64, object: u64, range: u64, unknown: u64) -> Aggregate {
     }
 }
 
-/// What the reference keeps of one observation of an object: its whole
-/// size, its size of unknown sharing, or every byte of its ranges.
+/// What the reference keeps of one observation of an object: its private
+/// bytes, its bytes of unknown sharing, and every byte of its ranges.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Form {
-    Whole(u64),
-    Unknown(u64),
-    Bytes(BTreeSet<(u64, u64)>),
+struct Form {
+    private: u64,
+    unknown: u64,
+    bytes: BTreeSet<(u64, u64)>,
 }
 
 /// The aggregate by a second method, which shares no step with the model.
@@ -85,20 +96,17 @@ fn reference(units: &Units) -> Result<Aggregate, Error> {
                 Contribution::Exclusive { bytes } => exclusive_bytes += u128::from(*bytes),
                 Contribution::Unknown { bytes } => unknown_bytes += u128::from(*bytes),
                 Contribution::Object { id, allocation } => {
-                    let form = match allocation {
-                        Allocation::Whole { bytes } => Form::Whole(*bytes),
-                        Allocation::Unknown { bytes } => Form::Unknown(*bytes),
-                        Allocation::Ranges(ranges) => {
-                            let mut bytes = BTreeSet::new();
-                            for range in ranges {
-                                for offset in 0..range.length {
-                                    bytes.insert((range.space, range.start + offset));
-                                }
-                            }
-                            Form::Bytes(bytes)
+                    let mut bytes = BTreeSet::new();
+                    for range in &allocation.ranges {
+                        for offset in 0..range.length {
+                            bytes.insert((range.space, range.start + offset));
                         }
-                    };
-                    forms.entry(*id).or_default().insert(form);
+                    }
+                    forms.entry(*id).or_default().insert(Form {
+                        private: allocation.private_bytes,
+                        unknown: allocation.unknown_bytes,
+                        bytes,
+                    });
                 }
             }
         }
@@ -114,11 +122,9 @@ fn reference(units: &Units) -> Result<Aggregate, Error> {
     let mut object_bytes = 0_u128;
     let mut covered: BTreeSet<(u64, u64)> = BTreeSet::new();
     for form in forms.values().flatten() {
-        match form {
-            Form::Whole(bytes) => object_bytes += u128::from(*bytes),
-            Form::Unknown(bytes) => unknown_bytes += u128::from(*bytes),
-            Form::Bytes(bytes) => covered.extend(bytes),
-        }
+        object_bytes += u128::from(form.private);
+        unknown_bytes += u128::from(form.unknown);
+        covered.extend(&form.bytes);
     }
     let narrow = |bytes: u128| u64::try_from(bytes).map_err(|_| Error::Overflow);
     Ok(Aggregate {
@@ -194,7 +200,8 @@ impl Sequence {
     /// An observation of one of twelve objects. An object's inode fixes
     /// which allocation it states, and the ranges of two inodes of one
     /// filesystem overlap. One observation in six deviates, so some states
-    /// hold a conflict. An object's ranges arrive whole or split in two.
+    /// hold a conflict. An object's ranges arrive whole or split in two,
+    /// and an object with ranges also holds private and unknown bytes.
     fn object(&mut self) -> Contribution {
         let filesystem = self.below(2);
         let inode = self.below(6);
@@ -204,11 +211,12 @@ impl Sequence {
             1 => unshared_unknown(filesystem, inode, 8 * (inode + 1) + deviation),
             _ => {
                 let start = inode + deviation;
+                let object = id(filesystem, inode);
                 if self.below(2) == 0 {
-                    mapped(filesystem, inode, &[(filesystem, start, 8)])
+                    forked(object, inode, &[(filesystem, start, 8)], 2 * inode)
                 } else {
                     let split = [(filesystem, start + 3, 5), (filesystem, start, 3)];
-                    mapped(filesystem, inode, &split)
+                    forked(object, inode, &split, 2 * inode)
                 }
             }
         }
@@ -440,6 +448,34 @@ fn a_shared_contribution_leaves_with_its_last_reference() {
         model.remove(other).unwrap();
         assert_eq!(model.aggregate(), Ok(figures(0, 0, 0, 0)));
     }
+}
+
+#[test]
+fn an_object_keeps_its_private_bytes_beside_its_shared_ranges() {
+    let fork = forked(id(1, 7), 300, &[(1, 0, 4096)], 20);
+    let other_clone = forked(id(1, 8), 500, &[(1, 0, 4096)], 0);
+    let mut model = Model::new();
+    model.insert("a", std::slice::from_ref(&fork)).unwrap();
+    model.insert("b", std::slice::from_ref(&fork)).unwrap();
+    model.insert("c", &[other_clone]).unwrap();
+    assert_eq!(model.aggregate(), Ok(figures(0, 800, 4096, 20)));
+
+    for removed in ["a", "b"] {
+        let mut rest = model.clone();
+        rest.remove(removed).unwrap();
+        assert_eq!(rest.aggregate(), Ok(figures(0, 800, 4096, 20)), "{removed}");
+    }
+
+    model.remove("a").unwrap();
+    model.remove("b").unwrap();
+    assert_eq!(model.aggregate(), Ok(figures(0, 500, 4096, 0)));
+
+    let other_size = forked(id(1, 8), 501, &[(1, 0, 4096)], 0);
+    model.insert("d", &[other_size]).unwrap();
+    assert_eq!(
+        model.aggregate(),
+        Err(Error::ConflictingObject { id: id(1, 8) })
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Tests of the pure accounting model, for the task oracle of
+//! Tests of the pure accounting model, for the task accounting-model of
 //! records/plans/reconciled-measurement.md. They check every small interval
 //! exhaustively, permute the operations, and compare seeded random
 //! operations with a reference that counts single bytes.

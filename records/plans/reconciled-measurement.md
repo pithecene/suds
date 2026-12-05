@@ -74,7 +74,7 @@ Pure algebra and policy take unit tests, and controlled slice and mutation
 boundaries take deterministic fixtures. An independent reference calculation
 checks each normalized contribution, and each provider's behavior needs a
 real filesystem. A fresh inspection serves as a parity check and never as the
-only oracle. Logical timing tests inject a clock and budget hooks and never
+only reference. Logical timing tests inject a clock and budget hooks and never
 sleep.
 
 ## Evidence
@@ -124,15 +124,15 @@ the review, and the record names the new commit.
   - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task and **pressure-evidence** pass, so a recently published reading whose evidence is stale never qualifies.
   - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites. On each platform, at least one run uses independent requesters that take no lock of a client, beside the installed scheduler, so the coalescing and the shared retry deadline come from Suds alone.
   - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
-- [x] **oracle**: Pure reversible accounting oracle (S02a)
+- [x] **accounting-model**: Pure reversible accounting model (S02a)
   - After: contract
   - Outcome: A pure model inserts, replaces, and removes normalized unit contributions and recomputes the aggregate from them.
   - Scope: No filesystem and no pressure. The model uses checked arithmetic, deduplicates hard-linked objects by qualified identity, unions overlapping ranges, and keeps unknown allocation apart from exclusive allocation. It keeps no persistent index and charges no first owner.
-  - Acceptance: Tests check every small interval exhaustively, permute operations, and compare seeded random operations against an independent simple oracle, with overflowing and malformed inputs.
-  - Rationale: The incremental index of a later task needs an oracle that a reviewer can verify by reading.
+  - Acceptance: Tests check every small interval exhaustively, permute operations, and compare seeded random operations against an independent simple reference, with overflowing and malformed inputs.
+  - Rationale: The incremental index of a later task needs a model that a reviewer can verify by reading.
   - PR: #216
 - [ ] **contributions**: Capture of allocation before its discount (S02b)
-  - After: oracle
+  - After: accounting-model
   - Outcome: The scanners record each unit's raw contributions beside the current output, which stays unchanged.
   - Scope: `scan.rs`, `clones.rs`, `bulk_macos.rs`, and the development scanners. The capture keeps a repeated reference that the current aggregate charges at zero, exposes each provider's limits, revalidates identity on the opened descriptor, and budgets extent paging. It changes no pressure.
   - Acceptance: Real hard-link and reflink fixtures cover a clone that diverges, sparse data, unknown flags, extent pagination, a namespace across subvolumes, and an identity race. On a quiet fixture the shadow aggregate matches the current one. The record measures the memory, the disk, and the aggregation time.

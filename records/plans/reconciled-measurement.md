@@ -124,7 +124,7 @@ the review, and the record names the new commit.
   - Scope: The installed scheduler beside Bosun's requests, with clock discontinuities, an older Suds that lacks the mechanism, and a Suds that cannot run. Bosun's enforcement of freshness on every admission path lands only after this task and **pressure-evidence** pass, so a recently published reading whose evidence is stale never qualifies.
   - Acceptance: Each platform shows concurrent requests that coalesce into one observation, a backoff that survives a restart, and no reading that a second host overwrites. On each platform, at least one run uses independent requesters that take no lock of a client, beside the installed scheduler, so the coalescing and the shared retry deadline come from Suds alone.
   - Rationale: Bosun admits work on these readings, so the mechanism must hold before Bosun relies on it.
-- [ ] **oracle**: Pure reversible accounting oracle (S02a)
+- [x] **oracle**: Pure reversible accounting oracle (S02a)
   - After: contract
   - Outcome: A pure model inserts, replaces, and removes normalized unit contributions and recomputes the aggregate from them.
   - Scope: No filesystem and no pressure. The model uses checked arithmetic, deduplicates hard-linked objects by qualified identity, unions overlapping ranges, and keeps unknown allocation apart from exclusive allocation. It keeps no persistent index and charges no first owner.

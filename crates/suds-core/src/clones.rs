@@ -12,6 +12,12 @@ use std::fs::Metadata;
 use std::io;
 use std::path::Path;
 
+use crate::contribution::{Allocation, Domain};
+#[cfg(target_os = "macos")]
+use crate::contribution::{ApfsAnswer, from_apfs};
+#[cfg(target_os = "linux")]
+use crate::contribution::{Mapped, from_map};
+
 /// One extent on the disk: its first byte and its length in bytes. On macOS,
 /// the number of a file's clones stands in for the place on the disk.
 pub(crate) type Extent = (u64, u64);
@@ -146,6 +152,121 @@ pub(crate) fn apfs_extent(number: u64, bytes: u64) -> Option<Extent> {
     apfs::extent(number, bytes)
 }
 
+/// The allocation of a file on `domain` by the attributes that APFS
+/// returned for it. `allocated` counts every fork. A filesystem that leaves
+/// an attribute out states nothing of the file's sharing, which then stays
+/// open.
+#[cfg(target_os = "macos")]
+pub(crate) fn apfs_allocation(
+    domain: Domain,
+    allocated: u64,
+    data_allocated: Option<u64>,
+    private: Option<u64>,
+    clone: Option<u64>,
+    flags: Option<u64>,
+) -> Allocation {
+    let (Some(data_allocated), Some(private), Some(clone), Some(flags)) =
+        (data_allocated, private, clone, flags)
+    else {
+        return Allocation::unestablished(domain, allocated);
+    };
+    from_apfs(
+        domain,
+        ApfsAnswer {
+            allocated,
+            data_allocated,
+            private,
+            clone,
+            may_share: flags & apfs::MAY_SHARE != 0,
+            shares_all: flags & apfs::SHARES_ALL != 0,
+        },
+    )
+}
+
+/// The allocation of the regular file at `path`, whose metadata the scan
+/// read as `meta`. APFS answers for a path, so the answer names its file,
+/// and an answer about another file than `meta` leaves the sharing open.
+#[cfg(target_os = "macos")]
+pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
+    use std::os::unix::fs::MetadataExt;
+
+    let domain = Domain::Device(meta.dev());
+    let allocated = meta.blocks().saturating_mul(512);
+    match apfs::sharing(path) {
+        Ok(Some(sharing)) if (sharing.device, sharing.inode) == (meta.dev(), meta.ino()) => {
+            apfs_allocation(
+                domain,
+                allocated,
+                Some(sharing.data_allocated),
+                Some(sharing.private),
+                Some(sharing.clone),
+                Some(sharing.flags),
+            )
+        }
+        Ok(_) | Err(_) => Allocation::unestablished(domain, allocated),
+    }
+}
+
+/// The allocation of the regular file at `path`, whose metadata the scan
+/// read as `meta`, from the kernel's complete map of the file. The map
+/// belongs to the opened file, so a file that replaced `meta`'s leaves an
+/// estimate. So does a file that Suds cannot open or map, since `stat`
+/// alone proves no count on a filesystem that compresses.
+#[cfg(target_os = "linux")]
+pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{Mode, OFlags, fstat, open};
+
+    let allocated = meta.blocks().saturating_mul(512);
+    let unproven = Allocation::estimated(Domain::Device(meta.dev()), allocated);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = open(path, flags, Mode::empty()) else {
+        return unproven;
+    };
+    let Ok(opened) = fstat(&file) else {
+        return unproven;
+    };
+    if (opened.st_dev, opened.st_ino) != (meta.dev(), meta.ino()) {
+        return unproven;
+    }
+    let domain = map::filesystem(&file).map_or(Domain::Device(meta.dev()), Domain::Filesystem);
+    let mut mapped = Vec::new();
+    let mut request = map::Request::default();
+    loop {
+        if map::read(&file, &mut request).is_err() {
+            return Allocation::estimated(domain, allocated);
+        }
+        let page = request.mapped();
+        let Some(last) = page.last() else {
+            break;
+        };
+        mapped.extend(page.iter().map(|extent| Mapped {
+            physical: extent.physical,
+            length: extent.length,
+            shared: extent.flags & map::SHARED != 0,
+            uncounted: extent.flags & map::UNCOUNTED != 0,
+            inline: extent.flags & map::INLINE != 0,
+        }));
+        if last.flags & map::LAST != 0 {
+            break;
+        }
+        request.start = last.logical.saturating_add(last.length);
+    }
+    from_map(domain, allocated, &mapped)
+}
+
+/// No other system states a file's sharing, so its count stays an estimate.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn allocation(_path: &Path, meta: &Metadata) -> Allocation {
+    use std::os::unix::fs::MetadataExt;
+
+    Allocation::estimated(
+        Domain::Device(meta.dev()),
+        meta.blocks().saturating_mul(512),
+    )
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn query_dir_bulk(
     fd: &rustix::fd::OwnedFd,
@@ -221,7 +342,47 @@ mod map {
     /// The filesystem compressed or encrypted the extent.
     const ENCODED: u32 = 0x8;
     /// Another file holds the extent too.
-    const SHARED: u32 = 0x2000;
+    pub const SHARED: u32 = 0x2000;
+    /// The filesystem has assigned the extent no place yet.
+    const DELAYED: u32 = 0x4;
+    /// The data lies inside the filesystem's metadata, whole or as a tail.
+    pub const INLINE: u32 = 0x200 | 0x400;
+    /// The extent's length counts no blocks that the file occupies.
+    pub const UNCOUNTED: u32 = UNKNOWN | DELAYED | ENCODED;
+
+    /// The request's number, which the kernel's headers name
+    /// `BTRFS_IOC_FS_INFO`.
+    const IDENTITY: rustix::ioctl::Opcode = 0x8400_941F;
+
+    /// The answer, in the kernel's layout of `struct
+    /// btrfs_ioctl_fs_info_args`, of which Suds reads the identity alone.
+    #[repr(C)]
+    struct Identity {
+        max_id: u64,
+        devices: u64,
+        filesystem: [u8; 16],
+        rest: [u8; 992],
+    }
+
+    /// The identity of the Btrfs that holds `file`, which every subvolume
+    /// of it shares. Any other filesystem answers none.
+    #[expect(
+        unsafe_code,
+        reason = "rustix offers the identity of a Btrfs through its unsafe ioctl alone"
+    )]
+    pub fn filesystem(file: &OwnedFd) -> Option<[u8; 16]> {
+        let mut answer = Identity {
+            max_id: 0,
+            devices: 0,
+            filesystem: [0; 16],
+            rest: [0; 992],
+        };
+        // SAFETY: the opcode is BTRFS_IOC_FS_INFO's, whose size field states
+        // the 1024 bytes of `Identity`. The kernel writes that many bytes
+        // at most, and a filesystem without the request writes none.
+        unsafe { ioctl(file, Updater::<IDENTITY, Identity>::new(&mut answer)) }.ok()?;
+        Some(answer.filesystem)
+    }
 
     /// One extent, in the kernel's layout of `struct fiemap_extent`.
     #[repr(C)]
@@ -351,6 +512,65 @@ mod apfs {
     /// The file shares every block with another file, which the system's
     /// headers name `EF_SHARES_ALL_BLOCKS`.
     pub(super) const SHARES_ALL: u64 = 0x40;
+    /// The file may share a block with another file, which the system's
+    /// headers name `EF_MAY_SHARE_BLOCKS`.
+    pub(super) const MAY_SHARE: u64 = 0x1;
+    /// Size of the kernel's packed answer about one file's sharing.
+    const SHARING_LEN: usize = 4 + 20 + 4 + 8 + 8 + 8 + 8 + 8;
+
+    /// What APFS states about the sharing of one file's blocks.
+    pub struct Sharing {
+        pub device: u64,
+        pub inode: u64,
+        /// The allocated bytes of the data alone.
+        pub data_allocated: u64,
+        /// The bytes that a removal of the file would free at once.
+        pub private: u64,
+        /// The number that the file shares with its whole clones.
+        pub clone: u64,
+        pub flags: u64,
+    }
+
+    /// The sharing of the file at `path`, or none where the filesystem
+    /// leaves any of its attributes out.
+    pub fn sharing(path: &Path) -> io::Result<Option<Sharing>> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        let mut request = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+                | libc::ATTR_CMN_DEVID
+                | libc::ATTR_CMN_FILEID,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATAALLOCSIZE,
+            forkattr: libc::ATTR_CMNEXT_PRIVATESIZE
+                | libc::ATTR_CMNEXT_CLONEID
+                | libc::ATTR_CMNEXT_EXT_FLAGS,
+        };
+        let mut buf = [0_u8; SHARING_LEN];
+        if let Err(err) = query_attrs(AttrTarget::Path(&path), &mut request, &mut buf) {
+            return match err.raw_os_error() {
+                Some(libc::EINVAL | libc::ENOTSUP) => Ok(None),
+                _ => Err(err),
+            };
+        }
+        // An attribute that the filesystem leaves out moves those behind it.
+        let complete = read_u32(&buf, 4) == request.commonattr
+            && read_u32(&buf, 16) == request.fileattr
+            && read_u32(&buf, 20) == request.forkattr;
+        if !complete {
+            return Ok(None);
+        }
+        Ok(Some(Sharing {
+            device: u64::from(read_i32(&buf, 24).cast_unsigned()),
+            inode: read_u64(&buf, 28),
+            data_allocated: u64::try_from(read_i64(&buf, 36)).unwrap_or(0),
+            private: u64::try_from(read_i64(&buf, 44)).unwrap_or(0),
+            clone: read_u64(&buf, 52),
+            flags: read_u64(&buf, 60),
+        }))
+    }
     /// The range of places that each number owns, so no two numbers' extents
     /// touch.
     const SPAN: u64 = 1 << 32;

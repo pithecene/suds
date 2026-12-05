@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::budget::{BudgetTracker, apply_background_thread_policy};
 use crate::model::EntryKind;
-use crate::scan::{Probed, entry_kind, probe_at};
+use crate::scan::{Probed, entry_kind, probe_with};
 
 /// The most threads that read ahead.
 const WORKER_LIMIT: usize = 8;
@@ -400,6 +400,8 @@ pub(crate) struct Ahead {
     claims: Claims,
     device: u64,
     check_file_mounts: bool,
+    /// Whether each probe also reads a regular file's allocation evidence.
+    capture: bool,
     tracker: Arc<BudgetTracker>,
     /// Whether the threads have joined. Before they join, the traversal
     /// reads each directory itself and no directory waits in the pool.
@@ -413,6 +415,7 @@ impl Ahead {
         claims: Claims,
         device: u64,
         check_file_mounts: bool,
+        capture: bool,
         tracker: Arc<BudgetTracker>,
     ) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -421,6 +424,7 @@ impl Ahead {
             claims,
             device,
             check_file_mounts,
+            capture,
             tracker,
             joined: AtomicBool::new(false),
             held: AtomicUsize::new(0),
@@ -670,7 +674,13 @@ impl Ahead {
             let cached = preprobed.as_mut().and_then(|iter| iter.next()).flatten();
             let probed = match cached {
                 Some(probed) => probed,
-                None => probe_at(&path, false, self.device, self.check_file_mounts),
+                None => probe_with(
+                    &path,
+                    false,
+                    self.device,
+                    self.check_file_mounts,
+                    self.capture,
+                ),
             };
             let enters = probed
                 .as_ref()
@@ -925,7 +935,7 @@ mod tests {
             max_total_readers: 4,
             ..crate::budget::Budget::default()
         });
-        let ahead = super::Ahead::new(Arc::new(|_| false), device, false, tracker);
+        let ahead = super::Ahead::new(Arc::new(|_| false), device, false, false, tracker);
         let start = super::Slot::start(dir.path().to_path_buf());
         let (_, body) = ahead.body(&start).unwrap();
         for child in &body.children {

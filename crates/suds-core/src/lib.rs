@@ -32,6 +32,7 @@ pub mod budget;
 #[cfg(target_os = "macos")]
 mod bulk_macos;
 mod clones;
+mod contribution;
 pub mod development;
 pub mod go_cache;
 pub mod helper;

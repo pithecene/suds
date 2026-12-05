@@ -4,7 +4,7 @@
 //! regular file. It examines each entry through `symlink_metadata`, so a
 //! symbolic link counts as one entry and the scan never follows it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, FileType, Metadata};
 use std::io;
@@ -17,6 +17,7 @@ use std::time::Instant;
 use crate::ahead::{Ahead, Body, Claims, Entry, Head, Layout, START_AT, Slot};
 use crate::budget::{Budget, BudgetTracker, ExecutionOutcome};
 use crate::clones::{self, Counted, Extent};
+use crate::contribution::{Allocation, Namespace, ObjectId, Observation, Stamp};
 use crate::inspection::{ChildScan, EntryRevision, RootScan, ScanError};
 use crate::model::{EntryKind, ErrorKind, Measure, RootStatus};
 use crate::platform::RootSpec;
@@ -190,6 +191,67 @@ pub fn measure_entry(path: &Path, device: u64) -> EntryMeasure {
     }
 }
 
+/// How the regular files beneath one entry divide among the forms of
+/// allocation evidence in decision 0008. Each object counts once, whatever
+/// the number of its links. The survey derives no bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllocationSurvey {
+    pub objects: u64,
+    /// Bytes that the filesystem states no other object holds.
+    pub unshared_bytes: u64,
+    /// Shared bytes at mapped places, summed for each object that holds
+    /// them, so two clones count one place twice.
+    pub mapped_bytes: u64,
+    /// Bytes of whole allocations that clone groups share, summed for each
+    /// member.
+    pub equivalence_bytes: u64,
+    /// Bytes of a proven count whose sharing stays open.
+    pub unestablished_bytes: u64,
+    /// The objects whose count the provider could not prove.
+    pub estimated_objects: u64,
+    pub estimated_bytes: u64,
+    /// The objects that two links showed in different states.
+    pub conflicting_objects: u64,
+}
+
+/// Surveys the allocation evidence of the entry at `path` and everything
+/// beneath it on its filesystem, in a scan of its own. It returns `None`
+/// when the scan cannot measure `path` itself.
+pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
+    let mut scan = SharedScan::default().capturing();
+    scan.measure(path, Arc::new(|_| false))?;
+    let mut seen: HashMap<ObjectId, Observation> = HashMap::new();
+    let mut survey = AllocationSurvey::default();
+    for observation in scan.take_observed() {
+        if let Some(earlier) = seen.get(&observation.id) {
+            if *earlier != observation {
+                survey.conflicting_objects = survey.conflicting_objects.saturating_add(1);
+            }
+            continue;
+        }
+        let allocation = &observation.allocation;
+        survey.objects = survey.objects.saturating_add(1);
+        if let Some(bytes) = allocation.estimated_bytes {
+            survey.estimated_objects = survey.estimated_objects.saturating_add(1);
+            survey.estimated_bytes = survey.estimated_bytes.saturating_add(bytes);
+        }
+        survey.unshared_bytes = survey
+            .unshared_bytes
+            .saturating_add(allocation.unshared_bytes);
+        for extent in &allocation.extents {
+            survey.mapped_bytes = survey.mapped_bytes.saturating_add(extent.length);
+        }
+        if let Some(equivalence) = allocation.equivalence {
+            survey.equivalence_bytes = survey.equivalence_bytes.saturating_add(equivalence.bytes);
+        }
+        survey.unestablished_bytes = survey
+            .unestablished_bytes
+            .saturating_add(allocation.unestablished_bytes);
+        seen.insert(observation.id, observation);
+    }
+    Some(survey)
+}
+
 /// Shared-storage deduplication state (hard-linked regular files and cloned
 /// extents) preserved across completed bounded inspection slices.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -291,6 +353,20 @@ impl SharedScan {
             linked: self.walker.linked,
             cloned: self.walker.cloned,
         }
+    }
+
+    /// Makes the scan capture each regular file's allocation evidence
+    /// beside its measurements, which stay as they are.
+    pub(crate) fn capturing(mut self) -> Self {
+        self.walker.capture = true;
+        self
+    }
+
+    /// Takes each file that the scan captured since the last taking, in the
+    /// traversal's order. A caller takes them after each measurement, so
+    /// the files of one measurement stay together.
+    pub(crate) fn take_observed(&mut self) -> Vec<Observation> {
+        std::mem::take(&mut self.walker.observed)
     }
 
     pub(crate) fn for_removal() -> Self {
@@ -436,9 +512,19 @@ impl EntryMeta {
     }
 }
 
+/// The allocation evidence of one regular file and the change time of its
+/// inode, as the probe read them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Captured {
+    pub(crate) changed: Stamp,
+    pub(crate) allocation: Allocation,
+}
+
 /// One entry's metadata, its kind, and whether a mount point stands there.
 pub(crate) struct Probed {
     pub(crate) meta: EntryMeta,
+    /// The evidence of a regular file, where the probe captured it.
+    pub(crate) captured: Option<Captured>,
     /// Each extent that a regular file shares with another file, or the
     /// reason that the scan could not read the file's extents.
     pub(crate) shared: io::Result<Vec<Extent>>,
@@ -485,6 +571,11 @@ struct Walker {
     mounts: Vec<PathBuf>,
     /// Whether the scan stopped at a cancellation request.
     cancelled: bool,
+    /// Whether the scan captures each regular file's allocation evidence.
+    capture: bool,
+    /// Each captured file that the scan counted since its caller last took
+    /// them, in the traversal's order. Every link to a file appears.
+    observed: Vec<Observation>,
     tracker: Arc<BudgetTracker>,
 }
 
@@ -514,6 +605,8 @@ impl Walker {
             user: rustix::process::geteuid().as_raw(),
             mounts: Vec::new(),
             cancelled: false,
+            capture: false,
+            observed: Vec::new(),
             tracker,
         }
     }
@@ -564,6 +657,7 @@ impl Walker {
             claims,
             self.device,
             self.check_file_mounts,
+            self.capture,
             Arc::clone(&self.tracker),
         );
         // Each listing arrives sorted, and the stack takes subdirectories
@@ -699,7 +793,14 @@ impl Walker {
     /// stands there. With `chosen`, the entry is the start that a caller
     /// named, which may be a mount point.
     fn probe(&mut self, path: &Path, chosen: bool) -> Option<Probed> {
-        match probe_at(path, chosen, self.device, self.check_file_mounts) {
+        let probed = probe_with(
+            path,
+            chosen,
+            self.device,
+            self.check_file_mounts,
+            self.capture,
+        );
+        match probed {
             Ok(probed) => Some(probed),
             Err(err) => {
                 self.record_error(path, &err);
@@ -713,6 +814,7 @@ impl Walker {
     fn count(&mut self, path: &Path, probed: &Probed, tally: &mut Tally) -> Option<EntryRevision> {
         let Probed {
             meta,
+            captured,
             shared,
             kind,
             mount,
@@ -781,6 +883,18 @@ impl Walker {
             Err(err) => self.record_error(path, err),
         }
         tally.count(*kind, *meta, counts_storage, counted_before);
+        if self.capture
+            && let Some(captured) = captured
+        {
+            self.observed.push(Observation {
+                id: ObjectId {
+                    namespace: Namespace(meta.dev),
+                    inode: meta.ino,
+                },
+                changed: captured.changed,
+                allocation: captured.allocation.clone(),
+            });
+        }
         Some(EntryRevision::from_entry_meta(*meta, *kind))
     }
 
@@ -833,11 +947,24 @@ impl Walker {
 /// whether a mount point stands there. A failed check of the mount point
 /// leaves the entry unmeasured and the root partial, because the scan cannot
 /// rule out a mount boundary.
+#[cfg(test)]
 pub(crate) fn probe_at(
     path: &Path,
     chosen: bool,
     device: u64,
     check_file_mounts: bool,
+) -> io::Result<Probed> {
+    probe_with(path, chosen, device, check_file_mounts, false)
+}
+
+/// Probes as `probe_at` does. With `capture`, the probe also reads the
+/// allocation evidence of a regular file, which costs further calls.
+pub(crate) fn probe_with(
+    path: &Path,
+    chosen: bool,
+    device: u64,
+    check_file_mounts: bool,
+    capture: bool,
 ) -> io::Result<Probed> {
     crate::bench::record_entry_probe();
     let meta = fs::symlink_metadata(path)?;
@@ -851,8 +978,13 @@ pub(crate) fn probe_at(
     } else {
         Ok(Vec::new())
     };
+    let captured = (capture && kind == EntryKind::File && !mount).then(|| Captured {
+        changed: Stamp::from_parts(meta.ctime(), meta.ctime_nsec()),
+        allocation: clones::allocation(path, &meta),
+    });
     Ok(Probed {
         meta: EntryMeta::from_metadata(&meta),
+        captured,
         shared,
         kind,
         mount,

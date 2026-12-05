@@ -12,8 +12,9 @@ use rustix::fs::{Mode, OFlags, open};
 
 use crate::budget::BudgetTracker;
 use crate::clones;
+use crate::contribution::{Domain, Stamp};
 use crate::model::EntryKind;
-use crate::scan::{EntryMeta, Probed};
+use crate::scan::{Captured, EntryMeta, Probed};
 
 /// Buffer size for each `getattrlistbulk(2)` call.
 const BULK_BUFFER_BYTES: usize = 64 * 1024;
@@ -50,10 +51,9 @@ pub(crate) enum BulkOutcome {
     Unsupported,
 }
 
-enum ParsedRecord {
-    Entry(BulkEntry),
-    UnnamedError(io::Error),
-}
+/// One record of a listing: an entry, or the error of an entry that the
+/// record leaves without a name.
+type ParsedRecord = Result<BulkEntry, io::Error>;
 
 /// Safe byte-slice cursor that decodes packed attributes inside one
 /// `getattrlistbulk(2)` record without unsafe pointer casts.
@@ -146,6 +146,7 @@ pub(crate) fn read_dir_bulk(
             | libc::ATTR_CMN_DEVID
             | libc::ATTR_CMN_OBJTYPE
             | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_CHGTIME
             | libc::ATTR_CMN_OWNERID
             | libc::ATTR_CMN_FILEID
             | ATTR_CMN_ERROR,
@@ -155,7 +156,9 @@ pub(crate) fn read_dir_bulk(
             | libc::ATTR_FILE_ALLOCSIZE
             | libc::ATTR_FILE_DATALENGTH
             | libc::ATTR_FILE_DATAALLOCSIZE,
-        forkattr: libc::ATTR_CMNEXT_CLONEID | libc::ATTR_CMNEXT_EXT_FLAGS,
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE
+            | libc::ATTR_CMNEXT_CLONEID
+            | libc::ATTR_CMNEXT_EXT_FLAGS,
     };
 
     BULK_BUF.with(|cell| {
@@ -207,8 +210,8 @@ pub(crate) fn read_dir_bulk(
                     return Ok(BulkOutcome::Unsupported);
                 }
                 match parse_record(&buf[pos..rec_end], device) {
-                    Some(ParsedRecord::Entry(entry)) => entries.push(entry),
-                    Some(ParsedRecord::UnnamedError(err)) => unnamed.push(err),
+                    Some(Ok(entry)) => entries.push(entry),
+                    Some(Err(err)) => unnamed.push(err),
                     None => return Ok(BulkOutcome::Unsupported),
                 }
                 pos = rec_end;
@@ -258,6 +261,11 @@ fn parse_record(record: &[u8], device: u64) -> Option<ParsedRecord> {
     } else {
         None
     };
+    let changed = if cmn & libc::ATTR_CMN_CHGTIME != 0 {
+        Some(cur.read_timespec()?)
+    } else {
+        None
+    };
     let uid = if cmn & libc::ATTR_CMN_OWNERID != 0 {
         Some(cur.read_u32()?)
     } else {
@@ -272,12 +280,12 @@ fn parse_record(record: &[u8], device: u64) -> Option<ParsedRecord> {
     if entry_err != 0 {
         let err = io::Error::from_raw_os_error(entry_err.cast_signed());
         return match name {
-            Some(name) => Some(ParsedRecord::Entry(BulkEntry {
+            Some(name) => Some(Ok(BulkEntry {
                 name,
                 kind,
                 probed: Some(Err(err)),
             })),
-            None => Some(ParsedRecord::UnnamedError(err)),
+            None => Some(Err(err)),
         };
     }
 
@@ -305,6 +313,11 @@ fn parse_record(record: &[u8], device: u64) -> Option<ParsedRecord> {
     };
 
     let fork = returned.forkattr;
+    let private = if fork & libc::ATTR_CMNEXT_PRIVATESIZE != 0 {
+        Some(u64::try_from(cur.read_i64()?).unwrap_or(0))
+    } else {
+        None
+    };
     let clone_id = if fork & libc::ATTR_CMNEXT_CLONEID != 0 {
         Some(cur.read_u64()?)
     } else {
@@ -322,16 +335,18 @@ fn parse_record(record: &[u8], device: u64) -> Option<ParsedRecord> {
         ino,
         kind,
         mtime,
+        changed,
         uid,
         nlink,
         alloc_size,
         data_len,
         data_alloc_size,
+        private,
         clone_id,
         ext_flags,
     };
     let probed = build_probed(raw).map(Ok);
-    Some(ParsedRecord::Entry(BulkEntry { name, kind, probed }))
+    Some(Ok(BulkEntry { name, kind, probed }))
 }
 
 struct RawAttrs {
@@ -340,11 +355,13 @@ struct RawAttrs {
     ino: Option<u64>,
     kind: Option<EntryKind>,
     mtime: Option<(i64, i64)>,
+    changed: Option<(i64, i64)>,
     uid: Option<u32>,
     nlink: Option<u64>,
     alloc_size: Option<u64>,
     data_len: Option<u64>,
     data_alloc_size: Option<u64>,
+    private: Option<u64>,
     clone_id: Option<u64>,
     ext_flags: Option<u64>,
 }
@@ -375,7 +392,23 @@ fn build_probed(raw: RawAttrs) -> Option<Probed> {
             } else {
                 Ok(Vec::new())
             };
+            // A mount point's file belongs to another filesystem's count.
+            let captured = raw
+                .changed
+                .filter(|_| !mount)
+                .map(|(seconds, nanoseconds)| Captured {
+                    changed: Stamp::from_parts(seconds, nanoseconds),
+                    allocation: clones::apfs_allocation(
+                        Domain::Device(dev),
+                        allocated_bytes,
+                        raw.data_alloc_size,
+                        raw.private,
+                        raw.clone_id,
+                        raw.ext_flags,
+                    ),
+                });
             Some(Probed {
+                captured,
                 meta: EntryMeta {
                     dev,
                     ino,
@@ -408,7 +441,7 @@ mod tests {
     use crate::model::EntryKind;
     use crate::scan::probe_at;
 
-    use super::{ATTR_CMN_ERROR, BulkOutcome, ParsedRecord, parse_record, read_dir_bulk};
+    use super::{ATTR_CMN_ERROR, BulkOutcome, parse_record, read_dir_bulk};
 
     #[test]
     fn bulk_metadata_matches_probe_at_across_entry_types() {
@@ -494,7 +527,7 @@ mod tests {
         let total = record.len() as u32;
         record[0..4].copy_from_slice(&total.to_ne_bytes());
 
-        let Some(ParsedRecord::Entry(entry)) = parse_record(&record, 1) else {
+        let Some(Ok(entry)) = parse_record(&record, 1) else {
             panic!("expected named entry carrying the kernel error");
         };
         assert_eq!(entry.name, OsStr::new("secret"));
@@ -507,7 +540,7 @@ mod tests {
         nameless.extend_from_slice(&(libc::ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR).to_ne_bytes());
         nameless.extend_from_slice(&[0_u8; 16]);
         nameless.extend_from_slice(&(libc::EIO as u32).to_ne_bytes());
-        let Some(ParsedRecord::UnnamedError(err)) = parse_record(&nameless, 1) else {
+        let Some(Err(err)) = parse_record(&nameless, 1) else {
             panic!("expected unnamed error");
         };
         assert_eq!(err.raw_os_error(), Some(libc::EIO));

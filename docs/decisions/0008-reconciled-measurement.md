@@ -114,12 +114,16 @@ resolved Suds state.
    - **Bounds.** The aggregate is a lower and an upper bound. Evidence
      without a place, which is a group or unestablished bytes, may lie
      within the mapped extents or within other such evidence of its domain.
-     A domain's lower bound is therefore its greatest single piece: the
-     union of its mapped extents, the greatest member of a group, or its
-     largest unestablished object. Its upper bound sums the mapped union,
-     each group, and every unestablished byte. A group counts once where
-     its members agree, and as the sum of its members where their sizes
-     differ. Unshared bytes add to both bounds. Two files of 100 MiB whose
+     One object counts each byte in one form, so its mapped extents, its
+     group's bytes, and its unestablished bytes add up to one proven piece.
+     An object that maps 60 MiB and holds 40 MiB of open sharing thus
+     proves 100 MiB. A domain's lower bound is therefore its greatest
+     single piece: the union of its mapped extents, or the greatest object.
+     Its upper bound sums the mapped union, each group, and every
+     unestablished byte. A group counts once where its members state one
+     size. Members that state unequal sizes establish no equivalence: each
+     member's bytes then read as unestablished, and Suds queues a refresh
+     of the units that observe them. Unshared bytes add to both bounds. Two files of 100 MiB whose
      sharing stays open thus bound the usage between 100 and 200 MiB. One
      estimate of any size, zero included, leaves the lower bound and
      removes the upper one.
@@ -142,6 +146,27 @@ resolved Suds state.
      dirty and queues its refresh. It keeps every other unit's observation,
      chooses no observation by its age, and reports no complete coverage
      while a dirty unit remains.
+   - **The record and the live filesystem.** The bounds hold of the
+     recorded observations taken together. Suds observes units at different
+     times, so the record can describe a state that the filesystem never
+     held. The bounds become a claim of the live filesystem only as far as
+     decision 7 qualifies the evidence beneath them, and a known
+     invalidation revokes that qualification. Two cases follow from the
+     accounting itself. A hard link changes its object's change time, so
+     two units that hold the object by identity conflict, and both refresh.
+     A clone changes nothing of its source. An observation of sharing whose
+     partner the record holds by no place and no group therefore revokes
+     the qualification of the unshared bytes that its domain recorded
+     earlier, until their units refresh.
+   - **Evidence without identity.** A provider may sum objects of one link
+     each without their identities only as unestablished bytes. That
+     evidence joins the lower bound by its largest object alone and the
+     upper bound in full. An object that later gains a link or a clone, and
+     reaches the record again by identity, therefore loosens the upper
+     bound and breaks neither bound. Suds then queues a refresh of the
+     units that hold such sums in the object's namespace. Unshared bytes
+     without identity belong to no file object, as a directory's own
+     blocks do, so no later link or clone reaches them.
 5. **Replacement.** A unit's new observation replaces its old one whole. A
    unit leaves the state only once Suds proves its absence, and Suds resolves
    each path relative to a descriptor that follows no link. A permission
@@ -303,8 +328,11 @@ measurements stay outside the repository.
   bound only with proof that its method cannot undercount, and a lower bound
   only with proof that it cannot overcount. A method without such proof, and
   a total that combines bounds of both directions, yields an unbounded
-  estimate. Neither bound raises nor lowers a level beyond what it
-  establishes.
+  estimate. An interval of decision 4 combines no such bounds: its lower
+  bound rests on proven lower figures alone, and its upper bound on proven
+  upper figures alone. An interval is therefore no unbounded estimate, and
+  an estimate that takes part removes the upper bound and stays apart.
+  Neither bound raises nor lowers a level beyond what it establishes.
 - **The store's form: one staged file for each generation**, written through
   the existing staged-file pattern and renamed into place, as the initial
   choice. The rename replaces the previous generation atomically, and the

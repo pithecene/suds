@@ -1,7 +1,7 @@
 //! A reference calculation of the arena's accounting, as decision 0008
-//! states it. It holds each unit's normalized contributions and derives the
-//! bounds of the arena's usage from all of them on every call. It reads no
-//! filesystem, keeps no index between two calls, and charges no first owner.
+//! states it. Each call derives the usage's bounds from every unit's
+//! normalized contributions. The calculation reads no filesystem, keeps no
+//! index between two calls, and charges no first owner.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +12,7 @@ use std::fmt;
 pub struct Namespace(pub u64);
 
 /// The space in which a provider's allocation evidence is comparable. Two
-/// namespaces can lie in one domain, as the subvolumes of one Btrfs do.
+/// namespaces can lie in one domain, such as two subvolumes of one Btrfs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Domain(pub u64);
 
@@ -81,8 +81,8 @@ pub enum Contribution {
     /// other reference shares.
     Unshared { bytes: u64 },
     /// The summed allocation of objects with one link each, whose sharing
-    /// within the domain the provider left open. `largest` is the greatest
-    /// allocation among them.
+    /// within the domain the provider left open. The field `largest` holds the
+    /// greatest allocation among them.
     Unestablished {
         domain: Domain,
         bytes: u64,
@@ -94,7 +94,7 @@ pub enum Contribution {
     Object(Observation),
 }
 
-/// An object whose observations disagree, with each unit that observes it.
+/// An object whose observations disagree, with its observing units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub id: ObjectId,
@@ -235,9 +235,8 @@ impl Reference {
         self.units.len()
     }
 
-    /// Each object whose observations disagree in their stamp or their
-    /// allocation, in the order of the identities, with its units in the
-    /// order of their keys.
+    /// Each object whose observations disagree, ordered by identity. Each
+    /// conflict lists its units ordered by key.
     pub fn conflicts(&self) -> Result<Vec<Conflict>, Error> {
         let mut seen: BTreeMap<ObjectId, (Observation, Vec<Vec<u8>>, bool)> = BTreeMap::new();
         for (key, contributions) in &self.units {
@@ -424,8 +423,8 @@ fn merged(observation: &Observation) -> Result<Observation, Error> {
     Ok(stated)
 }
 
-/// The union of the extents of one domain, in the order of their starts,
-/// of which no two overlap or touch.
+/// The union of one domain's extents, ordered by start. No two of them
+/// overlap or touch.
 fn union(mut extents: Vec<Extent>) -> Result<Vec<Extent>, Error> {
     extents.sort_unstable();
     let mut merged: Vec<Extent> = Vec::new();

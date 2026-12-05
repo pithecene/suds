@@ -232,8 +232,8 @@ impl Sequence {
     }
 }
 
-/// One of two states of each of twelve objects, so that two units meet in
-/// one object often and disagree on it sometimes.
+/// A state of one object. Two units often meet in one object, and they
+/// sometimes disagree about its state.
 fn observed(sequence: &mut Sequence) -> Contribution {
     let (namespace, inode) = (sequence.below(2), sequence.below(6));
     let state = if sequence.below(8) == 0 { 2 } else { 1 };

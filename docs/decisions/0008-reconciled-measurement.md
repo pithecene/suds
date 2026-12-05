@@ -97,8 +97,8 @@ resolved Suds state.
      bytes have no other reference. A mapped extent has a place in its
      domain. A whole-allocation equivalence states that the members of one
      group reference one allocation, and it names no place, so Suds encodes
-     no group as an extent at an invented address. Unestablished bytes are
-     allocated, and their sharing within the domain stays open. Estimated
+     no group as an extent at an invented address. A file holds its
+     unestablished bytes, and their sharing within the domain stays open. Estimated
      bytes come from a method that proves no bound. A file below a
      provider's size floor, an extent without a known place, an encoded or
      delayed extent, and a file whose attributes the filesystem leaves out

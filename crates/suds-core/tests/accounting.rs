@@ -38,6 +38,7 @@ fn allocation(domain: u64) -> Allocation {
         extents: Vec::new(),
         equivalence: None,
         unestablished_bytes: 0,
+        estimated_bytes: None,
     }
 }
 
@@ -114,8 +115,17 @@ fn bounds(units: &[(&[u8], &[Contribution])]) -> (u64, Option<u64>) {
 }
 
 /// What a second calculation holds of one object: its stamp, its domain, its
-/// unshared bytes, each mapped byte, its equivalence, and its open bytes.
-type Form = (Stamp, u64, u64, BTreeSet<u64>, Option<(u64, u64)>, u64);
+/// unshared bytes, each mapped byte, its equivalence, its open bytes, and
+/// its estimate.
+type Form = (
+    Stamp,
+    u64,
+    u64,
+    BTreeSet<u64>,
+    Option<(u64, u64)>,
+    u64,
+    Option<u64>,
+);
 
 /// The bounds by a second calculation, which marks single bytes and sums in
 /// 128 bits, or the least identity whose observations disagree.
@@ -125,21 +135,20 @@ fn expected(
     let mut forms: HashMap<ObjectId, Form> = HashMap::new();
     let mut disagree: BTreeSet<ObjectId> = BTreeSet::new();
     let mut unshared = 0_u128;
-    let mut estimated = 0_u128;
+    let mut estimates = 0_u32;
     let mut sums: HashMap<u64, u128> = HashMap::new();
-    let mut largest: HashMap<u64, u64> = HashMap::new();
+    let mut pieces: HashMap<u64, Vec<u128>> = HashMap::new();
     for contribution in units.values().flatten() {
         match contribution {
             Contribution::Unshared { bytes } => unshared += u128::from(*bytes),
-            Contribution::Estimated { bytes } => estimated += u128::from(*bytes),
+            Contribution::Estimated { .. } => estimates += 1,
             Contribution::Unestablished {
                 domain,
                 bytes,
-                largest: greatest,
+                largest,
             } => {
                 *sums.entry(domain.0).or_default() += u128::from(*bytes);
-                let held = largest.entry(domain.0).or_default();
-                *held = (*held).max(*greatest);
+                pieces.entry(domain.0).or_default().push((*largest).into());
             }
             Contribution::Object(observation) => {
                 let allocation = &observation.allocation;
@@ -154,6 +163,7 @@ fn expected(
                     marked,
                     allocation.equivalence.map(|held| (held.group, held.bytes)),
                     allocation.unestablished_bytes,
+                    allocation.estimated_bytes,
                 );
                 if let Some(held) = forms.get(&observation.id) {
                     if *held != form {
@@ -170,38 +180,35 @@ fn expected(
     }
     let mut marked: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     let mut groups: HashMap<(u64, u64), Vec<u64>> = HashMap::new();
-    for (_, domain, alone, bytes, equivalence, open) in forms.into_values() {
+    for (_, domain, alone, bytes, equivalence, open, estimate) in forms.into_values() {
         unshared += u128::from(alone);
+        estimates += u32::from(estimate.is_some());
         marked.entry(domain).or_default().extend(bytes);
         if let Some((group, held)) = equivalence {
             groups.entry((domain, group)).or_default().push(held);
         }
         *sums.entry(domain).or_default() += u128::from(open);
-        let greatest = largest.entry(domain).or_default();
-        *greatest = (*greatest).max(open);
+        pieces.entry(domain).or_default().push(open.into());
     }
-    let mut established: HashMap<u64, (u128, u128)> = HashMap::new();
     for (domain, bytes) in &marked {
         let count = bytes.len() as u128;
-        established.insert(*domain, (count, count));
+        *sums.entry(*domain).or_default() += count;
+        pieces.entry(*domain).or_default().push(count);
     }
     for ((domain, _), members) in &groups {
-        let greatest = *members.iter().max().unwrap();
+        let greatest = u128::from(*members.iter().max().unwrap());
         let sum: u128 = members.iter().map(|held| u128::from(*held)).sum();
-        let agree = members.iter().all(|held| *held == greatest);
-        let entry = established.entry(*domain).or_default();
-        entry.0 += u128::from(greatest);
-        entry.1 += if agree { u128::from(greatest) } else { sum };
+        let agree = members.iter().all(|held| u128::from(*held) == greatest);
+        *sums.entry(*domain).or_default() += if agree { greatest } else { sum };
+        pieces.entry(*domain).or_default().push(greatest);
     }
-    let domains: BTreeSet<u64> = established.keys().chain(sums.keys()).copied().collect();
-    let (mut lower, mut upper) = (unshared, unshared);
-    for domain in domains {
-        let (least, most) = established.get(&domain).copied().unwrap_or_default();
-        let greatest = u128::from(largest.get(&domain).copied().unwrap_or(0));
-        lower += least.max(greatest);
-        upper += most + sums.get(&domain).copied().unwrap_or(0);
-    }
-    Ok((lower, (estimated == 0).then_some(upper)))
+    let lower = unshared
+        + pieces
+            .values()
+            .map(|held| held.iter().copied().max().unwrap_or(0))
+            .sum::<u128>();
+    let upper = unshared + sums.values().sum::<u128>();
+    Ok((lower, (estimates == 0).then_some(upper)))
 }
 
 /// Compares the reference with the second calculation on the same units.
@@ -256,6 +263,7 @@ fn observed(sequence: &mut Sequence) -> Contribution {
                 bytes: 1 + form.below(3),
             }),
             unestablished_bytes: form.below(3) * form.below(4),
+            estimated_bytes: (form.below(9) == 0).then(|| form.below(3)),
         },
     })
 }
@@ -273,7 +281,7 @@ fn contributions(sequence: &mut Sequence) -> Vec<Contribution> {
                 }
             }
             2 if sequence.below(6) == 0 => Contribution::Estimated {
-                bytes: 1 + sequence.below(7),
+                bytes: sequence.below(7),
             },
             _ => observed(sequence),
         })
@@ -364,7 +372,7 @@ fn the_members_of_one_group_count_their_allocation_once() {
         (b"b", &[cloned(id(0, 2), 0, 7, whole)]),
         (b"c", &[cloned(id(0, 3), 0, 8, 1)]),
     ]);
-    assert_eq!(figures, (whole + 1, Some(whole + 1)));
+    assert_eq!(figures, (whole, Some(whole + 1)));
 }
 
 #[test]
@@ -476,6 +484,12 @@ fn the_least_identity_names_a_conflict_before_an_overflow() {
         (b"c", &[open(id(1, 1), 0, 2), open(id(0, 2), 0, 2)]),
     ]);
     assert_eq!(reference.bounds(), Err(Error::Conflict { id: id(0, 2) }));
+    let units = vec![b"b".to_vec(), b"c".to_vec()];
+    let both = [id(0, 2), id(1, 1)].map(|id| Conflict {
+        id,
+        units: units.clone(),
+    });
+    assert_eq!(reference.conflicts().unwrap(), both);
 }
 
 #[test]
@@ -485,7 +499,7 @@ fn an_estimate_leaves_a_lower_bound_and_no_upper_bound() {
     let held = Bounds {
         lower_bytes: 10,
         upper_bytes: None,
-        estimated_bytes: 4,
+        estimated_bytes: Some(4),
     };
     assert_eq!(bounds, held);
     assert_eq!(bounds.exact(), None);
@@ -589,6 +603,15 @@ fn sums_beyond_a_u64_yield_no_bounds() {
         let outcome = holding(&[(b"a", &stated)]).bounds();
         assert_eq!(outcome, Err(Error::Overflow), "{stated:?}");
     }
+    let kept = [
+        open(id(0, 1), 0, u64::MAX),
+        open(id(0, 2), 0, 1),
+        Contribution::Estimated { bytes: 1 },
+    ];
+    let bounds_kept = holding(&[(b"a", &kept)]).bounds().unwrap();
+    assert_eq!(bounds_kept.lower_bytes, u64::MAX);
+    assert_eq!(bounds_kept.upper_bytes, None);
+    assert_eq!(bounds_kept.estimated_bytes, Some(1));
     let edge = [mapped(id(0, 1), 0, &[(u64::MAX - 1, 1)])];
     assert_eq!(bounds(&[(b"a", &edge)]), (1, Some(1)));
 }
@@ -644,13 +667,14 @@ fn the_cost_of_the_bounds_on_a_large_inventory() {
     };
     for objects in sizes {
         let units = 1_000_u64;
+        let each = objects / units;
         let mut sequence = Sequence(objects);
         let started = Instant::now();
         let mut reference = Reference::new();
         for unit in 0..units {
-            let stated: Vec<Contribution> = (0..objects / units)
+            let stated: Vec<Contribution> = (0..each)
                 .map(|index| {
-                    let inode = unit * (objects / units) + index;
+                    let inode = unit * each + index;
                     let start = sequence.below(1 << 40);
                     let extents = [(start, 1 << 16), (start + GIB, 1 << 16)];
                     match index % 3 {
@@ -666,7 +690,147 @@ fn the_cost_of_the_bounds_on_a_large_inventory() {
         let started = Instant::now();
         let bounds = reference.bounds().unwrap();
         let derived = started.elapsed();
-        println!("{objects} objects, {units} units: built {built:?}, derived {derived:?}");
+        let built_objects = each * units;
+        println!("{built_objects} objects, {units} units: built {built:?}, derived {derived:?}");
         println!("{bounds:?}");
     }
+}
+
+#[test]
+fn a_group_may_lie_within_mapped_bytes_or_within_another_group() {
+    let within = [
+        mapped(id(0, 1), 0, &[(0, 100)]),
+        cloned(id(0, 2), 0, 7, 100),
+    ];
+    assert_eq!(bounds(&[(b"a", &within)]), (100, Some(200)));
+    let groups = [cloned(id(0, 1), 0, 7, 100), cloned(id(0, 2), 0, 8, 60)];
+    assert_eq!(bounds(&[(b"a", &groups)]), (100, Some(160)));
+}
+
+#[test]
+fn an_estimate_of_no_byte_still_removes_the_upper_bound() {
+    let stated = [unshared(10), Contribution::Estimated { bytes: 0 }];
+    let bounds = holding(&[(b"a", &stated)]).bounds().unwrap();
+    assert_eq!(bounds.lower_bytes, 10);
+    assert_eq!(bounds.upper_bytes, None);
+    assert_eq!(bounds.estimated_bytes, Some(0));
+    assert_eq!(bounds.exact(), None);
+}
+
+#[test]
+fn an_object_keeps_its_estimate_once_and_conflicts_on_another() {
+    let estimated = |bytes| {
+        object(
+            id(0, 4),
+            Allocation {
+                unshared_bytes: 3,
+                estimated_bytes: Some(bytes),
+                ..allocation(0)
+            },
+        )
+    };
+    let mut reference = holding(&[(b"a", &[estimated(5)]), (b"b", &[estimated(5)])]);
+    let bounds = reference.bounds().unwrap();
+    assert_eq!(bounds.lower_bytes, 3);
+    assert_eq!(bounds.upper_bytes, None);
+    assert_eq!(bounds.estimated_bytes, Some(5));
+    reference.replace(b"b", &[estimated(6)]).unwrap();
+    assert_eq!(reference.bounds(), Err(Error::Conflict { id: id(0, 4) }));
+}
+
+/// The extents that hold exactly `bytes`.
+fn runs(bytes: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut extents: Vec<(u64, u64)> = Vec::new();
+    for byte in bytes {
+        match extents.last_mut() {
+            Some((start, length)) if *start + *length == *byte => *length += 1,
+            _ => extents.push((*byte, 1)),
+        }
+    }
+    extents
+}
+
+/// A set of bytes of a domain of sixteen bytes, which holds a byte or more.
+fn some_bytes(sequence: &mut Sequence) -> BTreeSet<u64> {
+    let start = sequence.below(16);
+    let mut bytes: BTreeSet<u64> = (start..(start + 1 + sequence.below(6)).min(16)).collect();
+    bytes.insert(sequence.below(16));
+    bytes
+}
+
+#[test]
+fn the_bounds_contain_every_known_allocation_whose_places_stay_hidden() {
+    let (mut exact, mut bounded, mut lower_only) = (0_u32, 0_u32, 0_u32);
+    for seed in 0..4_000_u64 {
+        let mut sequence = Sequence(seed);
+        let whole: Vec<BTreeSet<u64>> = (0..2).map(|_| some_bytes(&mut sequence)).collect();
+        let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut stated = Vec::new();
+        let mut partial = [false, false];
+        let (mut pooled, mut largest) = (0_u64, 0_u64);
+        for inode in 0..1 + sequence.below(5) {
+            let object = id(0, inode);
+            let bytes = some_bytes(&mut sequence);
+            let count = bytes.len() as u64;
+            let group = usize::try_from(sequence.below(2)).unwrap();
+            let kind = sequence.below(7);
+            let places = match kind {
+                1 => whole[group].clone(),
+                _ => bytes.clone(),
+            };
+            // An unshared object lies in a region that no other object reaches.
+            let region = if kind == 4 { 1 + inode } else { 0 };
+            held.extend(places.iter().map(|byte| (region, *byte)));
+            match kind {
+                0 => stated.push(mapped(object, 0, &runs(&bytes))),
+                1 => stated.push(cloned(object, 0, group as u64, places.len() as u64)),
+                // One member of another size, as a stale observation leaves.
+                2 if !partial[group] && bytes.len() != whole[group].len() => {
+                    partial[group] = true;
+                    stated.push(cloned(object, 0, group as u64, count));
+                }
+                3 => {
+                    pooled += count;
+                    largest = largest.max(count);
+                }
+                4 => stated.push(alone(object, count)),
+                5 if sequence.below(4) == 0 => {
+                    let mut observed = allocation(0);
+                    observed.estimated_bytes = Some(sequence.below(20));
+                    stated.push(self::object(object, observed));
+                }
+                _ => stated.push(open(object, 0, count)),
+            }
+        }
+        if pooled > 0 {
+            stated.push(Contribution::Unestablished {
+                domain: Domain(0),
+                bytes: pooled,
+                largest,
+            });
+        }
+        let bounds = holding(&[(b"a", &stated)]).bounds().unwrap();
+        let known = held.len() as u64;
+        assert!(
+            bounds.lower_bytes <= known,
+            "seed {seed}: {bounds:?}, {known}"
+        );
+        match bounds.upper_bytes {
+            Some(upper) => {
+                assert!(known <= upper, "seed {seed}: {bounds:?}, {known}");
+                if upper == bounds.lower_bytes {
+                    exact += 1;
+                } else {
+                    bounded += 1;
+                }
+            }
+            None => lower_only += 1,
+        }
+    }
+    assert!(exact > 100, "{exact} exact results");
+    assert!(bounded > 1_000, "{bounded} bounded results");
+    assert!(
+        lower_only > 100,
+        "{lower_only} results without an upper bound"
+    );
 }

@@ -43,7 +43,7 @@ pub struct Extent {
 
 /// The provider's statement that the object references the one allocation
 /// of `group`, of which the object holds `bytes`. The statement names no
-/// place, so no size limits it.
+/// place, so the allocation may lie within any other evidence of its domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Equivalence {
     pub group: u64,
@@ -51,7 +51,7 @@ pub struct Equivalence {
 }
 
 /// What one observation states of an object's allocation. One object holds
-/// each part that applies to it.
+/// each part that applies to it, and every count is of distinct bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Allocation {
     pub domain: Domain,
@@ -61,8 +61,10 @@ pub struct Allocation {
     pub extents: Vec<Extent>,
     /// The allocation that the object holds whole with a group's members.
     pub equivalence: Option<Equivalence>,
-    /// The bytes whose sharing within the domain the provider left open.
+    /// The counted bytes whose sharing within the domain stays open.
     pub unestablished_bytes: u64,
+    /// The bytes by a method that proves no bound, where one took part.
+    pub estimated_bytes: Option<u64>,
 }
 
 /// One observation of an object. Several links may name the object, in one
@@ -81,14 +83,15 @@ pub enum Contribution {
     /// other reference shares.
     Unshared { bytes: u64 },
     /// The summed allocation of objects with one link each, whose sharing
-    /// within the domain the provider left open. The field `largest` holds the
-    /// greatest allocation among them.
+    /// within the domain the provider left open. The field `largest` holds
+    /// the greatest allocation among them.
     Unestablished {
         domain: Domain,
         bytes: u64,
         largest: u64,
     },
-    /// Bytes from a method that proves neither a lower nor an upper bound.
+    /// Bytes outside every observed object, by a method that proves neither
+    /// a lower nor an upper bound.
     Estimated { bytes: u64 },
     /// One observation of an object.
     Object(Observation),
@@ -122,7 +125,7 @@ pub enum Error {
     /// Two observations of one object disagree. The error names the least
     /// such identity.
     Conflict { id: ObjectId },
-    /// A figure of the bounds exceeds a `u64`.
+    /// A figure that the bounds report exceeds a `u64`.
     Overflow,
 }
 
@@ -139,11 +142,11 @@ impl std::error::Error for Error {}
 pub struct Bounds {
     /// The usage is at least this many bytes.
     pub lower_bytes: u64,
-    /// The usage is at most this many bytes. No estimate takes part in a
-    /// proven upper bound, so one estimated byte leaves none.
+    /// The usage is at most this many bytes. An estimate proves no upper
+    /// bound, so one estimate of any size leaves none.
     pub upper_bytes: Option<u64>,
-    /// The sum of the estimated contributions.
-    pub estimated_bytes: u64,
+    /// The sum of the estimates, or none where no estimate took part.
+    pub estimated_bytes: Option<u64>,
 }
 
 impl Bounds {
@@ -159,8 +162,8 @@ struct Evidence {
     /// Each group's bytes, one figure for each distinct object.
     groups: BTreeMap<u64, Vec<u64>>,
     /// The sum of the open bytes, or none once it exceeds a `u64`.
-    unestablished_sum: Option<u64>,
-    unestablished_largest: u64,
+    open_sum: Option<u64>,
+    open_largest: u64,
 }
 
 impl Default for Evidence {
@@ -168,18 +171,31 @@ impl Default for Evidence {
         Evidence {
             extents: Vec::new(),
             groups: BTreeMap::new(),
-            unestablished_sum: Some(0),
-            unestablished_largest: 0,
+            open_sum: Some(0),
+            open_largest: 0,
         }
     }
 }
 
 impl Evidence {
     fn leave_open(&mut self, bytes: u64, largest: u64) {
-        self.unestablished_sum = self
-            .unestablished_sum
-            .and_then(|sum| sum.checked_add(bytes));
-        self.unestablished_largest = self.unestablished_largest.max(largest);
+        self.open_sum = self.open_sum.and_then(|sum| sum.checked_add(bytes));
+        self.open_largest = self.open_largest.max(largest);
+    }
+}
+
+/// A sum of estimates that records whether any estimate took part.
+#[derive(Default)]
+struct Estimates {
+    present: bool,
+    sum: Option<u64>,
+}
+
+impl Estimates {
+    fn add(&mut self, bytes: u64) {
+        let held = if self.present { self.sum } else { Some(0) };
+        self.sum = held.and_then(|sum| sum.checked_add(bytes));
+        self.present = true;
     }
 }
 
@@ -262,13 +278,14 @@ impl Reference {
     }
 
     /// Derives the bounds from every unit's contributions. A conflict takes
-    /// precedence over an overflow.
+    /// precedence over an overflow. An upper bound that an estimate removes
+    /// overflows nothing.
     pub fn bounds(&self) -> Result<Bounds, Error> {
         if let Some(conflict) = self.conflicts()?.first() {
             return Err(Error::Conflict { id: conflict.id });
         }
         let mut unshared = Some(0_u64);
-        let mut estimated = Some(0_u64);
+        let mut estimates = Estimates::default();
         let mut domains: BTreeMap<Domain, Evidence> = BTreeMap::new();
         let mut objects: BTreeMap<ObjectId, &Allocation> = BTreeMap::new();
         for contribution in self.units.values().flatten() {
@@ -276,9 +293,7 @@ impl Reference {
                 Contribution::Unshared { bytes } => {
                     unshared = unshared.and_then(|sum| sum.checked_add(*bytes));
                 }
-                Contribution::Estimated { bytes } => {
-                    estimated = estimated.and_then(|sum| sum.checked_add(*bytes));
-                }
+                Contribution::Estimated { bytes } => estimates.add(*bytes),
                 Contribution::Unestablished {
                     domain,
                     bytes,
@@ -294,6 +309,9 @@ impl Reference {
         }
         for allocation in objects.values() {
             unshared = unshared.and_then(|sum| sum.checked_add(allocation.unshared_bytes));
+            if let Some(bytes) = allocation.estimated_bytes {
+                estimates.add(bytes);
+            }
             let evidence = domains.entry(allocation.domain).or_default();
             evidence.extents.extend(&allocation.extents);
             if let Some(equivalence) = allocation.equivalence {
@@ -311,31 +329,38 @@ impl Reference {
         for evidence in domains.into_values() {
             let (domain_lower, domain_upper) = domain_bounds(evidence)?;
             lower = lower.and_then(|sum| sum.checked_add(domain_lower));
-            upper = upper.and_then(|sum| sum.checked_add(domain_upper));
+            upper = upper.and_then(|sum| sum.checked_add(domain_upper?));
         }
-        let estimated_bytes = estimated.ok_or(Error::Overflow)?;
-        let upper = upper.ok_or(Error::Overflow)?;
+        let (upper_bytes, estimated_bytes) = if estimates.present {
+            (None, Some(estimates.sum.ok_or(Error::Overflow)?))
+        } else {
+            (Some(upper.ok_or(Error::Overflow)?), None)
+        };
         Ok(Bounds {
             lower_bytes: lower.ok_or(Error::Overflow)?,
-            upper_bytes: (estimated_bytes == 0).then_some(upper),
+            upper_bytes,
             estimated_bytes,
         })
     }
 }
 
 /// The least and the greatest allocation that one domain's evidence admits.
-/// Open bytes may lie within the established allocation or within each
-/// other, so they raise the lower bound only where one object exceeds it.
-fn domain_bounds(evidence: Evidence) -> Result<(u64, u64), Error> {
-    let mut lower = 0_u64;
+/// The upper figure is none once it exceeds a `u64`.
+fn domain_bounds(evidence: Evidence) -> Result<(u64, Option<u64>), Error> {
+    let mut mapped = 0_u64;
     for extent in union(evidence.extents)? {
-        lower = lower.checked_add(extent.length).ok_or(Error::Overflow)?;
+        // The union of extents within a `u64` of offsets fits a `u64`.
+        mapped += extent.length;
     }
-    let mut upper = lower;
+    // Evidence without a place may lie within the mapped bytes or within
+    // other such evidence, so the union holds at least the greatest piece.
+    let mut lower = mapped.max(evidence.open_largest);
+    let mut upper = evidence.open_sum.and_then(|sum| sum.checked_add(mapped));
     for bytes in evidence.groups.values() {
         let greatest = bytes.iter().copied().max().unwrap_or(0);
         let agree = bytes.iter().all(|held| *held == greatest);
-        // Members of unequal size share at least the greatest of them.
+        // Members that agree hold one allocation. Members of unequal size
+        // hold at most their sum, and their union holds the greatest.
         let most = if agree {
             Some(greatest)
         } else {
@@ -343,16 +368,10 @@ fn domain_bounds(evidence: Evidence) -> Result<(u64, u64), Error> {
                 .iter()
                 .try_fold(0_u64, |sum, held| sum.checked_add(*held))
         };
-        lower = lower.checked_add(greatest).ok_or(Error::Overflow)?;
-        upper = most
-            .and_then(|most| upper.checked_add(most))
-            .ok_or(Error::Overflow)?;
+        lower = lower.max(greatest);
+        upper = upper.and_then(|sum| sum.checked_add(most?));
     }
-    let open = evidence.unestablished_sum.ok_or(Error::Overflow)?;
-    Ok((
-        lower.max(evidence.unestablished_largest),
-        upper.checked_add(open).ok_or(Error::Overflow)?,
-    ))
+    Ok((lower, upper))
 }
 
 fn validate_key(key: &[u8]) -> Result<(), Error> {
@@ -415,10 +434,6 @@ fn end_of(domain: Domain, extent: Extent) -> Result<u64, Error> {
 /// that split the same bytes differently compare as equal.
 fn merged(observation: &Observation) -> Result<Observation, Error> {
     let mut stated = observation.clone();
-    let domain = stated.allocation.domain;
-    for extent in &stated.allocation.extents {
-        end_of(domain, *extent)?;
-    }
     stated.allocation.extents = union(stated.allocation.extents)?;
     Ok(stated)
 }

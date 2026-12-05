@@ -139,6 +139,8 @@ fn expected(
     let mut estimated = 0_u128;
     let mut sums: HashMap<u64, u128> = HashMap::new();
     let mut pieces: HashMap<u64, Vec<u128>> = HashMap::new();
+    let mut pooled: HashMap<u64, u128> = HashMap::new();
+    let mut private: HashMap<u64, u128> = HashMap::new();
     for contribution in units.values().flatten() {
         match contribution {
             Contribution::Unshared { bytes } => unshared += u128::from(*bytes),
@@ -152,7 +154,8 @@ fn expected(
                 largest,
             } => {
                 *sums.entry(domain.0).or_default() += u128::from(*bytes);
-                pieces.entry(domain.0).or_default().push((*largest).into());
+                let held = pooled.entry(domain.0).or_default();
+                *held = (*held).max(u128::from(*largest));
             }
             Contribution::Object(observation) => {
                 let allocation = &observation.allocation;
@@ -185,7 +188,7 @@ fn expected(
     let mut marked: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     let mut groups: HashMap<(u64, u64), Vec<u64>> = HashMap::new();
     for (_, domain, alone, bytes, equivalence, open, estimate) in forms.into_values() {
-        unshared += u128::from(alone);
+        *private.entry(domain).or_default() += u128::from(alone);
         estimates += u32::from(estimate.is_some());
         estimated += u128::from(estimate.unwrap_or(0));
         let whole = bytes.len() as u128
@@ -210,12 +213,22 @@ fn expected(
         *sums.entry(*domain).or_default() += if agree { greatest } else { sum };
         pieces.entry(*domain).or_default().push(greatest);
     }
-    let lower = unshared
-        + pieces
-            .values()
-            .map(|held| held.iter().copied().max().unwrap_or(0))
-            .sum::<u128>();
-    let upper = unshared + sums.values().sum::<u128>();
+    let domains: BTreeSet<u64> = pieces
+        .keys()
+        .chain(pooled.keys())
+        .chain(private.keys())
+        .copied()
+        .collect();
+    let mut lower = unshared;
+    for domain in domains {
+        let greatest = pieces
+            .get(&domain)
+            .and_then(|held| held.iter().copied().max())
+            .unwrap_or(0);
+        let identified = private.get(&domain).copied().unwrap_or(0) + greatest;
+        lower += identified.max(pooled.get(&domain).copied().unwrap_or(0));
+    }
+    let upper = unshared + private.values().sum::<u128>() + sums.values().sum::<u128>();
     Ok((
         lower,
         (estimates == 0).then_some(upper),
@@ -898,6 +911,19 @@ fn a_pooled_object_that_gains_a_link_only_loosens_the_upper_bound() {
     assert_eq!(reference.bounds().unwrap().exact(), Some(100));
     // A later unit observes the same file by its identity, through a new link.
     reference.insert(b"b", &[open(id(0, 1), 0, 100)]).unwrap();
+    let bounds = reference.bounds().unwrap();
+    assert_eq!((bounds.lower_bytes, bounds.upper_bytes), (100, Some(200)));
+}
+
+#[test]
+fn a_pooled_object_that_returns_with_private_bytes_counts_once_below() {
+    let pooled = Contribution::Unestablished {
+        domain: Domain(0),
+        bytes: 100,
+        largest: 100,
+    };
+    // The later unit proves the file private: both links name one inode.
+    let reference = holding(&[(b"a", &[pooled]), (b"b", &[alone(id(0, 1), 100)])]);
     let bounds = reference.bounds().unwrap();
     assert_eq!((bounds.lower_bytes, bounds.upper_bytes), (100, Some(200)));
 }

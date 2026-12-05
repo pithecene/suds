@@ -165,8 +165,12 @@ struct Evidence {
     groups: BTreeMap<u64, Vec<u64>>,
     /// The sum of the open bytes, or none once it exceeds a `u64`.
     open_sum: Option<u64>,
-    /// The greatest allocation that one object or one pooled object proves.
+    /// The greatest allocation that one identified object proves.
     largest_piece: u64,
+    /// The greatest object of the sums that keep no identity.
+    pooled_largest: u64,
+    /// The identified objects' unshared bytes, or none beyond a `u64`.
+    unshared: Option<u64>,
 }
 
 impl Default for Evidence {
@@ -176,14 +180,25 @@ impl Default for Evidence {
             groups: BTreeMap::new(),
             open_sum: Some(0),
             largest_piece: 0,
+            pooled_largest: 0,
+            unshared: Some(0),
         }
     }
 }
 
 impl Evidence {
-    fn leave_open(&mut self, bytes: u64, largest: u64) {
+    /// Takes a sum of objects that keep no identity.
+    fn pool(&mut self, bytes: u64, largest: u64) {
         self.open_sum = self.open_sum.and_then(|sum| sum.checked_add(bytes));
-        self.largest_piece = self.largest_piece.max(largest);
+        self.pooled_largest = self.pooled_largest.max(largest);
+    }
+
+    /// Takes one identified object's open bytes, its unshared bytes, and
+    /// the whole of its other forms.
+    fn hold(&mut self, open: u64, unshared: u64, whole: u64) {
+        self.open_sum = self.open_sum.and_then(|sum| sum.checked_add(open));
+        self.unshared = self.unshared.and_then(|sum| sum.checked_add(unshared));
+        self.largest_piece = self.largest_piece.max(whole);
     }
 }
 
@@ -301,17 +316,13 @@ impl Reference {
                     domain,
                     bytes,
                     largest,
-                } => domains
-                    .entry(*domain)
-                    .or_default()
-                    .leave_open(*bytes, *largest),
+                } => domains.entry(*domain).or_default().pool(*bytes, *largest),
                 Contribution::Object(observation) => {
                     objects.insert(observation.id, &observation.allocation);
                 }
             }
         }
         for allocation in objects.values() {
-            unshared = unshared.and_then(|sum| sum.checked_add(allocation.unshared_bytes));
             if let Some(bytes) = allocation.estimated_bytes {
                 estimates.add(bytes);
             }
@@ -333,7 +344,11 @@ impl Reference {
                 whole = whole.and_then(|sum| sum.checked_add(equivalence.bytes));
             }
             let whole = whole.ok_or(Error::Overflow)?;
-            evidence.leave_open(allocation.unestablished_bytes, whole);
+            evidence.hold(
+                allocation.unestablished_bytes,
+                allocation.unshared_bytes,
+                whole,
+            );
         }
         let mut lower = unshared;
         let mut upper = unshared;
@@ -366,7 +381,10 @@ fn domain_bounds(evidence: Evidence) -> Result<(u64, Option<u64>), Error> {
     // Evidence without a place may lie within the mapped bytes or within
     // other such evidence, so the union holds at least the greatest piece.
     let mut lower = mapped.max(evidence.largest_piece);
-    let mut upper = evidence.open_sum.and_then(|sum| sum.checked_add(mapped));
+    let mut upper = evidence
+        .open_sum
+        .and_then(|sum| sum.checked_add(mapped))
+        .and_then(|sum| sum.checked_add(evidence.unshared?));
     for bytes in evidence.groups.values() {
         let greatest = bytes.iter().copied().max().unwrap_or(0);
         let agree = bytes.iter().all(|held| *held == greatest);
@@ -382,7 +400,13 @@ fn domain_bounds(evidence: Evidence) -> Result<(u64, Option<u64>), Error> {
         lower = lower.max(greatest);
         upper = upper.and_then(|sum| sum.checked_add(most?));
     }
-    Ok((lower, upper))
+    // Unshared bytes lie apart from every other identified byte. A pooled
+    // object may be an identified one that returned, so it only competes.
+    let identified = evidence
+        .unshared
+        .and_then(|sum| sum.checked_add(lower))
+        .ok_or(Error::Overflow)?;
+    Ok((identified.max(evidence.pooled_largest), upper))
 }
 
 fn validate_key(key: &[u8]) -> Result<(), Error> {

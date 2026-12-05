@@ -123,8 +123,10 @@ resolved Suds state.
      sharing stays open thus bound the usage between 100 and 200 MiB. One
      estimate of any size, zero included, leaves the lower bound and
      removes the upper one.
-   - **Certainty from the bounds.** The usage is exact where the two bounds
-     agree. Where they differ, the reading states an interval and keeps
+   - **Certainty from the bounds.** The bounds are of the observed units.
+     Where they agree, the observed allocation is exact. That value is the
+     arena's usage under complete coverage, and under partial coverage it
+     is the arena's lower bound alone. Where they differ, the reading states an interval and keeps
      both bounds, and each bound establishes what decision 7 gives a bound
      of its direction. The lower bound holds from partial coverage, since a
      missing unit only adds allocation. The upper bound covers the arena

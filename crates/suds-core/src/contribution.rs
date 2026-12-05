@@ -545,8 +545,26 @@ mod fixtures {
 
     /// The bounds that the reference derives from one unit of `observed`.
     fn bounds(observed: &[Observation]) -> reference::Bounds {
+        bounds_of(&[observed])
+    }
+
+    /// The bounds that the reference derives from `units`, each a unit of
+    /// its own with the files that one measurement captured.
+    fn bounds_of(units: &[&[Observation]]) -> reference::Bounds {
         let mut domains: Vec<Domain> = Vec::new();
-        let contributions: Vec<Contribution> = observed
+        let mut reference = Reference::new();
+        for (index, observed) in units.iter().enumerate() {
+            let contributions = contributions(observed, &mut domains);
+            let key = format!("unit-{index}");
+            reference.insert(key.as_bytes(), &contributions).unwrap();
+        }
+        reference.bounds().unwrap()
+    }
+
+    /// The reference's form of `observed`. Each domain takes its place in
+    /// `domains` as its number.
+    fn contributions(observed: &[Observation], domains: &mut Vec<Domain>) -> Vec<Contribution> {
+        observed
             .iter()
             .map(|observation| {
                 let allocation = &observation.allocation;
@@ -586,10 +604,7 @@ mod fixtures {
                     },
                 })
             })
-            .collect();
-        let mut reference = Reference::new();
-        reference.insert(b"fixture", &contributions).unwrap();
-        reference.bounds().unwrap()
+            .collect()
     }
 
     /// Whether the filesystem proved the count of every file. A filesystem
@@ -745,6 +760,174 @@ mod fixtures {
         let bounds = bounds(&observe(root));
         assert_eq!(bounds.lower_bytes, known, "{bounds:?}");
         assert_eq!(bounds.upper_bytes, Some(known + fork), "{bounds:?}");
+    }
+
+    /// A clone changes nothing of its source. A record of the source's unit
+    /// from before the clone still states its bytes unshared, while the
+    /// clone's unit states the same bytes at a place. Decision 0008 revokes
+    /// such unshared bytes until their unit refreshes.
+    #[test]
+    fn a_clone_into_another_unit_leaves_the_first_units_record_stale() {
+        let dir = TempDir::new().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fill(&first.join("file"), 2 * MIB, 7);
+        let earlier = observe(&first);
+        if !proven(&earlier, "a clone into another unit") {
+            return;
+        }
+        if !clone(&first.join("file"), &second.join("copy")) {
+            eprintln!("skipped a clone into another unit: the filesystem clones no file");
+            return;
+        }
+        File::open(first.join("file")).unwrap().sync_all().unwrap();
+        let known = allocated(&first.join("file"));
+        let later = observe(&second);
+
+        // The stale record holds the clone's partner by no place and no
+        // group, which is the sharing that revokes it.
+        assert!(earlier[0].allocation.extents.is_empty());
+        assert_eq!(earlier[0].allocation.equivalence, None);
+        assert!(!later[0].allocation.extents.is_empty());
+        let stale = bounds_of(&[&earlier, &later]);
+        assert_eq!(
+            stale.lower_bytes,
+            2 * known,
+            "the stale record counts the bytes twice"
+        );
+
+        let refreshed = observe(&first);
+        assert_eq!(bounds_of(&[&refreshed, &later]).exact(), Some(known));
+    }
+
+    /// A new hard link changes the object's change time, so two units that
+    /// hold it from before and after the link conflict, and both refresh.
+    #[test]
+    fn a_hard_link_into_another_unit_conflicts_until_the_first_unit_refreshes() {
+        let dir = TempDir::new().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fill(&first.join("file"), MIB, 8);
+        let earlier = observe(&first);
+        if !proven(&earlier, "a hard link into another unit") {
+            return;
+        }
+        // A filesystem stamps a change with a clock of a few milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::hard_link(first.join("file"), second.join("link")).unwrap();
+        let known = allocated(&first.join("file"));
+        let later = observe(&second);
+        assert_eq!(earlier[0].id, later[0].id);
+        assert_ne!(earlier[0].changed, later[0].changed);
+
+        let mut domains = Vec::new();
+        let mut stale = Reference::new();
+        stale
+            .insert(b"first", &contributions(&earlier, &mut domains))
+            .unwrap();
+        stale
+            .insert(b"second", &contributions(&later, &mut domains))
+            .unwrap();
+        let conflicts = stale.conflicts().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].units,
+            vec![b"first".to_vec(), b"second".to_vec()]
+        );
+        assert!(stale.bounds().is_err());
+
+        let refreshed = observe(&first);
+        assert_eq!(bounds_of(&[&refreshed, &later]).exact(), Some(known));
+    }
+
+    /// The scan reads a file's metadata before it asks for the file's
+    /// evidence, and another file can take the path between the two.
+    #[test]
+    fn evidence_about_another_file_than_the_scan_read_proves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (read, found) = (dir.path().join("read"), dir.path().join("found"));
+        fill(&read, 64 * 1024, 9);
+        fill(&found, 2 * MIB, 10);
+        let meta = fs::symlink_metadata(&read).unwrap();
+
+        let allocation = crate::clones::allocation(&found, &meta);
+        assert_eq!(allocation.unshared_bytes, 0);
+        assert!(allocation.extents.is_empty());
+        assert_eq!(allocation.equivalence, None);
+        // Linux proves no count without the file's map, and APFS proved the
+        // count that the scan read.
+        let open = allocation
+            .estimated_bytes
+            .unwrap_or(allocation.unestablished_bytes);
+        assert_eq!(open, allocated(&read));
+    }
+
+    /// Btrfs reports a compressed file's size before compression as its
+    /// blocks, so the file's count is unproven and the unit has no upper
+    /// bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_compressed_file_is_an_estimate_and_leaves_no_upper_bound() {
+        use rustix::fs::{IFlags, ioctl_setflags};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let path = root.join("compressed");
+        let mut file = File::create(&path).unwrap();
+        if ioctl_setflags(&file, IFlags::COMPRESSED).is_err() {
+            eprintln!("skipped a compressed file: the filesystem compresses no file");
+            return;
+        }
+        file.write_all(&vec![b'a'; MIB]).unwrap();
+        file.sync_all().unwrap();
+
+        let observed = observe(root);
+        let Some(estimated) = observed[0].allocation.estimated_bytes else {
+            eprintln!("skipped a compressed file: the filesystem compressed nothing");
+            return;
+        };
+        assert_eq!(estimated, allocated(&path));
+        let bounds = bounds(&observed);
+        assert_eq!(bounds.upper_bytes, None);
+        assert_eq!(bounds.estimated_bytes, Some(estimated));
+    }
+
+    /// Two subvolumes of one Btrfs number their objects apart and share
+    /// their blocks, so a clone across them counts once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_subvolumes_share_a_domain_and_no_namespace() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let subvolume = root.join("subvolume");
+        let tool = ["/usr/sbin/btrfs", "/sbin/btrfs", "/usr/bin/btrfs"]
+            .into_iter()
+            .find(|tool| Path::new(tool).exists());
+        let created = tool.is_some_and(|tool| {
+            std::process::Command::new(tool)
+                .args(["subvolume", "create"])
+                .arg(&subvolume)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        });
+        if !created {
+            eprintln!("skipped two subvolumes: no Btrfs subvolume could be created");
+            return;
+        }
+        fill(&root.join("source"), 2 * MIB, 11);
+        assert!(clone(&root.join("source"), &subvolume.join("clone")));
+        File::open(root.join("source")).unwrap().sync_all().unwrap();
+        let known = allocated(&root.join("source"));
+
+        // The scan stays on one device, so each subvolume is a measurement
+        // of its own.
+        let (outer, inner) = (observe(root), observe(&subvolume));
+        assert_eq!((outer.len(), inner.len()), (1, 1));
+        assert_ne!(outer[0].id.namespace, inner[0].id.namespace);
+        assert_eq!(outer[0].allocation.domain, inner[0].allocation.domain);
+        assert_eq!(bounds_of(&[&outer, &inner]).exact(), Some(known));
     }
 
     /// Prints the evidence and the bounds of the tree that the variable

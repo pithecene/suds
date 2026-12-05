@@ -604,4 +604,37 @@ mod fixtures {
         }
         assert_eq!(bounds(&observed).exact(), Some(known));
     }
+
+    /// Prints the evidence and the bounds of the tree that the variable
+    /// `SUDS_SURVEY_ROOT` names, with the time of its capture. Run it in the
+    /// release profile with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, which asserts nothing"]
+    fn the_evidence_of_a_real_tree() {
+        let Some(root) = std::env::var_os("SUDS_SURVEY_ROOT") else {
+            eprintln!("skipped: SUDS_SURVEY_ROOT names no tree");
+            return;
+        };
+        let root = Path::new(&root);
+        let started = std::time::Instant::now();
+        let observed = observe(root);
+        let captured = started.elapsed();
+        // A live tree changes under the scan, so the measurement keeps the
+        // first observation of each object.
+        let mut seen = std::collections::HashSet::new();
+        let first: Vec<Observation> = observed
+            .iter()
+            .filter(|observation| seen.insert(observation.id))
+            .cloned()
+            .collect();
+        let started = std::time::Instant::now();
+        let bounds = bounds(&first);
+        let derived = started.elapsed();
+        let survey = crate::scan::survey_allocation(root).unwrap();
+        println!("root: {}", root.display());
+        println!("links: {}, objects: {}", observed.len(), first.len());
+        println!("capture: {captured:?}, bounds: {derived:?}");
+        println!("{survey:#?}");
+        println!("{bounds:#?}");
+    }
 }

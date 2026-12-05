@@ -3,25 +3,46 @@
 //! exhaustively, permute the operations, and compare seeded random
 //! operations with a reference that counts single bytes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use suds_core::accounting::{Aggregate, Contribution, Error, Model, ObjectId};
+use suds_core::accounting::{
+    Aggregate, Allocation, AllocationRange, Contribution, Error, Model, ObjectId,
+};
 
 /// The units that a test applies beside the model, by their keys.
 type Units = BTreeMap<String, Vec<Contribution>>;
 
-fn range(space: u64, start: u64, length: u64) -> Contribution {
-    Contribution::Range {
-        space,
-        start,
-        length,
+fn id(filesystem: u64, inode: u64) -> ObjectId {
+    ObjectId { filesystem, inode }
+}
+
+/// An object that holds ranges, each as its space, start, and length.
+fn mapped(filesystem: u64, inode: u64, ranges: &[(u64, u64, u64)]) -> Contribution {
+    let ranges = ranges
+        .iter()
+        .map(|(space, start, length)| AllocationRange {
+            space: *space,
+            start: *start,
+            length: *length,
+        })
+        .collect();
+    Contribution::Object {
+        id: id(filesystem, inode),
+        allocation: Allocation::Ranges(ranges),
     }
 }
 
-fn object(filesystem: u64, inode: u64, bytes: u64) -> Contribution {
+fn whole(filesystem: u64, inode: u64, bytes: u64) -> Contribution {
     Contribution::Object {
-        id: ObjectId { filesystem, inode },
-        bytes,
+        id: id(filesystem, inode),
+        allocation: Allocation::Whole { bytes },
+    }
+}
+
+fn unshared_unknown(filesystem: u64, inode: u64, bytes: u64) -> Contribution {
+    Contribution::Object {
+        id: id(filesystem, inode),
+        allocation: Allocation::Unknown { bytes },
     }
 }
 
@@ -33,35 +54,56 @@ fn unknown(bytes: u64) -> Contribution {
     Contribution::Unknown { bytes }
 }
 
+fn figures(exclusive: u64, object: u64, range: u64, unknown: u64) -> Aggregate {
+    Aggregate {
+        exclusive_bytes: exclusive,
+        object_bytes: object,
+        range_bytes: range,
+        unknown_bytes: unknown,
+    }
+}
+
+/// What the reference keeps of one observation of an object: its whole
+/// size, its size of unknown sharing, or every byte of its ranges.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    Whole(u64),
+    Unknown(u64),
+    Bytes(BTreeSet<(u64, u64)>),
+}
+
 /// The aggregate by a second method, which shares no step with the model.
 /// The method marks every byte of every range in a set and sums in 128
 /// bits, so it serves small coordinates alone.
 fn reference(units: &Units) -> Result<Aggregate, Error> {
     let mut exclusive_bytes = 0_u128;
     let mut unknown_bytes = 0_u128;
-    let mut sizes: HashMap<ObjectId, HashSet<u64>> = HashMap::new();
-    let mut covered: HashSet<(u64, u64)> = HashSet::new();
+    let mut forms: HashMap<ObjectId, BTreeSet<Form>> = HashMap::new();
     for contributions in units.values() {
         for contribution in contributions {
-            match *contribution {
-                Contribution::Exclusive { bytes } => exclusive_bytes += u128::from(bytes),
-                Contribution::Unknown { bytes } => unknown_bytes += u128::from(bytes),
-                Contribution::Object { id, bytes } => {
-                    sizes.entry(id).or_default().insert(bytes);
-                }
-                Contribution::Range {
-                    space,
-                    start,
-                    length,
-                } => {
-                    for offset in 0..length {
-                        covered.insert((space, start + offset));
-                    }
+            match contribution {
+                Contribution::Exclusive { bytes } => exclusive_bytes += u128::from(*bytes),
+                Contribution::Unknown { bytes } => unknown_bytes += u128::from(*bytes),
+                Contribution::Object { id, allocation } => {
+                    let form = match allocation {
+                        Allocation::Whole { bytes } => Form::Whole(*bytes),
+                        Allocation::Unknown { bytes } => Form::Unknown(*bytes),
+                        Allocation::Ranges(ranges) => {
+                            let mut bytes = BTreeSet::new();
+                            for range in ranges {
+                                for offset in 0..range.length {
+                                    bytes.insert((range.space, range.start + offset));
+                                }
+                            }
+                            Form::Bytes(bytes)
+                        }
+                    };
+                    forms.entry(*id).or_default().insert(form);
                 }
             }
         }
     }
-    let conflict = sizes
+    let conflict = forms
         .iter()
         .filter(|(_, seen)| seen.len() > 1)
         .map(|(id, _)| *id)
@@ -69,11 +111,15 @@ fn reference(units: &Units) -> Result<Aggregate, Error> {
     if let Some(id) = conflict {
         return Err(Error::ConflictingObject { id });
     }
-    let object_bytes: u128 = sizes
-        .values()
-        .flat_map(|seen| seen.iter())
-        .map(|bytes| u128::from(*bytes))
-        .sum();
+    let mut object_bytes = 0_u128;
+    let mut covered: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for form in forms.values().flatten() {
+        match form {
+            Form::Whole(bytes) => object_bytes += u128::from(*bytes),
+            Form::Unknown(bytes) => unknown_bytes += u128::from(*bytes),
+            Form::Bytes(bytes) => covered.extend(bytes),
+        }
+    }
     let narrow = |bytes: u128| u64::try_from(bytes).map_err(|_| Error::Overflow);
     Ok(Aggregate {
         exclusive_bytes: narrow(exclusive_bytes)?,
@@ -145,21 +191,34 @@ impl Sequence {
         self.next() % bound
     }
 
-    /// A contribution of small coordinates. One object in four takes a
-    /// second size, so some states hold a conflict.
+    /// An observation of one of twelve objects. An object's inode fixes
+    /// the kind of its allocation, and the ranges of two inodes of one
+    /// filesystem overlap. One observation in six deviates, so some states
+    /// hold a conflict. An object's ranges arrive whole or split in two.
+    fn object(&mut self) -> Contribution {
+        let filesystem = self.below(2);
+        let inode = self.below(6);
+        let deviation = u64::from(self.below(6) == 0);
+        match inode % 3 {
+            0 => whole(filesystem, inode, 8 * (inode + 1) + deviation),
+            1 => unshared_unknown(filesystem, inode, 8 * (inode + 1) + deviation),
+            _ => {
+                let start = inode + deviation;
+                if self.below(2) == 0 {
+                    mapped(filesystem, inode, &[(filesystem, start, 8)])
+                } else {
+                    let split = [(filesystem, start + 3, 5), (filesystem, start, 3)];
+                    mapped(filesystem, inode, &split)
+                }
+            }
+        }
+    }
+
     fn contribution(&mut self) -> Contribution {
         match self.below(4) {
             0 => exclusive(self.below(64)),
             1 => unknown(self.below(64)),
-            2 => {
-                let inode = self.below(6);
-                let odd_size = u64::from(self.below(4) == 0);
-                object(self.below(2), inode, 8 * (inode + 1) + odd_size)
-            }
-            _ => {
-                let start = self.below(24);
-                range(self.below(2), start, 1 + self.below(24 - start))
-            }
+            _ => self.object(),
         }
     }
 
@@ -178,29 +237,33 @@ fn every_triple_of_small_ranges_counts_its_union() {
             for third in &all {
                 let ranges = [*first, *second, *third];
                 let masks = ranges.map(mask);
-                let mut apart = Model::new();
-                for (index, (start, length)) in ranges.iter().enumerate() {
-                    let key = format!("unit-{index}");
-                    apart.insert(&key, &[range(1, *start, *length)]).unwrap();
-                }
-                let union = masks[0] | masks[1] | masks[2];
-                assert_eq!(
-                    apart.aggregate().unwrap().range_bytes,
-                    u64::from(union.count_ones()),
-                    "{ranges:?} in three units"
-                );
-
-                let together: Vec<Contribution> = ranges
+                let union = u64::from((masks[0] | masks[1] | masks[2]).count_ones());
+                let objects: Vec<Contribution> = ranges
                     .iter()
-                    .map(|(start, length)| range(1, *start, *length))
+                    .zip(0_u64..)
+                    .map(|((start, length), inode)| mapped(1, inode, &[(1, *start, *length)]))
                     .collect();
-                let mut one = Model::new();
-                one.insert("unit", &together).unwrap();
-                assert_eq!(
-                    one.aggregate().unwrap().range_bytes,
-                    u64::from(union.count_ones()),
-                    "{ranges:?} in one unit"
-                );
+
+                let mut apart = Model::new();
+                for (index, contribution) in objects.iter().enumerate() {
+                    let key = format!("unit-{index}");
+                    apart
+                        .insert(&key, std::slice::from_ref(contribution))
+                        .unwrap();
+                }
+                let counted = apart.aggregate().unwrap().range_bytes;
+                assert_eq!(counted, union, "{ranges:?} in three units");
+
+                let mut together = Model::new();
+                together.insert("unit", &objects).unwrap();
+                let counted = together.aggregate().unwrap().range_bytes;
+                assert_eq!(counted, union, "{ranges:?} in one unit");
+
+                let triple = ranges.map(|(start, length)| (1, start, length));
+                let mut single = Model::new();
+                single.insert("unit", &[mapped(1, 0, &triple)]).unwrap();
+                let counted = single.aggregate().unwrap().range_bytes;
+                assert_eq!(counted, union, "{ranges:?} in one object");
 
                 for removed in 0..3 {
                     let mut rest = apart.clone();
@@ -225,8 +288,10 @@ fn ranges_of_two_spaces_never_merge() {
     for first in &all {
         for second in &all {
             let mut model = Model::new();
-            model.insert("a", &[range(1, first.0, first.1)]).unwrap();
-            model.insert("b", &[range(2, second.0, second.1)]).unwrap();
+            let in_one = mapped(1, 1, &[(1, first.0, first.1)]);
+            let in_two = mapped(2, 1, &[(2, second.0, second.1)]);
+            model.insert("a", &[in_one]).unwrap();
+            model.insert("b", &[in_two]).unwrap();
             assert_eq!(
                 model.aggregate().unwrap().range_bytes,
                 first.1 + second.1,
@@ -236,23 +301,41 @@ fn ranges_of_two_spaces_never_merge() {
     }
 }
 
-/// Five units that share an object, share ranges, and hold bytes of their
+/// Five units that share objects, share ranges, and hold bytes of their
 /// own.
 fn mixed_units() -> Vec<(String, Vec<Contribution>)> {
+    let clone = mapped(1, 20, &[(1, 0, 16)]);
     vec![
         (
             "checkout-a".to_owned(),
-            vec![exclusive(100), object(1, 7, 40), range(1, 0, 16)],
+            vec![exclusive(100), whole(1, 7, 40), clone.clone()],
         ),
         (
             "checkout-b".to_owned(),
-            vec![exclusive(30), object(1, 7, 40), range(1, 8, 16)],
+            vec![
+                exclusive(30),
+                whole(1, 7, 40),
+                mapped(1, 21, &[(1, 8, 16)]),
+                unshared_unknown(1, 30, 12),
+            ],
         ),
         (
             "store".to_owned(),
-            vec![object(1, 9, 5), object(2, 7, 11), range(2, 0, 4)],
+            vec![
+                whole(1, 9, 5),
+                whole(2, 7, 11),
+                mapped(2, 1, &[(2, 0, 4)]),
+                clone,
+            ],
         ),
-        ("machine".to_owned(), vec![unknown(64), range(1, 30, 2)]),
+        (
+            "machine".to_owned(),
+            vec![
+                unknown(64),
+                unshared_unknown(1, 30, 12),
+                mapped(1, 22, &[(1, 30, 2)]),
+            ],
+        ),
         ("empty".to_owned(), Vec::new()),
     ]
 }
@@ -260,12 +343,7 @@ fn mixed_units() -> Vec<(String, Vec<Contribution>)> {
 #[test]
 fn every_order_of_insertion_gives_one_aggregate() {
     let units = mixed_units();
-    let expected = Aggregate {
-        exclusive_bytes: 130,
-        object_bytes: 56,
-        range_bytes: 30,
-        unknown_bytes: 64,
-    };
+    let expected = figures(130, 56, 30, 76);
     let sorted: Units = units.iter().cloned().collect();
     assert_eq!(reference(&sorted), Ok(expected));
     for order in orders(units.len()) {
@@ -283,7 +361,11 @@ fn every_order_of_insertion_gives_one_aggregate() {
 #[test]
 fn every_order_of_replacement_and_removal_gives_one_aggregate() {
     let units = mixed_units();
-    let stale = [exclusive(999), object(1, 7, 40), range(1, 0, 64)];
+    let stale = [
+        exclusive(999),
+        whole(1, 7, 40),
+        mapped(1, 99, &[(1, 0, 64)]),
+    ];
     let mut expected_units: Units = units.iter().cloned().collect();
     expected_units.remove("store");
     let expected = reference(&expected_units).unwrap();
@@ -322,7 +404,7 @@ fn an_insertion_and_its_removal_restore_the_model() {
     let units: Units = mixed_units().into_iter().collect();
     let mut model = model_of(&units);
     let before = model.clone();
-    let added = [exclusive(5), object(1, 7, 40), range(1, 4, 40)];
+    let added = [exclusive(5), whole(1, 7, 40), mapped(1, 50, &[(1, 4, 40)])];
     model.insert("added", &added).unwrap();
     assert_ne!(model.aggregate(), before.aggregate());
     model.remove("added").unwrap();
@@ -335,17 +417,16 @@ fn an_insertion_and_its_removal_restore_the_model() {
 
 #[test]
 fn a_shared_contribution_leaves_with_its_last_reference() {
-    let clone = [object(1, 7, 40), range(1, 0, 16)];
+    let links = [
+        whole(1, 7, 40),
+        mapped(1, 8, &[(1, 0, 16)]),
+        unshared_unknown(1, 9, 4096),
+    ];
+    let shared = figures(0, 40, 16, 4096);
     for first_removed in ["first", "last"] {
         let mut model = Model::new();
-        model.insert("first", &clone).unwrap();
-        model.insert("last", &clone).unwrap();
-        let shared = Aggregate {
-            exclusive_bytes: 0,
-            object_bytes: 40,
-            range_bytes: 16,
-            unknown_bytes: 0,
-        };
+        model.insert("first", &links).unwrap();
+        model.insert("last", &links).unwrap();
         assert_eq!(model.aggregate(), Ok(shared));
 
         model.remove(first_removed).unwrap();
@@ -357,24 +438,22 @@ fn a_shared_contribution_leaves_with_its_last_reference() {
             "first"
         };
         model.remove(other).unwrap();
-        let nothing = Aggregate {
-            exclusive_bytes: 0,
-            object_bytes: 0,
-            range_bytes: 0,
-            unknown_bytes: 0,
-        };
-        assert_eq!(model.aggregate(), Ok(nothing));
+        assert_eq!(model.aggregate(), Ok(figures(0, 0, 0, 0)));
     }
 }
 
 #[test]
 fn a_clone_that_diverges_keeps_the_bytes_that_stay_shared() {
     let mut model = Model::new();
-    model.insert("source", &[range(1, 0, 16)]).unwrap();
-    model.insert("clone", &[range(1, 0, 16)]).unwrap();
+    model
+        .insert("source", &[mapped(1, 1, &[(1, 0, 16)])])
+        .unwrap();
+    model
+        .insert("clone", &[mapped(1, 2, &[(1, 0, 16)])])
+        .unwrap();
     assert_eq!(model.aggregate().unwrap().range_bytes, 16);
 
-    let diverged = [range(1, 0, 8), range(1, 100, 8)];
+    let diverged = [mapped(1, 2, &[(1, 0, 8), (1, 100, 8)])];
     model.replace("clone", &diverged).unwrap();
     assert_eq!(model.aggregate().unwrap().range_bytes, 24);
 
@@ -386,73 +465,122 @@ fn a_clone_that_diverges_keeps_the_bytes_that_stay_shared() {
 fn unknown_bytes_stay_apart_from_every_other_figure() {
     let mut model = Model::new();
     model.insert("a", &[exclusive(10), unknown(7)]).unwrap();
-    model.insert("b", &[unknown(5)]).unwrap();
+    model
+        .insert("b", &[unknown(5), unshared_unknown(1, 3, 100)])
+        .unwrap();
     let aggregate = model.aggregate().unwrap();
-    assert_eq!(aggregate.exclusive_bytes, 10);
-    assert_eq!(aggregate.unknown_bytes, 12);
+    assert_eq!(aggregate, figures(10, 0, 0, 112));
     assert_eq!(aggregate.established_bytes(), Ok(10));
 }
 
 #[test]
 fn an_object_counts_once_within_a_unit_and_across_units() {
     let mut model = Model::new();
-    let twice = [object(1, 7, 40), object(1, 7, 40)];
+    let twice = [whole(1, 7, 40), whole(1, 7, 40)];
     model.insert("a", &twice).unwrap();
-    model.insert("b", &[object(1, 7, 40)]).unwrap();
-    model.insert("c", &[object(2, 7, 40)]).unwrap();
+    model.insert("b", &[whole(1, 7, 40)]).unwrap();
+    model.insert("c", &[whole(2, 7, 40)]).unwrap();
     assert_eq!(model.aggregate().unwrap().object_bytes, 80);
 }
 
 #[test]
-fn two_sizes_of_one_object_yield_no_aggregate() {
+fn an_object_of_unknown_sharing_counts_once_for_its_links() {
     let mut model = Model::new();
-    model.insert("a", &[object(1, 9, 40)]).unwrap();
-    model.insert("b", &[object(1, 9, 41)]).unwrap();
-    model.insert("c", &[object(1, 3, 1)]).unwrap();
-    model.insert("d", &[object(1, 3, 2)]).unwrap();
-    let least = ObjectId {
-        filesystem: 1,
-        inode: 3,
-    };
+    model.insert("a", &[unshared_unknown(1, 7, 4096)]).unwrap();
+    model.insert("b", &[unshared_unknown(1, 7, 4096)]).unwrap();
+    assert_eq!(model.aggregate(), Ok(figures(0, 0, 0, 4096)));
+    for removed in ["a", "b"] {
+        let mut rest = model.clone();
+        rest.remove(removed).unwrap();
+        assert_eq!(rest.aggregate(), Ok(figures(0, 0, 0, 4096)), "{removed}");
+    }
+}
+
+#[test]
+fn two_splits_of_the_same_bytes_agree() {
+    let mut model = Model::new();
+    model
+        .insert("a", &[mapped(1, 7, &[(1, 8, 8), (1, 0, 8)])])
+        .unwrap();
+    model.insert("b", &[mapped(1, 7, &[(1, 0, 16)])]).unwrap();
+    model
+        .insert("c", &[mapped(1, 7, &[(1, 0, 12), (1, 4, 12)])])
+        .unwrap();
+    assert_eq!(model.aggregate().unwrap().range_bytes, 16);
+}
+
+#[test]
+fn a_stale_observation_of_a_rewritten_object_yields_no_aggregate() {
+    let mut model = Model::new();
+    model
+        .insert("stale", &[mapped(1, 7, &[(1, 0, 4096)])])
+        .unwrap();
+    model
+        .insert("fresh", &[mapped(1, 7, &[(1, 4096, 4096)])])
+        .unwrap();
     assert_eq!(
         model.aggregate(),
-        Err(Error::ConflictingObject { id: least })
+        Err(Error::ConflictingObject { id: id(1, 7) })
     );
 
-    model.replace("d", &[object(1, 3, 1)]).unwrap();
-    let other = ObjectId {
-        filesystem: 1,
-        inode: 9,
-    };
+    model
+        .replace("stale", &[mapped(1, 7, &[(1, 4096, 4096)])])
+        .unwrap();
+    assert_eq!(model.aggregate().unwrap().range_bytes, 4096);
+}
+
+#[test]
+fn two_allocations_of_one_object_yield_no_aggregate() {
+    let mut model = Model::new();
+    model.insert("a", &[whole(1, 9, 40)]).unwrap();
+    model.insert("b", &[whole(1, 9, 41)]).unwrap();
+    model.insert("c", &[whole(1, 3, 1)]).unwrap();
+    model.insert("d", &[unshared_unknown(1, 3, 1)]).unwrap();
     assert_eq!(
         model.aggregate(),
-        Err(Error::ConflictingObject { id: other })
+        Err(Error::ConflictingObject { id: id(1, 3) })
     );
 
-    model.replace("a", &[object(1, 9, 41)]).unwrap();
+    model.replace("d", &[whole(1, 3, 1)]).unwrap();
+    assert_eq!(
+        model.aggregate(),
+        Err(Error::ConflictingObject { id: id(1, 9) })
+    );
+
+    model.replace("a", &[whole(1, 9, 41)]).unwrap();
     assert_eq!(model.aggregate().unwrap().object_bytes, 42);
+
+    model.replace("c", &[mapped(1, 3, &[(1, 0, 1)])]).unwrap();
+    assert_eq!(
+        model.aggregate(),
+        Err(Error::ConflictingObject { id: id(1, 3) })
+    );
 }
 
 #[test]
 fn a_conflict_takes_precedence_over_an_overflow() {
     let mut model = Model::new();
-    let both = [exclusive(u64::MAX), object(1, 3, 1)];
+    let both = [exclusive(u64::MAX), whole(1, 3, 1)];
     model.insert("a", &both).unwrap();
-    model.insert("b", &[exclusive(1), object(1, 3, 2)]).unwrap();
-    let id = ObjectId {
-        filesystem: 1,
-        inode: 3,
-    };
-    assert_eq!(model.aggregate(), Err(Error::ConflictingObject { id }));
+    model.insert("b", &[exclusive(1), whole(1, 3, 2)]).unwrap();
+    assert_eq!(
+        model.aggregate(),
+        Err(Error::ConflictingObject { id: id(1, 3) })
+    );
 }
 
 #[test]
 fn a_sum_beyond_a_u64_yields_no_aggregate() {
-    let cases: [[Contribution; 2]; 4] = [
+    let cases: [[Contribution; 2]; 6] = [
         [exclusive(u64::MAX), exclusive(1)],
         [unknown(u64::MAX), unknown(1)],
-        [object(1, 1, u64::MAX), object(1, 2, 1)],
-        [range(1, 0, u64::MAX), range(2, 0, 1)],
+        [whole(1, 1, u64::MAX), whole(1, 2, 1)],
+        [unshared_unknown(1, 1, u64::MAX), unshared_unknown(1, 2, 1)],
+        [unshared_unknown(1, 1, u64::MAX), unknown(1)],
+        [
+            mapped(1, 1, &[(1, 0, u64::MAX)]),
+            mapped(2, 1, &[(2, 0, 1)]),
+        ],
     ];
     for case in cases {
         let mut model = Model::new();
@@ -468,7 +596,7 @@ fn a_sum_beyond_a_u64_yields_no_aggregate() {
 #[test]
 fn the_established_bytes_refuse_a_sum_beyond_a_u64() {
     let mut model = Model::new();
-    let large = [exclusive(u64::MAX), object(1, 1, 1), unknown(u64::MAX)];
+    let large = [exclusive(u64::MAX), whole(1, 1, 1), unknown(u64::MAX)];
     model.insert("a", &large).unwrap();
     let aggregate = model.aggregate().unwrap();
     assert_eq!(aggregate.established_bytes(), Err(Error::Overflow));
@@ -477,9 +605,13 @@ fn the_established_bytes_refuse_a_sum_beyond_a_u64() {
 #[test]
 fn the_last_bytes_of_a_space_count() {
     let mut model = Model::new();
-    model.insert("a", &[range(1, u64::MAX - 4, 4)]).unwrap();
-    model.insert("b", &[range(1, u64::MAX - 6, 4)]).unwrap();
-    model.insert("c", &[range(1, 0, 1)]).unwrap();
+    model
+        .insert("a", &[mapped(1, 1, &[(1, u64::MAX - 4, 4)])])
+        .unwrap();
+    model
+        .insert("b", &[mapped(1, 2, &[(1, u64::MAX - 6, 4)])])
+        .unwrap();
+    model.insert("c", &[mapped(1, 3, &[(1, 0, 1)])]).unwrap();
     assert_eq!(model.aggregate().unwrap().range_bytes, 7);
 }
 
@@ -492,17 +624,17 @@ fn a_malformed_operation_changes_nothing() {
 
     assert_eq!(model.insert("", &good), Err(Error::EmptyKey));
     assert_eq!(model.replace("", &good), Err(Error::EmptyKey));
+    assert_eq!(model.remove(""), Err(Error::EmptyKey));
     assert_eq!(model.insert("store", &good), Err(Error::DuplicateUnit));
     assert_eq!(model.replace("absent", &good), Err(Error::MissingUnit));
     assert_eq!(model.remove("absent"), Err(Error::MissingUnit));
-    assert_eq!(model.remove(""), Err(Error::MissingUnit));
 
-    let empty = [exclusive(1), range(3, 9, 0)];
+    let empty = [exclusive(1), mapped(1, 1, &[(3, 0, 4), (3, 9, 0)])];
     let refused = Error::EmptyRange { space: 3, start: 9 };
     assert_eq!(model.insert("new", &empty), Err(refused));
     assert_eq!(model.replace("store", &empty), Err(refused));
 
-    let beyond = [range(3, u64::MAX, 1)];
+    let beyond = [mapped(1, 1, &[(3, u64::MAX, 1)])];
     let refused = Error::RangeOverflow {
         space: 3,
         start: u64::MAX,
@@ -510,7 +642,7 @@ fn a_malformed_operation_changes_nothing() {
     };
     assert_eq!(model.insert("new", &beyond), Err(refused));
     assert_eq!(model.replace("store", &beyond), Err(refused));
-    let beyond = [range(3, 2, u64::MAX)];
+    let beyond = [mapped(1, 1, &[(3, 2, u64::MAX)])];
     assert!(model.insert("new", &beyond).is_err());
 
     assert_eq!(model, before);
@@ -527,6 +659,8 @@ fn a_unit_without_contributions_differs_from_an_absent_unit() {
     assert_eq!(model.insert("empty", &[]), Err(Error::DuplicateUnit));
     model.replace("empty", &[exclusive(3)]).unwrap();
     assert_eq!(model.aggregate().unwrap().exclusive_bytes, 3);
+    model.replace("empty", &[mapped(1, 1, &[])]).unwrap();
+    assert_eq!(model.aggregate(), Ok(figures(0, 0, 0, 0)));
 }
 
 #[test]
@@ -582,5 +716,5 @@ fn seeded_random_operations_match_the_reference() {
         }
     }
     assert!(conflicts > 500, "{conflicts} states held a conflict");
-    assert!(aggregates > 1_000, "{aggregates} states held an aggregate");
+    assert!(aggregates > 500, "{aggregates} states held an aggregate");
 }

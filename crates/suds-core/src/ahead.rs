@@ -679,7 +679,7 @@ impl Ahead {
                     false,
                     self.device,
                     self.check_file_mounts,
-                    self.capture,
+                    self.capture.then_some(self.tracker.as_ref()),
                 ),
             };
             let enters = probed

@@ -477,7 +477,8 @@ mod tests {
 
         for entry in entries {
             let path = root.join(&entry.name);
-            let reference = probe_with(&path, false, device, false, true).unwrap();
+            let reference =
+                probe_with(&path, false, device, false, Some(tracker.as_ref())).unwrap();
             assert_eq!(
                 entry.kind,
                 Some(reference.kind),

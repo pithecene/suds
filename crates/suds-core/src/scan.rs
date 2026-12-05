@@ -817,7 +817,7 @@ impl Walker {
             chosen,
             self.device,
             self.check_file_mounts,
-            self.capture,
+            self.capture.then_some(self.tracker.as_ref()),
         );
         match probed {
             Ok(probed) => Some(probed),
@@ -940,8 +940,11 @@ impl Walker {
         {
             return placed.clone();
         }
-        let placed = clones::placed(path, meta.dev, meta.ino, meta.allocated_bytes)
-            .unwrap_or_else(|| captured.clone());
+        let tracker = self.tracker.as_ref();
+        let placed = clones::placed(path, meta.dev, meta.ino, meta.allocated_bytes, &|| {
+            tracker.is_stopped()
+        })
+        .unwrap_or_else(|| captured.clone());
         if meta.nlink > 1 {
             self.placed.insert(id, placed.clone());
         }
@@ -1009,13 +1012,14 @@ impl Walker {
 /// whether a mount point stands there. A failed check of the mount point
 /// leaves the entry unmeasured and the root partial, because the scan cannot
 /// rule out a mount boundary. With `capture`, the probe also reads the
-/// allocation evidence of a regular file, which costs further calls.
+/// allocation evidence of a regular file, which costs further calls. Those
+/// calls end once the budget that `capture` names stops the work.
 pub(crate) fn probe_with(
     path: &Path,
     chosen: bool,
     device: u64,
     check_file_mounts: bool,
-    capture: bool,
+    capture: Option<&BudgetTracker>,
 ) -> io::Result<Probed> {
     crate::bench::record_entry_probe();
     let meta = fs::symlink_metadata(path)?;
@@ -1029,10 +1033,12 @@ pub(crate) fn probe_with(
     } else {
         Ok(Vec::new())
     };
-    let captured = (capture && kind == EntryKind::File && !mount).then(|| Captured {
-        changed: Stamp::from_parts(meta.ctime(), meta.ctime_nsec()),
-        allocation: clones::allocation(path, &meta),
-    });
+    let captured = capture
+        .filter(|_| kind == EntryKind::File && !mount)
+        .map(|tracker| Captured {
+            changed: Stamp::from_parts(meta.ctime(), meta.ctime_nsec()),
+            allocation: clones::allocation(path, &meta, &|| tracker.is_stopped()),
+        });
     Ok(Probed {
         meta: EntryMeta::from_metadata(&meta),
         captured,

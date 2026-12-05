@@ -852,7 +852,7 @@ mod fixtures {
         fill(&found, 2 * MIB, 10);
         let meta = fs::symlink_metadata(&read).unwrap();
 
-        let allocation = crate::clones::allocation(&found, &meta);
+        let allocation = crate::clones::allocation(&found, &meta, &|| false);
         assert_eq!(allocation.unshared_bytes, 0);
         assert!(allocation.extents.is_empty());
         assert_eq!(allocation.equivalence, None);
@@ -862,6 +862,34 @@ mod fixtures {
             .estimated_bytes
             .unwrap_or(allocation.unestablished_bytes);
         assert_eq!(open, allocated(&read));
+    }
+
+    /// The requests for a file's map and for its places end once the
+    /// scan's budget stops the work, and they then state no place.
+    #[test]
+    fn a_stopped_budget_ends_the_requests_for_a_files_places() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("file");
+        fill(&path, MIB, 12);
+        let meta = fs::symlink_metadata(&path).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            let allocation = crate::clones::allocation(&path, &meta, &|| true);
+            assert_eq!(allocation.estimated_bytes, Some(allocated(&path)));
+            assert!(allocation.extents.is_empty());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let stopped =
+                crate::clones::placed(&path, meta.dev(), meta.ino(), allocated(&path), &|| true);
+            assert_eq!(stopped, None);
+            let running =
+                crate::clones::placed(&path, meta.dev(), meta.ino(), allocated(&path), &|| false);
+            assert!(running.is_some_and(|allocation| !allocation.extents.is_empty()));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = meta;
     }
 
     /// Btrfs reports a compressed file's size before compression as its

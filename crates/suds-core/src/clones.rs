@@ -188,8 +188,17 @@ pub(crate) fn apfs_allocation(
 /// `allocated` bytes. The places belong to the opened file. The function
 /// returns none where Suds cannot open the file, where another file took
 /// the path, or where the filesystem states no place for a run of data.
+/// It also returns none once `stopped` holds, which it asks before each
+/// run, and where the file's blocks or its change time moved while the
+/// function read its places.
 #[cfg(target_os = "macos")]
-pub(crate) fn placed(path: &Path, device: u64, inode: u64, allocated: u64) -> Option<Allocation> {
+pub(crate) fn placed(
+    path: &Path,
+    device: u64,
+    inode: u64,
+    allocated: u64,
+    stopped: &dyn Fn() -> bool,
+) -> Option<Allocation> {
     use rustix::fs::{Mode, OFlags, SeekFrom, fstat, fstatfs, open, seek};
 
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -206,6 +215,9 @@ pub(crate) fn placed(path: &Path, device: u64, inode: u64, allocated: u64) -> Op
     while at < size {
         let hole = seek(&file, SeekFrom::Hole(at)).unwrap_or(size).min(size);
         while at < hole {
+            if stopped() {
+                return None;
+            }
             let (place, length) = apfs::place(&file, at, hole - at)?;
             pieces.push((place, length));
             at += length;
@@ -215,14 +227,19 @@ pub(crate) fn placed(path: &Path, device: u64, inode: u64, allocated: u64) -> Op
             _ => break,
         }
     }
+    let after = fstat(&file).ok()?;
+    let steady = (after.st_blocks, after.st_ctime, after.st_ctime_nsec)
+        == (opened.st_blocks, opened.st_ctime, opened.st_ctime_nsec);
+    steady.then_some(())?;
     from_places(Domain::Device(device), allocated, block, &pieces)
 }
 
 /// The allocation of the regular file at `path`, whose metadata the scan
 /// read as `meta`. APFS answers for a path, so the answer names its file,
 /// and an answer about another file than `meta` leaves the sharing open.
+/// The answer is one call, which no budget interrupts.
 #[cfg(target_os = "macos")]
-pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
+pub(crate) fn allocation(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool) -> Allocation {
     use std::os::unix::fs::MetadataExt;
 
     let domain = Domain::Device(meta.dev());
@@ -246,9 +263,12 @@ pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
 /// read as `meta`, from the kernel's complete map of the file. The map
 /// belongs to the opened file, so a file that replaced `meta`'s leaves an
 /// estimate. So does a file that Suds cannot open or map, since `stat`
-/// alone proves no count on a filesystem that compresses.
+/// alone proves no count on a filesystem that compresses. The function
+/// asks `stopped` before each page of the map and leaves an estimate once
+/// it holds. A file whose blocks or change time moved while the function
+/// read its map is an estimate too.
 #[cfg(target_os = "linux")]
-pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
+pub(crate) fn allocation(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool) -> Allocation {
     use std::os::unix::fs::MetadataExt;
 
     use rustix::fs::{Mode, OFlags, fstat, open};
@@ -269,7 +289,7 @@ pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
     let mut mapped = Vec::new();
     let mut request = map::Request::default();
     loop {
-        if map::read(&file, &mut request).is_err() {
+        if stopped() || map::read(&file, &mut request).is_err() {
             return Allocation::estimated(domain, allocated);
         }
         let page = request.mapped();
@@ -288,12 +308,19 @@ pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Allocation {
         }
         request.start = last.logical.saturating_add(last.length);
     }
+    let steady = fstat(&file).is_ok_and(|after| {
+        (after.st_blocks, after.st_ctime, after.st_ctime_nsec)
+            == (opened.st_blocks, opened.st_ctime, opened.st_ctime_nsec)
+    });
+    if !steady {
+        return Allocation::estimated(domain, allocated);
+    }
     from_map(domain, allocated, &mapped)
 }
 
 /// No other system states a file's sharing, so its count stays an estimate.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn allocation(_path: &Path, meta: &Metadata) -> Allocation {
+pub(crate) fn allocation(_path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool) -> Allocation {
     use std::os::unix::fs::MetadataExt;
 
     Allocation::estimated(

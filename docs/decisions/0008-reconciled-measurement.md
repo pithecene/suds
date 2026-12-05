@@ -152,21 +152,29 @@ resolved Suds state.
      held. The bounds become a claim of the live filesystem only as far as
      decision 7 qualifies the evidence beneath them, and a known
      invalidation revokes that qualification. Two cases follow from the
-     accounting itself. A hard link changes its object's change time, so
-     two units that hold the object by identity conflict, and both refresh.
+     accounting itself. A hard link changes its object's change time. Where
+     the two change times differ, two units that hold the object by
+     identity conflict, and both refresh. Where the filesystem's clock gives
+     both one time, the two observations agree and the object counts once.
      A clone changes nothing of its source. An observation of sharing whose
      partner the record holds by no place and no group therefore revokes
      the qualification of the unshared bytes that its domain recorded
      earlier, until their units refresh.
    - **Evidence without identity.** A provider may sum objects of one link
-     each without their identities only as unestablished bytes. That
-     evidence joins the lower bound by its largest object alone and the
-     upper bound in full. An object that later gains a link or a clone, and
-     reaches the record again by identity, therefore loosens the upper
-     bound and breaks neither bound. Suds then queues a refresh of the
-     units that hold such sums in the object's namespace. Unshared bytes
-     without identity belong to no file object, as a directory's own
-     blocks do, so no later link or clone reaches them.
+     each without their identities only as unestablished bytes. An object
+     of such a sum may reach the record again by identity, after it gains
+     a link or a clone, and its later observation may even prove its bytes
+     unshared. The sum therefore joins the upper bound in full, and it
+     raises the lower bound only where its largest object exceeds
+     everything that the domain's identified objects prove, their unshared
+     bytes included. Such an object thus loosens the upper bound and breaks
+     neither bound. Suds queues a refresh of the units that hold such sums
+     in an allocation domain once an object of that domain reaches the
+     record by identity with a second link, or with sharing whose partner
+     the record holds by no place and no group. The trigger names the
+     domain because a clone's source may lie in another namespace.
+     Unshared bytes without identity belong to no file object, as a
+     directory's own blocks do, so no later link or clone reaches them.
 5. **Replacement.** A unit's new observation replaces its old one whole. A
    unit leaves the state only once Suds proves its absence, and Suds resolves
    each path relative to a descriptor that follows no link. A permission

@@ -25,6 +25,7 @@ macro_rules! labels {
     };
 }
 
+pub mod accounting;
 mod ahead;
 pub mod arena;
 pub mod bench;

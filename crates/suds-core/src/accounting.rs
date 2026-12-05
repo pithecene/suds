@@ -27,9 +27,9 @@ pub struct AllocationRange {
     pub length: u64,
 }
 
-/// What one observation states of an object's allocation. An object can
-/// hold all three parts at once, as a clone on APFS holds a shared data
-/// fork beside a resource fork of its own.
+/// What one observation states of an object's allocation. One object
+/// holds each part that applies to it: a clone on APFS holds a shared data
+/// fork and a resource fork of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Allocation {
     /// The bytes that the object holds and no other object shares.

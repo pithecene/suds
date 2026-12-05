@@ -197,11 +197,10 @@ impl Sequence {
         self.next() % bound
     }
 
-    /// An observation of one of twelve objects. An object's inode fixes
-    /// which allocation it states, and the ranges of two inodes of one
-    /// filesystem overlap. One observation in six deviates, so some states
-    /// hold a conflict. An object's ranges arrive whole or split in two,
-    /// and an object with ranges also holds private and unknown bytes.
+    /// An observation of one of twelve objects, whose inode fixes which
+    /// allocation it states. Ranges of two inodes overlap and arrive whole
+    /// or split, beside private and unknown bytes. One observation in six
+    /// deviates, so some states hold a conflict.
     fn object(&mut self) -> Contribution {
         let filesystem = self.below(2);
         let inode = self.below(6);

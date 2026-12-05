@@ -130,6 +130,7 @@ the review, and the record names the new commit.
   - Scope: No filesystem and no pressure. The model uses checked arithmetic, deduplicates hard-linked objects by qualified identity, unions overlapping ranges, and keeps unknown allocation apart from exclusive allocation. It keeps no persistent index and charges no first owner.
   - Acceptance: Tests check every small interval exhaustively, permute operations, and compare seeded random operations against an independent simple oracle, with overflowing and malformed inputs.
   - Rationale: The incremental index of a later task needs an oracle that a reviewer can verify by reading.
+  - PR: #216
 - [ ] **contributions**: Capture of allocation before its discount (S02b)
   - After: oracle
   - Outcome: The scanners record each unit's raw contributions beside the current output, which stays unchanged.

@@ -192,7 +192,7 @@ impl Sequence {
     }
 
     /// An observation of one of twelve objects. An object's inode fixes
-    /// the kind of its allocation, and the ranges of two inodes of one
+    /// which allocation it states, and the ranges of two inodes of one
     /// filesystem overlap. One observation in six deviates, so some states
     /// hold a conflict. An object's ranges arrive whole or split in two.
     fn object(&mut self) -> Contribution {

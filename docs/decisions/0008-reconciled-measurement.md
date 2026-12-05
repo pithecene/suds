@@ -123,7 +123,7 @@ resolved Suds state.
      unestablished byte. A group counts once where its members state one
      size. Members that state unequal sizes establish no equivalence: each
      member's bytes then read as unestablished, and Suds queues a refresh
-     of the units that observe them. Unshared bytes add to both bounds. Two files of 100 MiB whose
+     of their observing units. Unshared bytes add to both bounds. Two files of 100 MiB whose
      sharing stays open thus bound the usage between 100 and 200 MiB. One
      estimate of any size, zero included, leaves the lower bound and
      removes the upper one.

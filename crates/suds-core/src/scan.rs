@@ -222,7 +222,8 @@ pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
     scan.measure(path, Arc::new(|_| false))?;
     let mut seen: HashMap<ObjectId, Observation> = HashMap::new();
     let mut survey = AllocationSurvey::default();
-    for observation in scan.take_observed() {
+    let observed = scan.take_units().into_iter().flat_map(|unit| unit.observed);
+    for observation in observed {
         if let Some(earlier) = seen.get(&observation.id) {
             if *earlier != observation {
                 survey.conflicting_objects = survey.conflicting_objects.saturating_add(1);
@@ -258,6 +259,18 @@ pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
 pub(crate) struct ScanDedup {
     pub(crate) linked: HashSet<(u64, u64)>,
     pub(crate) cloned: Counted,
+}
+
+/// The files that one measurement of a capturing scan counted. The
+/// measurement's start names the unit, and the directories that the
+/// measurement set aside belong to the units of their own measurements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedUnit {
+    pub(crate) start: PathBuf,
+    /// Whether the measurement saw its whole tree.
+    pub(crate) complete: bool,
+    /// Each captured file in the traversal's order, with every link.
+    pub(crate) observed: Vec<Observation>,
 }
 
 /// One traversal that several measurements share. A regular file with
@@ -370,11 +383,10 @@ impl SharedScan {
         self
     }
 
-    /// Takes each file that the scan captured since the last taking, in the
-    /// traversal's order. A caller takes them after each measurement, so
-    /// the files of one measurement stay together.
-    pub(crate) fn take_observed(&mut self) -> Vec<Observation> {
-        std::mem::take(&mut self.walker.observed)
+    /// Takes the units that the scan captured since the last taking, one
+    /// for each measurement, in the measurements' order.
+    pub(crate) fn take_units(&mut self) -> Vec<CapturedUnit> {
+        std::mem::take(&mut self.walker.units)
     }
 
     pub(crate) fn for_removal() -> Self {
@@ -435,8 +447,22 @@ impl SharedScan {
         let mut set_aside = Vec::new();
         let cancel = Arc::clone(&self.walker.tracker.budget().cancel);
         let rules = Rules { claims, note };
-        self.walker
-            .walk_within(start, &mut tally, &cancel, Some(rules), &mut set_aside)?;
+        let deferred = self.directories_deferred();
+        let walked =
+            self.walker
+                .walk_within(start, &mut tally, &cancel, Some(rules), &mut set_aside);
+        if self.walker.capture {
+            // A measurement that stopped, or that deferred a directory,
+            // saw a part of its tree alone.
+            let complete =
+                walked.is_some() && !self.is_stopped() && deferred == self.directories_deferred();
+            self.walker.units.push(CapturedUnit {
+                start: start.to_path_buf(),
+                complete,
+                observed: std::mem::take(&mut self.walker.observed),
+            });
+        }
+        walked?;
         Some(BoundedMeasure {
             measure: tally.into_measure(),
             set_aside,
@@ -584,6 +610,9 @@ struct Walker {
     /// Each captured file that the scan counted since its caller last took
     /// them, in the traversal's order. Every link to a file appears.
     observed: Vec<Observation>,
+    /// The unit of each finished measurement since the caller last took
+    /// them.
+    units: Vec<CapturedUnit>,
     /// The placed allocation of each captured object with several links.
     #[cfg(target_os = "macos")]
     placed: HashMap<ObjectId, Allocation>,
@@ -622,6 +651,7 @@ impl Walker {
             cancelled: false,
             capture: false,
             observed: Vec::new(),
+            units: Vec::new(),
             #[cfg(target_os = "macos")]
             placed: HashMap::new(),
             #[cfg(target_os = "macos")]

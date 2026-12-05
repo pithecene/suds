@@ -540,7 +540,12 @@ mod fixtures {
     fn observe(root: &Path) -> Vec<Observation> {
         let mut scan = SharedScan::default().capturing();
         scan.measure(root, Arc::new(|_| false)).unwrap();
-        scan.take_observed()
+        flatten(scan.take_units())
+    }
+
+    /// The files of `units` in their order, as one list.
+    fn flatten(units: Vec<crate::scan::CapturedUnit>) -> Vec<Observation> {
+        units.into_iter().flat_map(|unit| unit.observed).collect()
     }
 
     /// The bounds that the reference derives from one unit of `observed`.
@@ -958,6 +963,108 @@ mod fixtures {
         assert_eq!(bounds_of(&[&outer, &inner]).exact(), Some(known));
     }
 
+    /// The development scanner hands back one unit for each of its
+    /// measurements, beside figures that stay as they are. The shadow
+    /// aggregate of those units proves the workspace's known allocation,
+    /// and the scanner's own figures sum to it too.
+    #[test]
+    fn the_development_scanners_units_prove_the_workspaces_allocation() {
+        use std::collections::{HashMap, HashSet};
+
+        use crate::budget::{Budget, BudgetTracker};
+        use crate::development::{Environment, SliceResume, inspect_with_tracker};
+
+        let dir = TempDir::new().unwrap();
+        let (home, workspace) = (dir.path().join("home"), dir.path().join("workspace"));
+        let checkout = workspace.join("repository");
+        fs::create_dir_all(home.join(".cache")).unwrap();
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        fs::create_dir_all(checkout.join("source")).unwrap();
+        fs::write(checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fill(&workspace.join("notes"), MIB, 13);
+        fill(&checkout.join("source/one"), 2 * MIB, 14);
+        fs::hard_link(checkout.join("source/one"), checkout.join("one-again")).unwrap();
+        // A clone of a workspace's file inside the checkout crosses two
+        // units, where the filesystem clones.
+        let cloned = clone(&workspace.join("notes"), &checkout.join("source/notes"));
+        File::open(workspace.join("notes"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        let mut known = allocated(&workspace.join("notes"))
+            + allocated(&checkout.join("source/one"))
+            + allocated(&checkout.join(".git/HEAD"));
+        if !cloned {
+            fill(&checkout.join("source/notes"), MIB, 15);
+            known += allocated(&checkout.join("source/notes"));
+        }
+
+        let inspect = |capture: bool| {
+            let (checkouts, stores) = (HashSet::new(), HashSet::new());
+            let cache = home.join(".cache").into_os_string();
+            let environment = Environment {
+                home: Some(home.clone()),
+                variables: HashMap::from([("XDG_CACHE_HOME".to_owned(), cache)]),
+            };
+            inspect_with_tracker(
+                std::slice::from_ref(&workspace),
+                &environment,
+                BudgetTracker::new(Budget::default()),
+                SliceResume {
+                    skip_checkouts: &checkouts,
+                    seed_pending: &[],
+                    skip_stores: &stores,
+                    skip_workspaces: false,
+                    prior_machine_paths: &[],
+                    prior_dedup: None,
+                    scan_entry_cap: None,
+                    capture,
+                },
+                None,
+            )
+        };
+        let plain = inspect(false);
+        let captured = inspect(true);
+        assert!(plain.units.is_empty());
+        assert_eq!(plain.scan, captured.scan, "the capture changes no figure");
+
+        let starts: Vec<&Path> = captured
+            .units
+            .iter()
+            .map(|unit| unit.start.as_path())
+            .collect();
+        assert!(starts.contains(&workspace.as_path()), "{starts:?}");
+        assert!(starts.contains(&checkout.as_path()), "{starts:?}");
+        assert!(captured.units.iter().all(|unit| unit.complete));
+        let observed: Vec<&[Observation]> = captured
+            .units
+            .iter()
+            .map(|unit| unit.observed.as_slice())
+            .collect();
+        if !observed
+            .iter()
+            .all(|unit| proven(unit, "the scanner's units"))
+        {
+            return;
+        }
+        assert_eq!(bounds_of(&observed).exact(), Some(known));
+
+        // The scanner's own figures discount a clone above its floor and a
+        // hard link, so they sum to the same allocation here.
+        let scan = &captured.scan;
+        let own: u64 = scan
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.unclassified.allocated_bytes)
+            .chain(
+                scan.checkouts
+                    .iter()
+                    .map(|checkout| checkout.own.allocated_bytes),
+            )
+            .sum();
+        assert_eq!(own, known);
+    }
+
     /// Prints the evidence and the bounds of the tree that the variable
     /// `SUDS_SURVEY_ROOT` names, with the time of its capture. Run it in the
     /// release profile with `--ignored --nocapture`.
@@ -999,7 +1106,7 @@ mod fixtures {
         let started = std::time::Instant::now();
         let mut scan = SharedScan::default().capturing().without_places();
         scan.measure(root, Arc::new(|_| false)).unwrap();
-        let observed = scan.take_observed();
+        let observed = flatten(scan.take_units());
         let captured = started.elapsed();
         let mut seen = std::collections::HashSet::new();
         let first: Vec<Observation> = observed

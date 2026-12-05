@@ -22,7 +22,7 @@ use crate::budget::{Budget, ExecutionOutcome};
 use crate::inspection::ScanError;
 use crate::model::{EntryKind, Measure, Platform, ReportStatus, TraversalError};
 use crate::roots::normalize;
-use crate::scan::{ScanDedup, SharedScan};
+use crate::scan::{CapturedUnit, ScanDedup, SharedScan};
 use crate::timestamp;
 
 /// The schema tag of every development report.
@@ -1158,6 +1158,16 @@ pub(crate) struct InspectSlice {
     pub committed_dedup: ScanDedup,
     pub shared_checkouts: HashSet<PathBuf>,
     pub shared_builds: HashSet<PathBuf>,
+    /// The allocation evidence of each measurement of the slice, where the
+    /// caller asked for its capture. The figures above stay as they are.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the durable inventory reads the units, and this task's tests read them until it lands"
+        )
+    )]
+    pub units: Vec<CapturedUnit>,
 }
 
 /// Cursor-resume inputs for [`inspect_with_tracker`].
@@ -1169,6 +1179,8 @@ pub(crate) struct SliceResume<'a> {
     pub prior_machine_paths: &'a [PathBuf],
     pub prior_dedup: Option<ScanDedup>,
     pub scan_entry_cap: Option<u64>,
+    /// Whether the slice captures each measurement's allocation evidence.
+    pub capture: bool,
 }
 
 /// Like [`inspect`], governed by `budget`. An exhausted or cancelled budget
@@ -1203,6 +1215,7 @@ fn inspect_from(
             prior_machine_paths: &[],
             prior_dedup: None,
             scan_entry_cap: None,
+            capture: false,
         },
         report,
     )
@@ -1227,10 +1240,14 @@ pub(crate) fn inspect_with_tracker(
         prior_machine_paths,
         prior_dedup,
         scan_entry_cap,
+        capture,
     } = resume;
     tracker.set_phase_entry_cap(scan_entry_cap);
     let mut scan =
         SharedScan::with_tracker_and_dedup(Arc::clone(&tracker), prior_dedup.unwrap_or_default());
+    if capture {
+        scan = scan.capturing();
+    }
     let mut found = Found::default();
     let mut results = Vec::new();
     let mut completed_checkouts = Vec::new();
@@ -1541,6 +1558,7 @@ pub(crate) fn inspect_with_tracker(
     let skipped_mount_count = scan.skipped_mount_count();
     let error_count = scan.error_count();
     let errors = scan.errors().to_vec();
+    let units = scan.take_units();
     let committed_dedup = scan.into_committed_dedup();
     InspectSlice {
         scan: DevelopmentScan {
@@ -1564,6 +1582,7 @@ pub(crate) fn inspect_with_tracker(
         committed_dedup,
         shared_checkouts,
         shared_builds,
+        units,
     }
 }
 

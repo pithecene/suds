@@ -359,8 +359,8 @@ fn domain_bounds(evidence: Evidence) -> Result<(u64, Option<u64>), Error> {
     for bytes in evidence.groups.values() {
         let greatest = bytes.iter().copied().max().unwrap_or(0);
         let agree = bytes.iter().all(|held| *held == greatest);
-        // Members that agree hold one allocation. Members of unequal size
-        // hold at most their sum, and their union holds the greatest.
+        // Agreeing members hold one allocation. Where sizes differ, the
+        // union holds at least the greatest member and at most the sum.
         let most = if agree {
             Some(greatest)
         } else {

@@ -126,8 +126,8 @@ resolved Suds state.
      can establish a level, and the upper bound alone can establish that
      the arena lies below a threshold. The usage is exact where the two
      agree. A reading with both bounds is no unbounded estimate, a term
-     that stays for one figure that adds bounds of unlike direction. The
-     thresholds and transitions of decision 8 stay as they are.
+     that stays for one figure that adds bounds of unlike direction. Decision
+     8's thresholds and transitions stay unchanged.
    - **Conflicts.** Two observations of one object that differ in their
      change time or their allocation conflict, and Suds detects each
      conflict in the order of the identities. A conflict qualifies no

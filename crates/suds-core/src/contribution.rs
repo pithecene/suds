@@ -99,7 +99,7 @@ impl Allocation {
     }
 
     /// An allocation of a proven count whose sharing stays open.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn unestablished(domain: Domain, bytes: u64) -> Self {
         Allocation {
             unestablished_bytes: bytes,

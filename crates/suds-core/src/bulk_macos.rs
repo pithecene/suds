@@ -372,7 +372,7 @@ fn build_probed(raw: RawAttrs) -> Option<Probed> {
     let mount = dev != raw.device;
     // Regular files carry exact logical size, allocated blocks, and APFS clone
     // flags in the bulk response. Directories, symlinks, and other entries fall
-    // back to `probe_at` so directory `logical_bytes` in `EntryRevision` stays
+    // back to `probe_with` so directory `logical_bytes` in `EntryRevision` stays
     // exact.
     match kind {
         EntryKind::File => {
@@ -439,12 +439,12 @@ mod tests {
 
     use crate::budget::{Budget, BudgetTracker};
     use crate::model::EntryKind;
-    use crate::scan::probe_at;
+    use crate::scan::probe_with;
 
     use super::{ATTR_CMN_ERROR, BulkOutcome, parse_record, read_dir_bulk};
 
     #[test]
-    fn bulk_metadata_matches_probe_at_across_entry_types() {
+    fn bulk_metadata_matches_probe_with_across_entry_types() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let device = fs::metadata(root).unwrap().dev();
@@ -477,7 +477,7 @@ mod tests {
 
         for entry in entries {
             let path = root.join(&entry.name);
-            let reference = probe_at(&path, false, device, false).unwrap();
+            let reference = probe_with(&path, false, device, false, true).unwrap();
             assert_eq!(
                 entry.kind,
                 Some(reference.kind),
@@ -498,11 +498,16 @@ mod tests {
                         entry.name
                     );
                     assert_eq!(bulk.mount, reference.mount);
+                    assert_eq!(
+                        bulk.captured, reference.captured,
+                        "allocation evidence for {:?}",
+                        entry.name
+                    );
                 }
                 EntryKind::Directory | EntryKind::Symlink | EntryKind::Other => {
                     assert!(
                         entry.probed.is_none(),
-                        "directories and symlinks fall back to probe_at"
+                        "directories and symlinks fall back to probe_with"
                     );
                 }
             }

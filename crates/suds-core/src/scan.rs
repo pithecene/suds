@@ -946,18 +946,7 @@ impl Walker {
 /// Reads the metadata of one entry on a filesystem of `device`, and decides
 /// whether a mount point stands there. A failed check of the mount point
 /// leaves the entry unmeasured and the root partial, because the scan cannot
-/// rule out a mount boundary.
-#[cfg(test)]
-pub(crate) fn probe_at(
-    path: &Path,
-    chosen: bool,
-    device: u64,
-    check_file_mounts: bool,
-) -> io::Result<Probed> {
-    probe_with(path, chosen, device, check_file_mounts, false)
-}
-
-/// Probes as `probe_at` does. With `capture`, the probe also reads the
+/// rule out a mount boundary. With `capture`, the probe also reads the
 /// allocation evidence of a regular file, which costs further calls.
 pub(crate) fn probe_with(
     path: &Path,

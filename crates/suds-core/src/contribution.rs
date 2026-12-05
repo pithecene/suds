@@ -692,6 +692,61 @@ mod fixtures {
         assert_eq!(bounds(&observed).exact(), Some(known));
     }
 
+    #[test]
+    fn a_cloned_sparse_file_counts_its_data_once_and_no_hole() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let source = root.join("source");
+        let mut file = File::create(&source).unwrap();
+        // APFS filled a gap of 4 MiB with blocks and kept one of 24 MiB as a
+        // hole, on macOS 26.7.
+        file.write_all(&[0xA5; 64 * 1024]).unwrap();
+        file.seek(SeekFrom::Start(24 * MIB as u64)).unwrap();
+        file.write_all(&[0x5A; 64 * 1024]).unwrap();
+        file.sync_all().unwrap();
+        if !clone(&source, &root.join("clone")) {
+            eprintln!("skipped a cloned sparse file: the filesystem clones no file");
+            return;
+        }
+        let known = allocated(&source);
+        assert!(
+            known < 4 * MIB as u64,
+            "the fixture's file holds a hole, and it occupies {known} bytes"
+        );
+
+        let observed = observe(root);
+        if !proven(&observed, "a cloned sparse file") {
+            return;
+        }
+        assert_eq!(bounds(&observed).exact(), Some(known));
+    }
+
+    /// APFS states places for a file's data alone. A clone's other fork
+    /// has none, so its sharing stays open and the bounds differ by it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cloned_resource_fork_stays_open_and_counts_in_no_place_twice() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let source = root.join("source");
+        fill(&source, MIB, 6);
+        fs::write(source.join("..namedfork/rsrc"), vec![7_u8; 256 * 1024]).unwrap();
+        File::open(&source).unwrap().sync_all().unwrap();
+        if !clone(&source, &root.join("clone")) {
+            eprintln!("skipped a cloned resource fork: the filesystem clones no file");
+            return;
+        }
+        // The clone shares the data and the fork, so the pair occupies what
+        // one of them does.
+        let known = allocated(&source);
+        let fork = known - MIB as u64;
+        assert!(fork > 0, "the fixture's file holds a second fork");
+
+        let bounds = bounds(&observe(root));
+        assert_eq!(bounds.lower_bytes, known, "{bounds:?}");
+        assert_eq!(bounds.upper_bytes, Some(known + fork), "{bounds:?}");
+    }
+
     /// Prints the evidence and the bounds of the tree that the variable
     /// `SUDS_SURVEY_ROOT` names, with the time of its capture. Run it in the
     /// release profile with `--ignored --nocapture`.

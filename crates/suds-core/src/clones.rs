@@ -1266,18 +1266,23 @@ mod apfs {
         let returned_file = read_u32(&buf, 16);
         let returned_fork = read_u32(&buf, 20);
         // An attribute that the filesystem leaves out moves those behind it.
-        let complete = returned_common == request.commonattr
-            && returned_file == request.fileattr
-            && returned_fork == request.forkattr;
-        if !complete {
+        // The identity leads the answer, so it stands on the common
+        // attributes alone: a directory states no data allocation.
+        if returned_common != request.commonattr {
             return Ok(None);
         }
+        let stated = returned_file == request.fileattr && returned_fork == request.forkattr;
+        let whole = stated && read_u64(&buf, 52) & SHARES_ALL != 0;
         Ok(Some(Clones {
             device: u64::from(read_i32(&buf, 24).cast_unsigned()),
             inode: read_u64(&buf, 28),
-            whole: read_u64(&buf, 52) & SHARES_ALL != 0,
-            number: read_u64(&buf, 44),
-            bytes: u64::try_from(read_i64(&buf, 36)).unwrap_or(0),
+            whole,
+            number: if whole { read_u64(&buf, 44) } else { 0 },
+            bytes: if whole {
+                u64::try_from(read_i64(&buf, 36)).unwrap_or(0)
+            } else {
+                0
+            },
         }))
     }
 
@@ -1336,6 +1341,29 @@ mod tests {
             Some((Path::new("/tree/part"), OsStr::new("link")))
         );
         assert_eq!(holder_of(Path::new("/")), None);
+    }
+
+    /// The measure's lookup compares the identity of whatever entry holds
+    /// the path, with or without the attributes of a file's clones.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_entry_at_a_files_path_answers_no_extent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("entry");
+        std::fs::write(&path, vec![7_u8; 64 * 1024]).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let read = super::clone_extent(&path, &meta).unwrap();
+        assert_eq!(read, Some(Vec::new()), "the file itself shares nothing");
+
+        // The first file keeps its number under another name.
+        std::fs::rename(&path, dir.path().join("aside")).unwrap();
+        std::fs::write(&path, vec![9_u8; 64 * 1024]).unwrap();
+        assert_eq!(super::clone_extent(&path, &meta).unwrap(), None);
+
+        // A directory states no data allocation, and its identity answers.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(super::clone_extent(&path, &meta).unwrap(), None);
     }
 
     #[test]

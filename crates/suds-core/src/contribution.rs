@@ -2306,7 +2306,7 @@ mod fixtures {
     #[test]
     #[ignore = "a measurement, which asserts nothing"]
     fn the_churn_of_a_real_tree() {
-        use std::collections::{BTreeSet, HashSet};
+        use std::collections::{BTreeSet, HashMap, HashSet};
 
         let Some(roots) = std::env::var_os("SUDS_SURVEY_ROOT") else {
             eprintln!("skipped: SUDS_SURVEY_ROOT names no tree");
@@ -2369,20 +2369,23 @@ mod fixtures {
         // A unit changed where the two captures hold other observations
         // for it, or where the later capture found one of its own invalid.
         let changed = |earlier: &Units, later: &Units| -> HashSet<std::path::PathBuf> {
-            // Two captures agree whatever order they met the entries in.
-            let ordered = |unit: &crate::scan::CapturedUnit| -> Vec<Observation> {
-                let mut observed = unit.observed.clone();
-                observed.sort_by_key(|held| (held.id, held.changed));
-                observed
-            };
+            // Two captures agree whatever order they met the entries in:
+            // each observation takes one agreeing partner of its object.
             let same = |held: &crate::scan::CapturedUnit, unit: &crate::scan::CapturedUnit| {
-                let (one, other) = (ordered(held), ordered(unit));
+                let mut rest: HashMap<super::ObjectId, Vec<&Observation>> = HashMap::new();
+                for observation in &unit.observed {
+                    rest.entry(observation.id).or_default().push(observation);
+                }
+                let mut paired = |one: &Observation| {
+                    let Some(others) = rest.get_mut(&one.id) else {
+                        return false;
+                    };
+                    let partner = others.iter().position(|other| agree(one, other));
+                    partner.map(|at| others.swap_remove(at)).is_some()
+                };
                 held.invalidated == unit.invalidated
-                    && one.len() == other.len()
-                    && one
-                        .iter()
-                        .zip(&other)
-                        .all(|(a, b)| a.id == b.id && agree(a, b))
+                    && held.observed.len() == unit.observed.len()
+                    && held.observed.iter().all(&mut paired)
             };
             let differs = |start: &std::path::PathBuf, unit: &crate::scan::CapturedUnit| {
                 unit.invalidated > 0 || earlier.get(start).is_none_or(|held| !same(held, unit))
@@ -2416,8 +2419,13 @@ mod fixtures {
         for start in &moved {
             if let Some(unit) = later.get(start) {
                 cost += spent.get(start).copied().unwrap_or_default();
-                bytes += counted_bytes(unit);
-                record.insert(start.clone(), unit.clone());
+                // A unit that read a part of its tree replaces nothing.
+                if unit.complete {
+                    bytes += counted_bytes(unit);
+                    record.insert(start.clone(), unit.clone());
+                } else {
+                    unread.insert(start.clone());
+                }
             } else if measurable(start, &held).is_none() {
                 // Only a start that holds no entry leaves the record.
                 record.remove(start);
@@ -2432,8 +2440,11 @@ mod fixtures {
         // What changed, by object: an arrival, a departure, another change
         // time alone, or another allocation. An unread unit proves none.
         let by_id = |units: &Units| -> std::collections::HashMap<super::ObjectId, Observation> {
-            let read =
-                |start: &std::path::PathBuf| moved.contains(start) && !unread.contains(start);
+            let whole =
+                |start: &std::path::PathBuf| earlier.get(start).is_none_or(|unit| unit.complete);
+            let read = |start: &std::path::PathBuf| {
+                moved.contains(start) && !unread.contains(start) && whole(start)
+            };
             let changed = units.iter().filter(|(start, _)| read(start));
             changed
                 .flat_map(|(_, unit)| unit.observed.iter().cloned())
@@ -2536,9 +2547,15 @@ mod fixtures {
         // capture. Any other root without a measurement stayed unread.
         let mut unread = 0;
         for root in roots {
-            let gone = fs::symlink_metadata(root)
-                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-            if !gone && scan.measure(root, Arc::new(|_| false)).is_none() {
+            let read = match fs::symlink_metadata(root) {
+                Ok(_) => scan.measure(root, Arc::new(|_| false)).is_some(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    println!("attributes alone, {}: {err}", root.display());
+                    false
+                }
+            };
+            if !read {
                 unread += 1;
                 println!("attributes alone, unread: {}", root.display());
             }

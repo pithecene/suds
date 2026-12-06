@@ -2814,22 +2814,23 @@ mod fixtures {
                 // The earlier reading of a root that left, or that no
                 // capture reads now, proves nothing of the root.
                 record.remove(&root);
-                match read {
+                let outcome = match read {
                     Ok(Some(unit)) => {
                         mapped += 1;
                         invalidated += unit.invalidated;
                         failures += unit.failure_count;
                         record.insert(root.clone(), unit);
+                        "mapped".to_owned()
                     }
-                    Ok(None) => println!("absent: {}", root.display()),
+                    Ok(None) => "left without".to_owned(),
                     Err(reason) => {
                         unread += 1;
-                        println!("unread: {reason}");
+                        format!("left unread ({reason})")
                     }
-                }
+                };
                 whole = bounds_as_one(&record);
                 println!(
-                    "mapped {} of width {width} in {spent:?}: {whole:?}",
+                    "{outcome} {} of width {width} in {spent:?}: {whole:?}",
                     root.display()
                 );
             }
@@ -2944,11 +2945,13 @@ mod fixtures {
                     holding.len(),
                     unread.len()
                 );
-                // A bound covers the trees only where the record holds
-                // every unit of them whole.
+                // A bound covers the units that the round's capture found
+                // only where the record holds each of them whole.
                 covered = unmeasured == 0
                     && unread.is_empty()
-                    && record.values().all(|unit| unit.complete);
+                    && record
+                        .values()
+                        .all(|unit| unit.complete && unit.failure_count == 0);
                 // A unit that no refresh could read stays to refresh.
                 holding = next;
                 holding.extend(unread);
@@ -2961,13 +2964,13 @@ mod fixtures {
             narrow += u32::from(back && !covered);
             lost += u32::from(!back);
             println!(
-                "  upper bound back: {back}, of the whole trees: {}, after {:?}, {refreshed} unit refreshes in {spent:?}",
+                "  upper bound back: {back}, of every unit that the round found: {}, after {:?}, {refreshed} unit refreshes in {spent:?}",
                 back && covered,
                 since.elapsed()
             );
         }
         println!(
-            "rounds: {rounds}, with an upper bound at once: {bounded}, with one of a part of the trees: {narrow}, without one by a conflict alone: {conflicted}, regained by refresh: {recovered}, not regained: {lost}"
+            "rounds: {rounds}, with an upper bound at once: {bounded}, with one of a part of the trees: {narrow}, without one by a conflict alone: {conflicted}, regained by refresh for the units that the round found: {recovered}, not regained: {lost}"
         );
     }
 

@@ -1317,7 +1317,9 @@ mod fixtures {
     #[test]
     fn two_links_to_one_symbolic_link_count_once() {
         let dir = TempDir::new().unwrap();
-        let root = dir.path();
+        // The lookup of a link's directory refuses a link in the path, so
+        // the fixture names its directory by the path without one.
+        let root = &fs::canonicalize(dir.path()).unwrap();
         let link = root.join("link");
         // A target this long needs a block of its own on ext4.
         std::os::unix::fs::symlink("t".repeat(200), &link).unwrap();
@@ -1341,6 +1343,15 @@ mod fixtures {
         fill(&root.join("beside"), 4096, 24);
         let beside = fs::symlink_metadata(root.join("beside")).unwrap();
         let beside = crate::clones::evidence(&root.join("beside"), &beside, &|| false);
+        if on_btrfs() && !guarded_lookup() {
+            // A kernel without the guarded lookup reaches no directory
+            // safely, so the link is an estimate, and that is no failure.
+            assert_eq!(allocation.estimated_bytes, Some(allocated));
+            assert_eq!(bounds.upper_bytes, None);
+            let (_, failure) = crate::clones::entry_allocation(&link, &meta, false);
+            assert!(failure.is_none());
+            return;
+        }
         assert_eq!(allocation.domain, beside.allocation.domain);
         if on_btrfs() {
             assert!(matches!(allocation.domain, Domain::Filesystem(_)));
@@ -1351,6 +1362,39 @@ mod fixtures {
         assert_eq!(allocation.unestablished_bytes, allocated);
         assert_eq!(allocation.unshared_bytes, 0);
         assert_eq!(bounds.upper_bytes, Some(allocated));
+    }
+
+    /// Whether the kernel offers the lookup that resolves a path through
+    /// no link, which Linux has held since version 5.6.
+    #[cfg(target_os = "linux")]
+    fn guarded_lookup() -> bool {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let opened = openat2(CWD, ".", flags, Mode::empty(), ResolveFlags::empty());
+        !matches!(opened, Err(rustix::io::Errno::NOSYS))
+    }
+
+    /// A directory answers no identity for an entry that Suds would reach
+    /// through a link in an earlier part of the path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_in_the_way_to_a_directory_answers_no_identity() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, root.join("via")).unwrap();
+        symlink("target", real.join("link")).unwrap();
+        let state = crate::clones::State::of(&fs::symlink_metadata(real.join("link")).unwrap());
+
+        let through = crate::clones::holder_identity(&root.join("via/link"), state);
+        assert_eq!(through, Ok(None));
+        // The same entry by a path without a link answers on a Btrfs.
+        let direct = crate::clones::holder_identity(&real.join("link"), state).unwrap();
+        assert_eq!(direct.is_some(), on_btrfs() && guarded_lookup());
     }
 
     /// An entry with several links reaches its unit under each name even
@@ -1431,10 +1475,8 @@ mod fixtures {
         std::os::unix::fs::symlink("target", root.join("link")).unwrap();
         let link = crate::clones::State::of(&fs::symlink_metadata(root.join("link")).unwrap());
         let identity = crate::clones::holder_identity(&root.join("link"), link).unwrap();
-        assert_eq!(
-            identity.map(Domain::Filesystem),
-            Some(outer[0].allocation.domain)
-        );
+        let expected = guarded_lookup().then_some(outer[0].allocation.domain);
+        assert_eq!(identity.map(Domain::Filesystem), expected);
     }
 
     /// The development scanner hands back one unit for each of its
@@ -1633,39 +1675,63 @@ mod fixtures {
         unmeasured: usize,
     }
 
+    impl Capture {
+        /// The units that read a part of their tree or lost a request.
+        fn partial(&self) -> usize {
+            self.units
+                .values()
+                .filter(|unit| !unit.complete || unit.failure_count > 0)
+                .count()
+        }
+    }
+
     /// One capture of the tree at `root`, where each entry beneath the root
-    /// is its own unit. The capture is none where a link or another entry
-    /// took the root's name before or while the capture listed it.
+    /// is its own unit. The scan reads by path. The capture is none where
+    /// a check sees that the path named another tree, or lost an entry.
     fn capture_of(root: &Path) -> Option<Capture> {
         let directory = |path: &Path| {
             let meta = fs::symlink_metadata(path).ok()?;
             meta.is_dir().then_some((meta.dev(), meta.ino()))
         };
-        let held = directory(root)?;
-        let mut children: Vec<_> = fs::read_dir(root)
-            .ok()?
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .collect();
-        if directory(root) != Some(held) {
+        // A root that resolves to itself holds no link in any part.
+        if fs::canonicalize(root).ok()? != root {
             return None;
         }
-        // A scan of the root would stop at a mount beneath it, so a mount
-        // is no unit either.
-        children.retain(|child| !crate::scan::mount_at(child).unwrap_or(true));
+        let held = directory(root)?;
+        let mut children = Vec::new();
+        for entry in fs::read_dir(root).ok()? {
+            children.push(entry.ok()?.path());
+        }
         children.sort();
         let mut scan = SharedScan::default().capturing();
+        let mut units = Units::new();
+        let mut unmeasured = 0;
         for child in &children {
+            // A scan of the root would stop at a mount beneath it, so a
+            // mount is no unit. A mount that arrives under the measurement
+            // leaves its unit out too.
+            let mounted = || crate::scan::mount_at(child);
+            match mounted() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => {
+                    unmeasured += 1;
+                    continue;
+                }
+            }
             scan.measure(child, Arc::new(|_| false));
+            let measured = scan.take_units().pop();
+            match (measured, mounted()) {
+                (Some(unit), Ok(false)) => {
+                    units.insert(unit.start.clone(), unit);
+                }
+                _ => unmeasured += 1,
+            }
         }
-        let units: Units = scan
-            .take_units()
-            .into_iter()
-            .map(|unit| (unit.start.clone(), unit))
-            .collect();
-        Some(Capture {
+        (directory(root) == Some(held)).then_some(Capture {
             root: held,
-            unmeasured: children.len() - units.len(),
             units,
+            unmeasured,
         })
     }
 
@@ -1726,13 +1792,6 @@ mod fixtures {
         let moved = changed(&first.units, &second.units);
         let again = changed(&second.units, &third.units);
         let still: usize = moved.intersection(&again).count();
-        // A unit that read a part of its tree, or lost a request, states
-        // less than its tree holds, whatever the comparison found.
-        let partial = second
-            .units
-            .values()
-            .filter(|unit| !unit.complete || unit.failure_count > 0)
-            .count();
 
         // The hard-link invalidation: an object that the capture's units
         // show in more than one state.
@@ -1746,53 +1805,64 @@ mod fixtures {
         let conflicts = states.values().filter(|seen| seen.len() > 1).count();
 
         // The clone invalidation: an object of a changed unit that names a
-        // shared place or a clone group which no evidence of the first
-        // capture held in that domain.
-        let mut places = HashSet::new();
+        // shared place or a clone group which the first capture lacked in
+        // that domain. Places count by the bytes that they cover, however
+        // another capture cuts the same bytes.
+        let mut domains: Vec<Domain> = Vec::new();
+        let mut number = |domain: Domain| {
+            let known = domains.iter().position(|held| *held == domain);
+            known.unwrap_or_else(|| {
+                domains.push(domain);
+                domains.len() - 1
+            }) as u64
+        };
+        let mut places = crate::clones::Counted::default();
         let mut groups = HashSet::new();
         for observation in first.units.values().flat_map(|unit| &unit.observed) {
             let allocation = &observation.allocation;
-            places.extend(
-                allocation
-                    .extents
-                    .iter()
-                    .map(|extent| (allocation.domain, *extent)),
-            );
-            groups.extend(
-                allocation
-                    .equivalence
-                    .map(|group| (allocation.domain, group.group)),
-            );
+            let domain = number(allocation.domain);
+            for extent in &allocation.extents {
+                places.claim(domain, (extent.start, extent.length));
+            }
+            groups.extend(allocation.equivalence.map(|group| (domain, group.group)));
         }
-        let mut counted = HashSet::new();
-        let sharing = second
+        let mut sharing = HashSet::new();
+        let changed_units = second
             .units
             .iter()
-            .filter(|(start, _)| moved.contains(*start))
-            .flat_map(|(_, unit)| &unit.observed)
-            .filter(|observation| counted.insert(observation.id))
-            .filter(|observation| {
-                let allocation = &observation.allocation;
-                let placed = allocation
-                    .extents
-                    .iter()
-                    .any(|extent| !places.contains(&(allocation.domain, *extent)));
-                let grouped = allocation
-                    .equivalence
-                    .is_some_and(|group| !groups.contains(&(allocation.domain, group.group)));
-                placed || grouped
-            })
-            .count();
+            .filter(|(start, _)| moved.contains(*start));
+        for observation in changed_units.flat_map(|(_, unit)| &unit.observed) {
+            let allocation = &observation.allocation;
+            let domain = number(allocation.domain);
+            let placed = allocation.extents.iter().any(|extent| {
+                !places
+                    .uncovered(domain, (extent.start, extent.length))
+                    .is_empty()
+            });
+            let grouped = allocation
+                .equivalence
+                .is_some_and(|group| !groups.contains(&(domain, group.group)));
+            if placed || grouped {
+                sharing.insert(observation.id);
+            }
+        }
+        let sharing = sharing.len();
         let links: usize = second.units.values().map(|unit| unit.observed.len()).sum();
         println!("root: {}", root.display());
         println!(
             "units: {}, links: {links}, capture: {rescan:?}",
             second.units.len()
         );
-        println!(
-            "units that read a part of their tree or lost a request: {partial}, entries without a unit: {}",
-            second.unmeasured
-        );
+        // A unit that read a part of its tree, or lost a request, states
+        // less than its tree holds. Each comparison rests on two captures,
+        // so each capture states its own coverage.
+        for (name, capture) in [("first", &first), ("second", &second), ("third", &third)] {
+            println!(
+                "{name} capture: {} units read a part of their tree or lost a request, {} entries without a unit",
+                capture.partial(),
+                capture.unmeasured
+            );
+        }
         println!("after {seconds} s: {} units changed", moved.len());
         println!("objects in more than one state across units: {conflicts}");
         println!("objects with a new shared place or group in changed units: {sharing}");

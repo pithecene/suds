@@ -536,6 +536,43 @@ pub(crate) fn raw_flags(path: &Path) -> io::Result<Vec<u32>> {
     Ok(map::flags(&file)?)
 }
 
+/// The directory that holds the entry at `path`, and the entry's name in
+/// it. A bare name lies in the current directory, which a path names as `.`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn holder_of(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
+    let name = path.file_name()?;
+    let holder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    Some((holder.unwrap_or(Path::new(".")), name))
+}
+
+/// The identity of the Btrfs that holds the entry at `path`, which its
+/// directory answers where the directory still holds the entry in `state`
+/// on its own device. A mount at the entry's name, or another entry
+/// there, answers none. Suds follows no link to reach the directory.
+#[cfg(target_os = "linux")]
+fn holder_identity(path: &Path, state: State) -> Result<Option<[u8; 16]>, rustix::io::Errno> {
+    use rustix::fs::{Mode, OFlags, fstat, open, openat};
+
+    let Some((holder, name)) = holder_of(path) else {
+        return Ok(None);
+    };
+    let unfollowed = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let holder = open(
+        holder,
+        OFlags::RDONLY | OFlags::DIRECTORY | unfollowed,
+        Mode::empty(),
+    )?;
+    // The entry that the held directory names proves that this directory
+    // is the one that holds the object, whatever its path names by now.
+    let entry = openat(&holder, name, OFlags::PATH | unfollowed, Mode::empty())?;
+    if opened_state(&fstat(&entry)?) != state || fstat(&holder)?.st_dev != state.device {
+        return Ok(None);
+    }
+    map::filesystem(&holder)
+}
+
 /// The allocation of an entry that is no regular file, with the error of a
 /// failed request. No request states whether another object holds such an
 /// entry's blocks, so their sharing stays open in its domain. On a Btrfs
@@ -574,24 +611,11 @@ pub(crate) fn entry_allocation(
     } else {
         match map::is_btrfs(&file) {
             Ok(false) => Ok(None),
-            // An entry lies on its directory's filesystem, and in its
-            // directory's subvolume unless a mount stands at its name. The
-            // directory on the entry's own device therefore answers the
-            // identity that the entry cannot.
-            Ok(true) => {
-                let parent = path.parent().and_then(|parent| {
-                    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-                    open(parent, flags, Mode::empty()).ok()
-                });
-                let Some(parent) = parent else {
-                    return estimate(None);
-                };
-                match fstat(&parent) {
-                    Ok(held) if held.st_dev == state.device => map::filesystem(&parent),
-                    Ok(_) => return estimate(None),
-                    Err(errno) => Err(errno),
-                }
-            }
+            Ok(true) => match holder_identity(path, state) {
+                Ok(Some(filesystem)) => Ok(Some(filesystem)),
+                Ok(None) => return estimate(None),
+                Err(errno) => Err(errno),
+            },
             Err(errno) => Err(errno),
         }
     };
@@ -1169,7 +1193,28 @@ pub(crate) fn shared(_path: &Path, _meta: &Metadata) -> io::Result<Vec<Extent>> 
 
 #[cfg(test)]
 mod tests {
-    use super::Counted;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::{Counted, holder_of};
+
+    #[test]
+    fn a_bare_name_lies_in_the_current_directory() {
+        let dot = Path::new(".");
+        assert_eq!(
+            holder_of(Path::new("link")),
+            Some((dot, OsStr::new("link")))
+        );
+        assert_eq!(
+            holder_of(Path::new("./link")),
+            Some((dot, OsStr::new("link")))
+        );
+        assert_eq!(
+            holder_of(Path::new("/tree/part/link")),
+            Some((Path::new("/tree/part"), OsStr::new("link")))
+        );
+        assert_eq!(holder_of(Path::new("/")), None);
+    }
 
     #[test]
     fn counts_each_byte_of_a_device_once_whatever_the_extents_bounds() {

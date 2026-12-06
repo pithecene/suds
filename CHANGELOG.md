@@ -9,11 +9,17 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-06
+
 ### Added
 
-- **A reclaim plan names every reason that keeps a candidate**: `suds reclaim` lists each reason that its checks find, with its fact, in the REASON column and the JSON's new `reasons` field. The field `kept` still names the first reason, and no rule of removal changes. Past the first reason, no check calls Git, so the plan launches Git as often as before. `suds maintain` names the first reason alone. Before this change a claim hid every other reason.
+- **A reclaim plan lists the reasons that keep a candidate**: `suds reclaim` lists each reason that its checks find, with its fact, in the REASON column and the JSON's new `reasons` field. The field `kept` still names the first reason, and no rule of removal changes. Past the first reason, no check calls Git, so the list omits a reason that only Git establishes, and an absent reason shows no passed check. `suds maintain` names the first reason alone. Before this change a claim hid every other reason.
 - **A run states what became of each store**: the reports of `suds stores --apply` and `suds maintain` give each store a state, from a program that could not start to a trim that freed nothing. A store that stays beyond its budget states its deficit. A maintenance pass that trims no store states why, with each deficit that its slices measured. `suds pressure` stays unchanged. Before this change a trim that never started read as a trim that freed nothing.
-- **A trim runs a program that only a project pins**: when mise's shim names no version outside a project, `suds stores` runs an installed version by its path, without `mise exec`. A version that mise's global configuration names stays the selection, and otherwise Suds selects the newest version that handles the store's layout. npm and pnpm run under a selected Node that states its own file as `process.execPath`. A store without a tool reads as unavailable. Before this change such a trim failed, so the store grew without a bound.
+- **A trim runs a program that only a project pins**: when mise's shim names no version outside a project, `suds stores` runs an installed version by its path, without `mise exec`. A version that mise's global configuration names stays the selection, and otherwise Suds selects the newest version that handles the store's layout. npm and a JavaScript pnpm run under a selected Node, and a native pnpm runs directly. A store without a tool reads as unavailable. Before this change such a trim failed.
+
+### Changed
+
+- **A trim refuses a launcher that chooses its program at each run**: `suds stores` refuses Volta's and asdf's dispatchers and Corepack's proxies. It also refuses an npm or pnpm wrapper that starts Node by itself. The store then reads as blocked with the reason. Suds 0.1.12 ran whichever launcher it found for a store's program. A store that only such a launcher serves needs an installation of its own tool that Suds discovers, as the stores guide describes.
 
 ### Fixed
 
@@ -271,7 +277,8 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Readable plans**: the reclaim table names the reason for each kept directory before its fact, and a store that Suds could not measure shows no size and one line of the failure. The default budget of ccache rises to 10 GiB, above the 5 GiB at which ccache bounds its own cache, so the plan no longer trims a cache at its own limit.
 - **Build state with a fetched repository**: `suds reclaim` kept every build directory that held a Git repository, which kept each CMake build that fetches a dependency. It now asks Git about each such repository and keeps the directory only where one holds a change or a commit that no remote and no tag holds. The development profile lists such a repository as part of its build state and as no checkout.
 
-[Unreleased]: https://github.com/pithecene/suds/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/pithecene/suds/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/pithecene/suds/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/pithecene/suds/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/pithecene/suds/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/pithecene/suds/compare/v0.1.9...v0.1.10

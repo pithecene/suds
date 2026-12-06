@@ -1061,6 +1061,13 @@ mod fixtures {
             File::open(&found).unwrap().sync_all().unwrap();
         }
         let meta = fs::symlink_metadata(&read).unwrap();
+        // APFS names the state of its answer only where the volume states
+        // every attribute of a file's sharing.
+        #[cfg(target_os = "macos")]
+        if !crate::clones::states_sharing(&found) || !crate::clones::states_sharing(&read) {
+            eprintln!("skipped evidence about another file: the volume leaves attributes out");
+            return;
+        }
 
         let open = |allocation: &super::Allocation| {
             assert_eq!(allocation.unshared_bytes, 0);
@@ -1085,6 +1092,23 @@ mod fixtures {
         assert_eq!(open(&evidence.allocation), Some(before));
         assert!(evidence.moved);
         assert!(evidence.shared.unwrap().is_empty());
+
+        // A path that names no file any more keeps its error, and the
+        // scan's reading stands as little.
+        fs::remove_file(&read).unwrap();
+        let evidence = crate::clones::evidence(&read, &meta, &|| false);
+        assert_eq!(open(&evidence.allocation), Some(before));
+        assert!(evidence.moved);
+        // The error reaches the measure where the measure makes the
+        // request itself, and the capture's failures elsewhere.
+        let kept = evidence.failures.len() + usize::from(evidence.shared.is_err());
+        assert!(kept >= 1, "the lost request keeps its error");
+        #[cfg(target_os = "macos")]
+        {
+            let state = crate::clones::State::of(&meta);
+            let placed = crate::clones::placed(&read, state, &|| false);
+            assert!(placed.moved && placed.failure.is_some());
+        }
     }
 
     /// A file that shares its blocks can change between the scan's reading
@@ -1442,6 +1466,8 @@ mod fixtures {
     fn a_link_in_the_way_to_a_directory_answers_no_identity() {
         use std::os::unix::fs::symlink;
 
+        use crate::clones::Held;
+
         let dir = TempDir::new().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         // The link stands in an earlier part of the directory's path, and
@@ -1456,11 +1482,23 @@ mod fixtures {
 
         for through in ["via/held/link", "last/link"] {
             let identity = crate::clones::holder_identity(&root.join(through), state);
-            assert_eq!(identity, Ok(None), "{through}");
+            assert_eq!(identity, Ok(Held::Unanswered), "{through}");
         }
         // The same entry by a path without a link answers on a Btrfs.
         let direct = crate::clones::holder_identity(&held.join("link"), state).unwrap();
-        assert_eq!(direct.is_some(), on_btrfs() && guarded_lookup());
+        let answered = matches!(direct, Held::Domain(_));
+        assert_eq!(answered, on_btrfs() && guarded_lookup());
+
+        // A name that holds another entry, or none, is no unanswered
+        // lookup: the scan's reading of the entry no longer stands.
+        if guarded_lookup() {
+            fs::remove_file(held.join("link")).unwrap();
+            let gone = crate::clones::holder_identity(&held.join("link"), state);
+            assert_eq!(gone, Ok(Held::Moved));
+            symlink("elsewhere", held.join("link")).unwrap();
+            let other = crate::clones::holder_identity(&held.join("link"), state);
+            assert_eq!(other, Ok(Held::Moved));
+        }
     }
 
     /// An entry with several links reaches its unit under each name even
@@ -1537,12 +1575,19 @@ mod fixtures {
         // answers no identity for it, and it answers one for a link that
         // it holds on its own device.
         let nested = crate::clones::State::of(&fs::symlink_metadata(&subvolume).unwrap());
-        assert_eq!(crate::clones::holder_identity(&subvolume, nested), Ok(None));
+        let unanswered = Ok(crate::clones::Held::Unanswered);
+        assert_eq!(
+            crate::clones::holder_identity(&subvolume, nested),
+            unanswered
+        );
         std::os::unix::fs::symlink("target", root.join("link")).unwrap();
         let link = crate::clones::State::of(&fs::symlink_metadata(root.join("link")).unwrap());
-        let identity = crate::clones::holder_identity(&root.join("link"), link).unwrap();
+        let identity = match crate::clones::holder_identity(&root.join("link"), link).unwrap() {
+            crate::clones::Held::Domain(filesystem) => Some(Domain::Filesystem(filesystem)),
+            _ => None,
+        };
         let expected = guarded_lookup().then_some(outer[0].allocation.domain);
-        assert_eq!(identity.map(Domain::Filesystem), expected);
+        assert_eq!(identity, expected);
     }
 
     /// The development scanner hands back one unit for each of its
@@ -1698,20 +1743,30 @@ mod fixtures {
             return;
         };
         let roots: Vec<std::path::PathBuf> = std::env::split_paths(&roots).collect();
-        let root = roots[0].as_path();
         let started = std::time::Instant::now();
         let mut scan = SharedScan::default().capturing();
+        // A root whose name holds no entry holds nothing. A root that
+        // stayed unread for another reason leaves the coverage incomplete.
+        let (mut absent, mut unread) = (0, 0);
         for root in &roots {
-            if scan.measure(root, Arc::new(|_| false)).is_none() {
-                println!("no measurement of {}", root.display());
+            let gone = || match fs::symlink_metadata(root) {
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                Ok(_) => false,
+            };
+            if gone() {
+                absent += 1;
+                println!("absent: {}", root.display());
+            } else if scan.measure(root, Arc::new(|_| false)).is_none() {
+                unread += 1;
+                println!("unread: {}", root.display());
             }
         }
         let units = scan.take_units();
         let captured = started.elapsed();
         println!("roots: {roots:?}");
         println!(
-            "capture: {captured:?}, complete: {}, traversal errors: {}, capture failures: {}",
-            units.iter().all(|unit| unit.complete),
+            "capture: {captured:?}, complete: {}, absent roots: {absent}, unread roots: {unread}, traversal errors: {}, capture failures: {}",
+            unread == 0 && units.iter().all(|unit| unit.complete),
             scan.error_count(),
             units.iter().map(|unit| unit.failure_count).sum::<u64>(),
         );
@@ -1734,19 +1789,32 @@ mod fixtures {
             units.iter().map(|unit| unit.invalidated).sum::<u64>()
         );
         println!("peak resident memory after the capture: {:?}", peak());
+        // A record names each object under each unit that observes it.
+        let references: u64 = units
+            .iter()
+            .map(|unit| {
+                let ids: std::collections::HashSet<_> =
+                    unit.observed.iter().map(|held| held.id).collect();
+                ids.len() as u64
+            })
+            .sum();
         let observed = flatten(units);
-        cardinalities(&observed);
+        cardinalities(&observed, references);
         report("with places", &observed);
         println!("peak resident memory after the bounds: {:?}", peak());
-        // A second and a third capture of the tree compare the evidence.
+        // A second and a third capture of the trees compare the evidence.
         // They raise the process's peak, so a run for the peak leaves
         // them out.
         if std::env::var_os("SUDS_SURVEY_COMPARE").is_none() {
             return;
         }
-        let survey = crate::scan::survey_allocation(root).unwrap();
-        println!("{survey:#?}");
-        attributes_alone(root, &observed);
+        for root in &roots {
+            match crate::scan::survey_allocation(root) {
+                Some(survey) => println!("{}: {survey:#?}", root.display()),
+                None => println!("{}: no survey", root.display()),
+            }
+        }
+        attributes_alone(&roots, &observed);
     }
 
     /// The greatest resident size of this process so far, in bytes, where
@@ -1771,10 +1839,10 @@ mod fixtures {
     }
 
     /// Prints how many facts of each form the record of `observed` holds,
-    /// one object once. The last figure sums each fact at its fixed width:
-    /// 70 bytes for an object and 16 for each place or group. It states the
-    /// record's volume and designs no format.
-    fn cardinalities(observed: &[Observation]) {
+    /// one object once, and two components of its volume. An object takes
+    /// 70 bytes there. A place, a group, and a unit's reference to an
+    /// object take 16 each. The figures design no format.
+    fn cardinalities(observed: &[Observation], references: u64) {
         let mut seen = std::collections::HashSet::new();
         let (mut objects, mut placed, mut places, mut groups) = (0_u64, 0_u64, 0_u64, 0_u64);
         let (mut unshared, mut open, mut estimated) = (0_u64, 0_u64, 0_u64);
@@ -1800,8 +1868,9 @@ mod fixtures {
             observed.len()
         );
         println!(
-            "record at fixed widths: {} bytes",
-            objects * 70 + (places + groups) * 16
+            "at fixed widths: the objects with their places and groups {} bytes, {references} references of units to objects {} bytes",
+            objects * 70 + (places + groups) * 16,
+            references * 16
         );
     }
 
@@ -1833,32 +1902,7 @@ mod fixtures {
     /// a check sees that the path named another tree, or lost an entry.
     fn capture_of(root: &Path) -> Result<Capture, String> {
         let failed = |step: &str, err: std::io::Error| format!("{step} {}: {err}", root.display());
-        // The directory's identity, or none where the name holds an entry
-        // that is no directory. An error of the reading is neither answer.
-        let directory = |step: &str| -> Result<Option<(u64, u64)>, String> {
-            let meta = fs::symlink_metadata(root).map_err(|err| failed(step, err))?;
-            Ok(meta.is_dir().then_some((meta.dev(), meta.ino())))
-        };
-        // No named part of the root's path may be a link. A part that only
-        // steps up or stays names no entry of its own.
-        let spelled = std::path::absolute(root).map_err(|err| failed("spelling", err))?;
-        let mut part = std::path::PathBuf::new();
-        for component in spelled.components() {
-            part.push(component);
-            if matches!(component, std::path::Component::Normal(_)) {
-                let meta = fs::symlink_metadata(&part).map_err(|err| failed("reading", err))?;
-                if meta.is_symlink() {
-                    return Err(format!(
-                        "{} holds the link {}",
-                        root.display(),
-                        part.display()
-                    ));
-                }
-            }
-        }
-        let Some(held) = directory("reading")? else {
-            return Err(format!("{} is no directory", root.display()));
-        };
+        let held = directory_at(root)?;
         let mut children = Vec::new();
         for entry in fs::read_dir(root).map_err(|err| failed("listing", err))? {
             children.push(entry.map_err(|err| failed("listing", err))?.path());
@@ -1892,7 +1936,7 @@ mod fixtures {
                 _ => unmeasured += 1,
             }
         }
-        if directory("reading again")? != Some(held) {
+        if directory_at(root)? != held {
             return Err(format!("{} changed under the capture", root.display()));
         }
         Ok(Capture {
@@ -1903,10 +1947,69 @@ mod fixtures {
         })
     }
 
+    /// The identity of the directory at `root`, which no link in its path
+    /// reaches. An error of a reading is no answer.
+    fn directory_at(root: &Path) -> Result<(u64, u64), String> {
+        let failed = |step: &str, err: std::io::Error| format!("{step} {}: {err}", root.display());
+        // No named part of the root's path may be a link. A part that only
+        // steps up or stays names no entry of its own.
+        let spelled = std::path::absolute(root).map_err(|err| failed("spelling", err))?;
+        let mut part = std::path::PathBuf::new();
+        for component in spelled.components() {
+            part.push(component);
+            if matches!(component, std::path::Component::Normal(_)) {
+                let meta = fs::symlink_metadata(&part).map_err(|err| failed("reading", err))?;
+                if meta.is_symlink() {
+                    return Err(format!(
+                        "{} holds the link {}",
+                        root.display(),
+                        part.display()
+                    ));
+                }
+            }
+        }
+        let meta = fs::symlink_metadata(root).map_err(|err| failed("reading", err))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is no directory", root.display()));
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+
     /// One capture of each tree that `roots` names, as one record. The
     /// units of two roots never share a start.
     fn captures_of(roots: &[std::path::PathBuf]) -> Result<Vec<Capture>, String> {
         roots.iter().map(|root| capture_of(root)).collect()
+    }
+
+    /// The ranges that `extents` cover, in order, with no two that touch.
+    fn union_of(extents: &[super::Extent]) -> Vec<(u64, u64)> {
+        let mut spans: Vec<(u64, u64)> = extents
+            .iter()
+            .map(|extent| (extent.start, extent.start + extent.length))
+            .collect();
+        spans.sort_unstable();
+        let mut union: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in spans {
+            match union.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => union.push((start, end)),
+            }
+        }
+        union
+    }
+
+    /// Whether two observations of one object agree, as the reference reads
+    /// them: by the change time and by the allocation, however each cuts
+    /// its places.
+    fn agree(one: &Observation, other: &Observation) -> bool {
+        let (a, b) = (&one.allocation, &other.allocation);
+        one.changed == other.changed
+            && a.domain == b.domain
+            && a.unshared_bytes == b.unshared_bytes
+            && a.equivalence == b.equivalence
+            && a.unestablished_bytes == b.unestablished_bytes
+            && a.estimated_bytes == b.estimated_bytes
+            && union_of(&a.extents) == union_of(&b.extents)
     }
 
     /// What decision 0008's rules leave of a record of units.
@@ -1919,25 +2022,27 @@ mod fixtures {
         conflicts: usize,
         /// The clone groups whose members state unequal sizes.
         unequal: usize,
-        /// The units whose own capture found an observation invalid.
+        /// The units whose own capture found an observation invalid, and
+        /// those observations.
         moved: usize,
+        invalidated: u64,
         /// The new observations of sharing whose partner the record holds
         /// by no place and no group.
         lonely: usize,
+        /// The new observations with a place that no other object holds,
+        /// where the provider leaves open whether two objects share it.
+        ambiguous: usize,
         /// The units whose unshared bytes such an observation revokes, and
-        /// those bytes.
+        /// those bytes, one object once.
         revoked: usize,
         revoked_bytes: u64,
     }
 
-    /// Applies decision 0008's invalidation rules to `record`. The units of
-    /// `fresh` hold the observations that arrived after `earlier`, so only
-    /// their new observations of sharing revoke what the domain held.
-    fn standing(
-        record: &Units,
-        fresh: &std::collections::BTreeSet<std::path::PathBuf>,
-        earlier: &Units,
-    ) -> Standing {
+    /// Applies decision 0008's invalidation rules to `record`. An
+    /// observation that `earlier` lacks is new, and its sharing without a
+    /// partner revokes every unshared byte of its domain. With `strict`, a
+    /// place of open sharing that no other object holds revokes too.
+    fn standing(record: &Units, earlier: &Units, strict: bool) -> Standing {
         use std::collections::{BTreeSet, HashMap, HashSet};
 
         let mut standing = Standing::default();
@@ -1953,6 +2058,7 @@ mod fixtures {
         for (start, unit) in record {
             if unit.invalidated > 0 {
                 standing.moved += 1;
+                standing.invalidated += unit.invalidated;
                 standing.dirty.insert(start.clone());
             }
         }
@@ -1965,7 +2071,7 @@ mod fixtures {
                     objects
                         .entry(observation.id)
                         .or_insert((observation, BTreeSet::new(), false));
-                held.2 |= held.0 != observation;
+                held.2 |= !agree(held.0, observation);
                 held.1.insert(start.as_path());
             }
         }
@@ -1977,7 +2083,8 @@ mod fixtures {
                     .extend(units.iter().map(|unit| unit.to_path_buf()));
             }
         }
-        // Each object once: its group's sizes, and the places of its domain.
+        // Each object in one state, once: its group's sizes, and the places
+        // of its domain. An object in two states proves no partner.
         #[derive(Default)]
         struct Group<'a> {
             sizes: HashSet<u64>,
@@ -1986,7 +2093,10 @@ mod fixtures {
         }
         let mut sizes: HashMap<(u64, u64), Group> = HashMap::new();
         let mut spans: Vec<(u64, u64, u64)> = Vec::new();
-        for (observation, units, _) in objects.values() {
+        for (observation, units, conflicting) in objects.values() {
+            if *conflicting {
+                continue;
+            }
             let allocation = &observation.allocation;
             let domain = number(allocation.domain);
             if let Some(group) = allocation.equivalence {
@@ -1995,8 +2105,8 @@ mod fixtures {
                 held.members += 1;
                 held.units.extend(units.iter().copied());
             }
-            for extent in &allocation.extents {
-                spans.push((domain, extent.start, extent.start + extent.length));
+            for (start, end) in union_of(&allocation.extents) {
+                spans.push((domain, start, end));
             }
         }
         for group in sizes.values() {
@@ -2026,13 +2136,15 @@ mod fixtures {
         for observation in earlier.values().flat_map(|unit| &unit.observed) {
             known.entry(observation.id).or_default().push(observation);
         }
+        // Linux maps a place only for a shared extent. APFS maps every run
+        // of a file that may share, so a lone place there may be private.
+        let places_prove_sharing = !cfg!(target_os = "macos");
         let mut revoking = HashSet::new();
         let mut counted = HashSet::new();
-        let arrived = record.iter().filter(|(start, _)| fresh.contains(*start));
-        for observation in arrived.flat_map(|(_, unit)| &unit.observed) {
+        for observation in record.values().flat_map(|unit| &unit.observed) {
             let old = known
                 .get(&observation.id)
-                .is_some_and(|held| held.contains(&observation));
+                .is_some_and(|held| held.iter().any(|held| agree(held, observation)));
             if old || !counted.insert(observation.id) {
                 continue;
             }
@@ -2043,25 +2155,39 @@ mod fixtures {
                     .uncovered(domain, (extent.start, extent.length))
                     .is_empty()
             });
-            let single = allocation
-                .equivalence
-                .is_some_and(|group| sizes[&(domain, group.group)].members < 2);
-            if alone || single {
+            // A group gives a partner only where two members agree.
+            let single = allocation.equivalence.is_some_and(|group| {
+                sizes
+                    .get(&(domain, group.group))
+                    .is_none_or(|held| held.members < 2 || held.sizes.len() > 1)
+            });
+            if single || (alone && places_prove_sharing) {
                 standing.lonely += 1;
                 revoking.insert(domain);
+            } else if alone {
+                standing.ambiguous += 1;
+                if strict {
+                    revoking.insert(domain);
+                }
             }
         }
+        // The captures of one round follow each other, so a unit of the
+        // same round can hold bytes from before the sharing. Every unit of
+        // the domain therefore refreshes.
+        let mut seen = HashSet::new();
         for (start, unit) in record {
-            if fresh.contains(start) {
-                continue;
+            let mut bytes = 0_u64;
+            let mut holds = false;
+            for observation in &unit.observed {
+                let allocation = &observation.allocation;
+                if allocation.unshared_bytes > 0 && revoking.contains(&number(allocation.domain)) {
+                    holds = true;
+                    if seen.insert(observation.id) {
+                        bytes += allocation.unshared_bytes;
+                    }
+                }
             }
-            let bytes: u64 = unit
-                .observed
-                .iter()
-                .filter(|observation| revoking.contains(&number(observation.allocation.domain)))
-                .map(|observation| observation.allocation.unshared_bytes)
-                .sum();
-            if bytes > 0 {
+            if holds {
                 standing.revoked += 1;
                 standing.revoked_bytes += bytes;
                 standing.dirty.insert(start.clone());
@@ -2088,25 +2214,68 @@ mod fixtures {
             .sum()
     }
 
-    /// Measures the units at `starts` again, into `record`, and returns
-    /// the time. A start that holds no entry any more leaves the record.
+    /// The roots of a record, each with the identity of its directory.
+    type Roots = std::collections::BTreeMap<std::path::PathBuf, (u64, u64)>;
+
+    /// Whether a refresh may measure the unit at `start`: its root is still
+    /// the directory that the record read, and no mount stands at the
+    /// start. The answer is none where the start holds no entry.
+    fn measurable(start: &Path, roots: &Roots) -> Option<bool> {
+        let root = start.parent().and_then(|root| roots.get_key_value(root));
+        let Some((root, held)) = root else {
+            return Some(false);
+        };
+        if directory_at(root) != Ok(*held) {
+            return Some(false);
+        }
+        match fs::symlink_metadata(start) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(false),
+            Ok(_) => Some(matches!(crate::scan::mount_at(start), Ok(false))),
+        }
+    }
+
+    /// Measures the units at `starts` again, into `record`, within the
+    /// roots that the record read. A start that holds no entry leaves the
+    /// record. The answer holds the time, and each start that no
+    /// measurement could read. The unit of such a start keeps its state.
     fn refresh(
         record: &mut Units,
         starts: &std::collections::BTreeSet<std::path::PathBuf>,
-    ) -> std::time::Duration {
+        roots: &Roots,
+    ) -> (
+        std::time::Duration,
+        std::collections::BTreeSet<std::path::PathBuf>,
+    ) {
         let started = std::time::Instant::now();
         let mut scan = SharedScan::default().capturing();
+        let mut unread = std::collections::BTreeSet::new();
         for start in starts {
-            record.remove(start);
-            if fs::symlink_metadata(start).is_err() {
-                continue;
+            match measurable(start, roots) {
+                None => {
+                    record.remove(start);
+                    continue;
+                }
+                Some(false) => {
+                    unread.insert(start.clone());
+                    continue;
+                }
+                Some(true) => {}
             }
             scan.measure(start, Arc::new(|_| false));
-            if let Some(unit) = scan.take_units().pop() {
-                record.insert(unit.start.clone(), unit);
+            let measured = scan.take_units().pop();
+            // A mount or another root that arrived under the measurement
+            // leaves the unit unread.
+            match (measured, measurable(start, roots)) {
+                (Some(unit), Some(true)) => {
+                    record.insert(unit.start.clone(), unit);
+                }
+                _ => {
+                    unread.insert(start.clone());
+                }
             }
         }
-        started.elapsed()
+        (started.elapsed(), unread)
     }
 
     /// Prints what the churn of the trees that `SUDS_SURVEY_ROOT` names
@@ -2149,6 +2318,10 @@ mod fixtures {
             println!("no reading: another directory took a root's name between captures");
             return;
         }
+        let held: Roots = roots.iter().cloned().zip(held(&first)).collect();
+        // An open place of APFS revokes only on request, since the
+        // provider leaves open whether two objects share such a place.
+        let strict = std::env::var_os("SUDS_CHURN_STRICT").is_some();
         // A unit that read a part of its tree, or lost a request, states
         // less than its tree holds, so each capture states its coverage.
         for (name, captures) in [("first", &first), ("second", &second)] {
@@ -2173,12 +2346,13 @@ mod fixtures {
             .collect();
 
         // A unit changed where the two captures hold other observations
-        // for it. An object's state is its change time and its evidence.
+        // for it, or where the later capture found one of its own invalid.
         let changed = |earlier: &Units, later: &Units| -> HashSet<std::path::PathBuf> {
             let differs = |start: &std::path::PathBuf, unit: &crate::scan::CapturedUnit| {
-                earlier
-                    .get(start)
-                    .is_none_or(|held| held.observed != unit.observed)
+                unit.invalidated > 0
+                    || earlier
+                        .get(start)
+                        .is_none_or(|held| held.observed != unit.observed)
             };
             later
                 .iter()
@@ -2204,15 +2378,18 @@ mod fixtures {
         // The record after the refresh that a change of a unit schedules:
         // the earlier observations, with each changed unit's later ones.
         let mut record = earlier.clone();
-        let mut fresh = BTreeSet::new();
+        let mut unread = BTreeSet::new();
         let (mut cost, mut bytes) = (std::time::Duration::ZERO, 0_u64);
         for start in &moved {
-            record.remove(start);
             if let Some(unit) = later.get(start) {
                 cost += spent.get(start).copied().unwrap_or_default();
                 bytes += counted_bytes(unit);
                 record.insert(start.clone(), unit.clone());
-                fresh.insert(start.clone());
+            } else if measurable(start, &held).is_none() {
+                // Only a start that holds no entry leaves the record.
+                record.remove(start);
+            } else {
+                unread.insert(start.clone());
             }
         }
         println!(
@@ -2248,38 +2425,47 @@ mod fixtures {
         // round can find new work.
         let mut before = earlier;
         for round in 1..=4 {
-            let left = standing(&record, &fresh, &before);
-            let bytes: u64 = left
-                .dirty
+            let left = standing(&record, &before, strict);
+            let dirty: BTreeSet<_> = left.dirty.union(&unread).cloned().collect();
+            let bytes: u64 = dirty
                 .iter()
                 .filter_map(|start| record.get(start))
                 .map(counted_bytes)
                 .sum();
             println!(
-                "round {round}: {} units unqualified of {}, {bytes} counted bytes",
-                left.dirty.len(),
-                record.len()
+                "round {round}: {} units unqualified of {}, {bytes} counted bytes, {} of them unread",
+                dirty.len(),
+                record.len(),
+                unread.len()
             );
             println!(
-                "round {round}: {} conflicting objects, {} unequal groups, {} units with a changed entry",
-                left.conflicts, left.unequal, left.moved
+                "round {round}: {} conflicting objects, {} unequal groups, {} observations in {} units changed under their capture",
+                left.conflicts, left.unequal, left.invalidated, left.moved
             );
             println!(
-                "round {round}: {} new observations of sharing without a partner revoke {} unshared bytes in {} units",
-                left.lonely, left.revoked_bytes, left.revoked
+                "round {round}: {} new observations of sharing without a partner, {} new places of open sharing that no other object holds (strict: {strict})",
+                left.lonely, left.ambiguous
             );
-            if left.dirty.is_empty() {
+            println!(
+                "round {round}: {} unshared bytes revoked in {} units",
+                left.revoked_bytes, left.revoked
+            );
+            if dirty.is_empty() {
                 println!("round {round}: the record qualifies");
                 let observed: Vec<Observation> = flatten(record.into_values().collect());
                 report("the record", &observed);
                 return;
             }
+            // A fourth refresh would leave a record that no round reads.
+            if round == 4 {
+                break;
+            }
             before = record.clone();
-            let cost = refresh(&mut record, &left.dirty);
+            let (cost, missed) = refresh(&mut record, &dirty, &held);
             println!("round {round}: refresh of those units {cost:?}");
-            fresh = left.dirty;
+            unread = missed;
         }
-        println!("the record did not qualify within four rounds");
+        println!("the record did not qualify after three refreshes");
     }
 
     /// Prints the bounds of `observed` as one unit, or the conflicts that
@@ -2305,13 +2491,17 @@ mod fixtures {
         println!("{label}: bounds in {:?}", started.elapsed());
     }
 
-    /// Captures `root` again from the attributes of APFS alone, and prints
-    /// the bounds of that evidence for a comparison on one tree.
+    /// Captures `roots` again from the attributes of APFS alone, and prints
+    /// the bounds of that evidence for a comparison on the same trees.
     #[cfg(target_os = "macos")]
-    fn attributes_alone(root: &Path, placed: &[Observation]) {
+    fn attributes_alone(roots: &[std::path::PathBuf], placed: &[Observation]) {
         let started = std::time::Instant::now();
         let mut scan = SharedScan::default().capturing().without_places();
-        scan.measure(root, Arc::new(|_| false)).unwrap();
+        for root in roots {
+            if scan.measure(root, Arc::new(|_| false)).is_none() {
+                println!("attributes alone, no measurement of {}", root.display());
+            }
+        }
         let units = scan.take_units();
         println!(
             "attributes alone, capture: {:?}, complete: {}, traversal errors: {}, capture failures: {}",
@@ -2387,5 +2577,5 @@ mod fixtures {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn attributes_alone(_root: &Path, _placed: &[Observation]) {}
+    fn attributes_alone(_roots: &[std::path::PathBuf], _placed: &[Observation]) {}
 }

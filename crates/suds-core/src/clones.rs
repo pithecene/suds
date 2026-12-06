@@ -252,7 +252,9 @@ pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> P
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match open(path, flags, Mode::empty()) {
         Ok(file) => file,
-        Err(errno) => return failed(errno),
+        // A path that names the file no longer keeps its error, and the
+        // scan's reading of the file no longer stands.
+        Err(errno) => return answer(None, Some(errno.into()), names_another(errno)),
     };
     let opened = match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => opened,
@@ -368,13 +370,33 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool
         // longer stands, so even its count is an estimate.
         Ok(Some(_)) => (Allocation::estimated(domain, state.allocated), None, true),
         Ok(None) => (open(), None, false),
+        // A path that names the file no longer keeps its error too.
+        Err(err) if rustix::io::Errno::from_io_error(&err).is_some_and(names_another) => (
+            Allocation::estimated(domain, state.allocated),
+            Some(err),
+            true,
+        ),
         Err(err) => (open(), Some(err), false),
     };
+    // The measure's own lookup can find another file at the path after the
+    // first lookup found the file that the scan read.
+    let (shared, replaced) = match clone_extent(path, meta) {
+        Ok(Some(shared)) => (Ok(shared), false),
+        Ok(None) => (Ok(Vec::new()), true),
+        Err(err) => {
+            let gone = rustix::io::Errno::from_io_error(&err).is_some_and(names_another);
+            (Err(err), gone)
+        }
+    };
     Evidence {
-        shared: shared(path, meta),
-        allocation,
+        shared,
+        allocation: if replaced && !moved {
+            Allocation::estimated(domain, state.allocated)
+        } else {
+            allocation
+        },
         failures: failure.into_iter().collect(),
-        moved,
+        moved: moved || replaced,
     }
 }
 
@@ -432,11 +454,13 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
         Ok(file) => file,
         Err(errno) => {
             let (shared, failure) = common(errno);
+            // A path that names the file no longer keeps its error, and
+            // the scan's reading of the file no longer stands.
             return Evidence {
                 shared,
                 allocation: estimate(device),
                 failures: failure.into_iter().collect(),
-                moved: false,
+                moved: names_another(errno),
             };
         }
     };
@@ -564,15 +588,12 @@ pub(crate) fn holder_of(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
 /// device. The kernel resolves the directory through no link, and the
 /// entry across no mount. A refusal on either ground answers none.
 #[cfg(target_os = "linux")]
-pub(crate) fn holder_identity(
-    path: &Path,
-    state: State,
-) -> Result<Option<[u8; 16]>, rustix::io::Errno> {
+pub(crate) fn holder_identity(path: &Path, state: State) -> Result<Held, rustix::io::Errno> {
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fstat, openat2};
     use rustix::io::Errno;
 
     let Some((holder, name)) = holder_of(path) else {
-        return Ok(None);
+        return Ok(Held::Unanswered);
     };
     // A link in the path, a mount at the name, and a kernel without the
     // guarded lookup each leave the identity unanswered, and none is an
@@ -591,19 +612,49 @@ pub(crate) fn holder_identity(
         ResolveFlags::NO_SYMLINKS,
     );
     let Some(holder) = guarded(opened)? else {
-        return Ok(None);
+        return Ok(Held::Unanswered);
     };
     // The entry that the held directory names proves that this directory
     // holds the object, whatever its path names by now.
     let entry = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let within = ResolveFlags::NO_XDEV | ResolveFlags::BENEATH;
-    let Some(entry) = guarded(openat2(&holder, name, entry, Mode::empty(), within))? else {
-        return Ok(None);
+    let entry = match openat2(&holder, name, entry, Mode::empty(), within) {
+        // The directory holds the name no longer.
+        Err(Errno::NOENT) => return Ok(Held::Moved),
+        opened => guarded(opened)?,
     };
-    if opened_state(&fstat(&entry)?) != state || fstat(&holder)?.st_dev != state.device {
-        return Ok(None);
+    let Some(entry) = entry else {
+        return Ok(Held::Unanswered);
+    };
+    if opened_state(&fstat(&entry)?) != state {
+        return Ok(Held::Moved);
     }
-    map::filesystem(&holder)
+    if fstat(&holder)?.st_dev != state.device {
+        return Ok(Held::Unanswered);
+    }
+    Ok(map::filesystem(&holder)?.map_or(Held::Unanswered, Held::Domain))
+}
+
+/// What an entry's directory answers of the Btrfs that holds the entry.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// The identity of the filesystem, which names the entry's domain.
+    Domain([u8; 16]),
+    /// No guarded lookup reached the entry, or the filesystem names none.
+    Unanswered,
+    /// The directory holds another entry at the name, or none, so the
+    /// scan's reading of the entry no longer stands.
+    Moved,
+}
+
+/// Whether the error of an open shows that the path names the file that
+/// the scan read no longer: no entry, no directory above it, or a link.
+#[cfg(unix)]
+fn names_another(errno: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+
+    matches!(errno, Errno::NOENT | Errno::NOTDIR | Errno::LOOP)
 }
 
 /// The allocation of an entry that is no regular file, with the error of a
@@ -641,7 +692,9 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
         Mode::empty(),
     ) {
         Ok(file) => file,
-        Err(errno) => return estimate(Some(errno), false),
+        // A path that names the entry no longer keeps its error, and the
+        // scan's reading of the entry no longer stands.
+        Err(errno) => return estimate(Some(errno), names_another(errno)),
     };
     match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => {}
@@ -655,8 +708,9 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
         match map::is_btrfs(&file) {
             Ok(false) => Ok(None),
             Ok(true) => match holder_identity(path, state) {
-                Ok(Some(filesystem)) => Ok(Some(filesystem)),
-                Ok(None) => return estimate(None, false),
+                Ok(Held::Domain(filesystem)) => Ok(Some(filesystem)),
+                Ok(Held::Unanswered) => return estimate(None, false),
+                Ok(Held::Moved) => return estimate(None, true),
                 Err(errno) => Err(errno),
             },
             Err(errno) => Err(errno),
@@ -950,20 +1004,35 @@ mod map {
 /// A file below the floor counts in full.
 #[cfg(target_os = "macos")]
 pub(crate) fn shared(path: &Path, meta: &Metadata) -> io::Result<Vec<Extent>> {
+    Ok(clone_extent(path, meta)?.unwrap_or_default())
+}
+
+/// Whether APFS states every attribute of the sharing of the file at
+/// `path`, so a fixture knows what the capture can prove of it.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn states_sharing(path: &Path) -> bool {
+    matches!(apfs::sharing(path), Ok(Some(_)))
+}
+
+/// The extent of `shared`, or none where another entry took the path
+/// since the scan read `meta`.
+#[cfg(target_os = "macos")]
+fn clone_extent(path: &Path, meta: &Metadata) -> io::Result<Option<Vec<Extent>>> {
     use std::os::unix::fs::MetadataExt;
 
     if meta.blocks() == 0 || meta.len() < FLOOR {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let Some(clones) = apfs::clones(path)? else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
-    // Another entry may have taken the path since the scan read `meta`.
     if (clones.device, clones.inode) != (meta.dev(), meta.ino()) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let bytes = clones.bytes.min(meta.blocks() * 512);
-    Ok(apfs::extent(clones.number, bytes).into_iter().collect())
+    Ok(Some(
+        apfs::extent(clones.number, bytes).into_iter().collect(),
+    ))
 }
 
 /// The attributes by which APFS names a file's clones.

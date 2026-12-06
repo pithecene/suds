@@ -1695,19 +1695,31 @@ mod fixtures {
     /// is its own unit. The scan reads by path. The capture is none where
     /// a check sees that the path named another tree, or lost an entry.
     fn capture_of(root: &Path) -> Result<Capture, String> {
-        let directory = |path: &Path| {
-            let meta = fs::symlink_metadata(path).ok()?;
-            meta.is_dir().then_some((meta.dev(), meta.ino()))
-        };
         let failed = |step: &str, err: std::io::Error| format!("{step} {}: {err}", root.display());
-        // A root that resolves to its own absolute spelling holds no link
-        // in any part.
+        // The directory's identity, or none where the name holds an entry
+        // that is no directory. An error of the reading is neither answer.
+        let directory = |step: &str| -> Result<Option<(u64, u64)>, String> {
+            let meta = fs::symlink_metadata(root).map_err(|err| failed(step, err))?;
+            Ok(meta.is_dir().then_some((meta.dev(), meta.ino())))
+        };
+        // No named part of the root's path may be a link. A part that only
+        // steps up or stays names no entry of its own.
         let spelled = std::path::absolute(root).map_err(|err| failed("spelling", err))?;
-        let resolved = fs::canonicalize(root).map_err(|err| failed("resolving", err))?;
-        if resolved != spelled {
-            return Err(format!("{} holds a link", root.display()));
+        let mut part = std::path::PathBuf::new();
+        for component in spelled.components() {
+            part.push(component);
+            if matches!(component, std::path::Component::Normal(_)) {
+                let meta = fs::symlink_metadata(&part).map_err(|err| failed("reading", err))?;
+                if meta.is_symlink() {
+                    return Err(format!(
+                        "{} holds the link {}",
+                        root.display(),
+                        part.display()
+                    ));
+                }
+            }
         }
-        let Some(held) = directory(root) else {
+        let Some(held) = directory("reading")? else {
             return Err(format!("{} is no directory", root.display()));
         };
         let mut children = Vec::new();
@@ -1740,7 +1752,7 @@ mod fixtures {
                 _ => unmeasured += 1,
             }
         }
-        if directory(root) != Some(held) {
+        if directory("reading again")? != Some(held) {
             return Err(format!("{} changed under the capture", root.display()));
         }
         Ok(Capture {

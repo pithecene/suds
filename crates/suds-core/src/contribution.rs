@@ -2059,7 +2059,22 @@ mod fixtures {
     /// The identity of the directory at `root`, which no link in its path
     /// reaches. An error of a reading is no answer.
     fn directory_at(root: &Path) -> Result<(u64, u64), String> {
+        let Some(meta) = entry_at(root)? else {
+            return Err(format!("{} names no entry", root.display()));
+        };
+        if !meta.is_dir() {
+            return Err(format!("{} is no directory", root.display()));
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    /// The entry at `root`, which no link in its path reaches, or none
+    /// where a part of that path names no entry.
+    fn entry_at(root: &Path) -> Result<Option<fs::Metadata>, String> {
         let failed = |step: &str, err: std::io::Error| format!("{step} {}: {err}", root.display());
+        if root.as_os_str().is_empty() {
+            return Err("an empty path names no root".to_owned());
+        }
         // No named part of the root's path may be a link. A part that only
         // steps up or stays names no entry of its own.
         let spelled = std::path::absolute(root).map_err(|err| failed("spelling", err))?;
@@ -2067,7 +2082,11 @@ mod fixtures {
         for component in spelled.components() {
             part.push(component);
             if matches!(component, std::path::Component::Normal(_)) {
-                let meta = fs::symlink_metadata(&part).map_err(|err| failed("reading", err))?;
+                let meta = match fs::symlink_metadata(&part) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(failed("reading", err)),
+                };
                 if meta.is_symlink() {
                     return Err(format!(
                         "{} holds the link {}",
@@ -2077,11 +2096,11 @@ mod fixtures {
                 }
             }
         }
-        let meta = fs::symlink_metadata(root).map_err(|err| failed("reading", err))?;
-        if !meta.is_dir() {
-            return Err(format!("{} is no directory", root.display()));
+        match fs::symlink_metadata(root) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(failed("reading", err)),
         }
-        Ok((meta.dev(), meta.ino()))
     }
 
     /// One capture of each tree that `roots` names, as one record. The
@@ -2617,8 +2636,8 @@ mod fixtures {
         let mut causes = std::collections::BTreeMap::new();
         let mut holding = std::collections::BTreeSet::new();
         // An estimate stays with its object, so a second link adds its
-        // unit and no second count.
-        let mut seen = std::collections::HashSet::new();
+        // unit and its cause, and no second count.
+        let mut objects = std::collections::BTreeMap::new();
         for (start, unit) in record {
             for observation in &unit.observed {
                 let allocation = &observation.allocation;
@@ -2626,16 +2645,20 @@ mod fixtures {
                     continue;
                 };
                 holding.insert(start.clone());
-                if !seen.insert(observation.id) {
-                    continue;
-                }
                 let cause = allocation
                     .unproven
                     .map_or_else(|| "Unstated".to_owned(), |cause| format!("{cause:?}"));
-                let held: &mut (u64, u64) = causes.entry(cause).or_default();
-                held.0 += 1;
-                held.1 += bytes;
+                let held: &mut (u64, std::collections::BTreeSet<String>) =
+                    objects.entry(observation.id).or_default();
+                held.0 = held.0.max(bytes);
+                held.1.insert(cause);
             }
+        }
+        for (bytes, named) in objects.into_values() {
+            let named: Vec<String> = named.into_iter().collect();
+            let held: &mut (u64, u64) = causes.entry(named.join("+")).or_default();
+            held.0 += 1;
+            held.1 += bytes;
         }
         (causes, holding)
     }
@@ -2693,23 +2716,35 @@ mod fixtures {
         let began = Instant::now();
         // A stated value that names no way or no count would run another
         // experiment under this one's name, so only an absent one defaults.
-        let mode = std::env::var("SUDS_SURVEY_MODE").unwrap_or_else(|_| "places".to_owned());
+        let stated = |name: &str| match std::env::var(name) {
+            Ok(text) => Some(text),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => panic!("{name}: {err}"),
+        };
+        let mode = stated("SUDS_SURVEY_MODE").unwrap_or_else(|| "places".to_owned());
         assert!(
             ["attributes", "places", "refined"].contains(&mode.as_str()),
             "SUDS_SURVEY_MODE names no way: {mode}"
         );
-        let ceiling: u64 = match std::env::var("SUDS_SURVEY_CEILING") {
-            Ok(text) => text.parse().expect("SUDS_SURVEY_CEILING states bytes"),
-            Err(_) => 536_870_912_000,
-        };
+        let ceiling: u64 = stated("SUDS_SURVEY_CEILING").map_or(536_870_912_000, |text| {
+            text.parse().expect("SUDS_SURVEY_CEILING states bytes")
+        });
         // The shares of the pressure policy's default thresholds.
         let thresholds = [ceiling / 100 * 80, ceiling / 100 * 95];
+        // One root's unit with the capture's traversal errors. A root whose
+        // name holds no entry answers none, and it holds nothing.
         let unit_of = |root: &Path, places: bool| {
+            match entry_at(root) {
+                Ok(Some(_)) => {}
+                Ok(None) => return (Ok(None), 0),
+                Err(reason) => return (Err(reason), 0),
+            }
             let scan = SharedScan::default().capturing();
             let mut scan = if places { scan } else { scan.without_places() };
-            scan.measure(root, Arc::new(|_| false))?;
-            let errors = scan.error_count();
-            Some((scan.take_units().pop()?, errors))
+            let read = scan.measure(root, Arc::new(|_| false)).is_some();
+            let unit = scan.take_units().pop().filter(|_| read);
+            let unit = unit.ok_or_else(|| format!("no reading of {}", root.display()));
+            (unit.map(Some), scan.error_count())
         };
         let mut record = Units::new();
         let mut captured = Duration::ZERO;
@@ -2717,19 +2752,20 @@ mod fixtures {
         let (mut unread, mut errors, mut invalidated, mut failures) = (0_u32, 0, 0, 0);
         let started = Instant::now();
         for root in &roots {
-            if let Some((unit, lost)) = unit_of(root, mode == "places") {
-                errors += lost;
-                invalidated += unit.invalidated;
-                failures += unit.failure_count;
-                record.insert(root.clone(), unit);
-                continue;
+            let (read, lost) = unit_of(root, mode == "places");
+            errors += lost;
+            match read {
+                Ok(Some(unit)) => {
+                    invalidated += unit.invalidated;
+                    failures += unit.failure_count;
+                    record.insert(root.clone(), unit);
+                }
+                Ok(None) => println!("absent: {}", root.display()),
+                Err(reason) => {
+                    unread += 1;
+                    println!("unread: {reason}");
+                }
             }
-            // A root whose name holds no entry holds nothing.
-            let absent = fs::symlink_metadata(root)
-                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-            unread += u32::from(!absent);
-            let state = if absent { "absent" } else { "unread" };
-            println!("{state}: {}", root.display());
         }
         captured += started.elapsed();
         let complete =
@@ -2771,18 +2807,26 @@ mod fixtures {
                     break;
                 }
                 let started = Instant::now();
-                let Some((unit, lost)) = unit_of(root.as_path(), true) else {
-                    // The root keeps the evidence of its attributes.
-                    println!("not mapped: {}", root.display());
-                    continue;
-                };
+                let (read, lost) = unit_of(root.as_path(), true);
                 let spent = started.elapsed();
                 captured += spent;
-                mapped += 1;
                 errors += lost;
-                invalidated += unit.invalidated;
-                failures += unit.failure_count;
-                record.insert(root.clone(), unit);
+                // The earlier reading of a root that left, or that no
+                // capture reads now, proves nothing of the root.
+                record.remove(&root);
+                match read {
+                    Ok(Some(unit)) => {
+                        mapped += 1;
+                        invalidated += unit.invalidated;
+                        failures += unit.failure_count;
+                        record.insert(root.clone(), unit);
+                    }
+                    Ok(None) => println!("absent: {}", root.display()),
+                    Err(reason) => {
+                        unread += 1;
+                        println!("unread: {reason}");
+                    }
+                }
                 whole = bounds_as_one(&record);
                 println!(
                     "mapped {} of width {width} in {spent:?}: {whole:?}",
@@ -2883,11 +2927,12 @@ mod fixtures {
             }
             let since = Instant::now();
             let (mut spent, mut refreshed, mut back) = (Duration::ZERO, 0_usize, false);
+            let mut covered = false;
             for attempt in 1..=12 {
+                rest();
                 if began.elapsed() >= window {
                     break;
                 }
-                rest();
                 let (cost, unread) = refresh(&mut record, &holding, &held);
                 spent += cost;
                 refreshed += holding.len();
@@ -2899,6 +2944,11 @@ mod fixtures {
                     holding.len(),
                     unread.len()
                 );
+                // A bound covers the trees only where the record holds
+                // every unit of them whole.
+                covered = unmeasured == 0
+                    && unread.is_empty()
+                    && record.values().all(|unit| unit.complete);
                 // A unit that no refresh could read stays to refresh.
                 holding = next;
                 holding.extend(unread);
@@ -2907,10 +2957,12 @@ mod fixtures {
                     break;
                 }
             }
-            recovered += u32::from(back);
+            recovered += u32::from(back && covered);
+            narrow += u32::from(back && !covered);
             lost += u32::from(!back);
             println!(
-                "  upper bound back: {back}, after {:?}, {refreshed} unit refreshes in {spent:?}",
+                "  upper bound back: {back}, of the whole trees: {}, after {:?}, {refreshed} unit refreshes in {spent:?}",
+                back && covered,
                 since.elapsed()
             );
         }

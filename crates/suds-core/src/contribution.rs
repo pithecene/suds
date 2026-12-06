@@ -1384,16 +1384,22 @@ mod fixtures {
 
         let dir = TempDir::new().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
+        // The link stands in an earlier part of the directory's path, and
+        // as its last part, since a lookup may refuse only the last.
         let real = root.join("real");
-        fs::create_dir(&real).unwrap();
+        let held = real.join("held");
+        fs::create_dir_all(&held).unwrap();
         symlink(&real, root.join("via")).unwrap();
-        symlink("target", real.join("link")).unwrap();
-        let state = crate::clones::State::of(&fs::symlink_metadata(real.join("link")).unwrap());
+        symlink(&held, root.join("last")).unwrap();
+        symlink("target", held.join("link")).unwrap();
+        let state = crate::clones::State::of(&fs::symlink_metadata(held.join("link")).unwrap());
 
-        let through = crate::clones::holder_identity(&root.join("via/link"), state);
-        assert_eq!(through, Ok(None));
+        for through in ["via/held/link", "last/link"] {
+            let identity = crate::clones::holder_identity(&root.join(through), state);
+            assert_eq!(identity, Ok(None), "{through}");
+        }
         // The same entry by a path without a link answers on a Btrfs.
-        let direct = crate::clones::holder_identity(&real.join("link"), state).unwrap();
+        let direct = crate::clones::holder_identity(&held.join("link"), state).unwrap();
         assert_eq!(direct.is_some(), on_btrfs() && guarded_lookup());
     }
 
@@ -1688,19 +1694,25 @@ mod fixtures {
     /// One capture of the tree at `root`, where each entry beneath the root
     /// is its own unit. The scan reads by path. The capture is none where
     /// a check sees that the path named another tree, or lost an entry.
-    fn capture_of(root: &Path) -> Option<Capture> {
+    fn capture_of(root: &Path) -> Result<Capture, String> {
         let directory = |path: &Path| {
             let meta = fs::symlink_metadata(path).ok()?;
             meta.is_dir().then_some((meta.dev(), meta.ino()))
         };
-        // A root that resolves to itself holds no link in any part.
-        if fs::canonicalize(root).ok()? != root {
-            return None;
+        let failed = |step: &str, err: std::io::Error| format!("{step} {}: {err}", root.display());
+        // A root that resolves to its own absolute spelling holds no link
+        // in any part.
+        let spelled = std::path::absolute(root).map_err(|err| failed("spelling", err))?;
+        let resolved = fs::canonicalize(root).map_err(|err| failed("resolving", err))?;
+        if resolved != spelled {
+            return Err(format!("{} holds a link", root.display()));
         }
-        let held = directory(root)?;
+        let Some(held) = directory(root) else {
+            return Err(format!("{} is no directory", root.display()));
+        };
         let mut children = Vec::new();
-        for entry in fs::read_dir(root).ok()? {
-            children.push(entry.ok()?.path());
+        for entry in fs::read_dir(root).map_err(|err| failed("listing", err))? {
+            children.push(entry.map_err(|err| failed("listing", err))?.path());
         }
         children.sort();
         let mut scan = SharedScan::default().capturing();
@@ -1728,7 +1740,10 @@ mod fixtures {
                 _ => unmeasured += 1,
             }
         }
-        (directory(root) == Some(held)).then_some(Capture {
+        if directory(root) != Some(held) {
+            return Err(format!("{} changed under the capture", root.display()));
+        }
+        Ok(Capture {
             root: held,
             units,
             unmeasured,
@@ -1760,9 +1775,17 @@ mod fixtures {
         let rescan = started.elapsed();
         let third = capture_of(root);
         // Three captures compare only where each read the same directory.
-        let (Some(first), Some(second), Some(third)) = (first, second, third) else {
-            println!("no reading: the root is no directory, or it changed under a capture");
-            return;
+        let (first, second, third) = match (first, second, third) {
+            (Ok(first), Ok(second), Ok(third)) => (first, second, third),
+            (first, second, third) => {
+                for reason in [first.err(), second.err(), third.err()]
+                    .into_iter()
+                    .flatten()
+                {
+                    println!("no reading: {reason}");
+                }
+                return;
+            }
         };
         if first.root != second.root || second.root != third.root {
             println!("no reading: another directory took the root's name between captures");

@@ -16,7 +16,7 @@ use crate::contribution::{Allocation, Domain, Stamp};
 #[cfg(target_os = "macos")]
 use crate::contribution::{ApfsAnswer, from_apfs, from_places};
 #[cfg(target_os = "linux")]
-use crate::contribution::{Mapped, from_map};
+use crate::contribution::{Mapped, Unproven, from_map};
 
 /// One extent on the disk: its first byte and its length in bytes. On macOS,
 /// the number of a file's clones stands in for the place on the disk.
@@ -428,7 +428,16 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
 
     let state = State::of(meta);
     let counted = state.allocated != 0 && meta.len() >= FLOOR;
-    let estimate = |domain| Allocation::estimated(domain, state.allocated);
+    let estimate = |domain, cause| Allocation::estimated(domain, state.allocated).because(cause);
+    // A file in another state is a known invalidation. Any other lost
+    // reading of the file's state leaves the file unread.
+    let lost = |moved: bool| {
+        if moved {
+            Unproven::Moved
+        } else {
+            Unproven::Unread
+        }
+    };
     let device = Domain::Device(state.device);
     // The measure opens and maps a file at or above its floor, so an error
     // of those requests is the measure's own there. Below the floor the
@@ -445,7 +454,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     // belong to another file.
     let unvalidated = |failures: Vec<io::Error>, moved: bool| Evidence {
         shared: Ok(Vec::new()),
-        allocation: estimate(device),
+        allocation: estimate(device, lost(moved)),
         failures,
         moved,
     };
@@ -458,7 +467,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
             // the scan's reading of the file no longer stands.
             return Evidence {
                 shared,
-                allocation: estimate(device),
+                allocation: estimate(device, lost(names_another(errno))),
                 failures: failure.into_iter().collect(),
                 moved: names_another(errno),
             };
@@ -538,7 +547,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
         // measure's to report.
         return Evidence {
             shared: shared.and(Ok(Vec::new())),
-            allocation: estimate(device),
+            allocation: estimate(device, lost(moved)),
             failures,
             moved,
         };
@@ -551,7 +560,9 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
                 .collect();
             from_map(domain, state.allocated, &mapped)
         }
-        _ => estimate(domain.unwrap_or(device)),
+        // A stopped budget, a failed map, and a Btrfs without an identity
+        // each leave the file without a complete map.
+        _ => estimate(domain.unwrap_or(device), Unproven::Unmapped),
     };
     Evidence {
         shared,

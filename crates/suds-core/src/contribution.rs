@@ -75,6 +75,35 @@ pub(crate) struct Allocation {
     /// The bytes that `stat` reports where the provider could prove no
     /// count, which stands in place of every other field.
     pub(crate) estimated_bytes: Option<u64>,
+    /// Why the count is an estimate, where the provider names the cause.
+    pub(crate) unproven: Option<Unproven>,
+}
+
+/// Why a provider proved no count of a file's allocation. A qualification
+/// reads the cause to tell an estimate that a later reading resolves from
+/// one that stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "the Linux provider alone names every cause")
+)]
+pub(crate) enum Unproven {
+    /// The filesystem has assigned an extent no place yet.
+    Delayed,
+    /// An extent's place is unknown, and no allocation of it is pending.
+    Unplaced,
+    /// The filesystem compressed, encoded, or encrypted an extent.
+    Encoded,
+    /// An extent carries a flag that the capture does not know.
+    Unrecognized,
+    /// The map exceeds the file's allocation, or an extent's end overflows.
+    Beyond,
+    /// The capture read no complete map of the file.
+    Unmapped,
+    /// The capture could not open the file or read its state.
+    Unread,
+    /// The file showed another state than the scan read.
+    Moved,
 }
 
 impl Allocation {
@@ -86,7 +115,15 @@ impl Allocation {
             equivalence: None,
             unestablished_bytes: 0,
             estimated_bytes: None,
+            unproven: None,
         }
+    }
+
+    /// This allocation with the cause of its estimate.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn because(mut self, cause: Unproven) -> Self {
+        self.unproven = Some(cause);
+        self
     }
 
     /// An allocation whose count the provider could not prove.
@@ -132,9 +169,10 @@ pub(crate) struct Mapped {
     pub(crate) length: u64,
     /// Another object holds the extent too.
     pub(crate) shared: bool,
-    /// The extent's length is no count of the blocks that it occupies: the
-    /// filesystem compressed or encrypted it, or has assigned it no place.
-    pub(crate) uncounted: bool,
+    /// Why the extent's length is no count of the blocks that it occupies:
+    /// the filesystem compressed or encrypted it, or has assigned it no
+    /// place. A counted extent names none.
+    pub(crate) uncounted: Option<Unproven>,
     /// The data lies inside the filesystem's metadata, at no place.
     pub(crate) inline: bool,
 }
@@ -179,12 +217,24 @@ impl Mapped {
     /// capture does not know could change what the extent's length means,
     /// so such an extent has no count.
     pub(crate) fn from_flags(physical: u64, length: u64, flags: u32) -> Self {
-        let uncounted = Self::UNKNOWN | Self::DELAYED | Self::ENCODED | Self::ENCRYPTED;
+        // The kernel marks a delayed extent's place unknown too, so the
+        // pending allocation names the cause before the unknown place.
+        let uncounted = if flags & Self::DELAYED != 0 {
+            Some(Unproven::Delayed)
+        } else if flags & Self::UNKNOWN != 0 {
+            Some(Unproven::Unplaced)
+        } else if flags & (Self::ENCODED | Self::ENCRYPTED) != 0 {
+            Some(Unproven::Encoded)
+        } else if flags & !Self::KNOWN != 0 {
+            Some(Unproven::Unrecognized)
+        } else {
+            None
+        };
         Mapped {
             physical,
             length,
             shared: flags & Self::SHARED != 0,
-            uncounted: flags & uncounted != 0 || flags & !Self::KNOWN != 0,
+            uncounted,
             inline: flags & Self::INLINE != 0,
         }
     }
@@ -196,9 +246,11 @@ impl Mapped {
 /// open. A map without a count, or beyond the allocation, is an estimate.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> Allocation {
-    let estimate = || Allocation::estimated(domain, allocated);
-    if mapped.iter().any(|extent| extent.uncounted) {
-        return estimate();
+    let estimate = |cause| Allocation::estimated(domain, allocated).because(cause);
+    // The first cause in the order of `Unproven` names the estimate, so a
+    // delayed extent beside an encoded one reads as delayed.
+    if let Some(cause) = mapped.iter().filter_map(|extent| extent.uncounted).min() {
+        return estimate(cause);
     }
     let mut extents = Vec::new();
     let mut placed = 0_u64;
@@ -209,7 +261,7 @@ pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> All
         }
         let sum = if extent.shared {
             if extent.physical.checked_add(extent.length).is_none() {
-                return estimate();
+                return estimate(Unproven::Beyond);
             }
             extents.push(Extent {
                 start: extent.physical,
@@ -220,7 +272,7 @@ pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> All
             &mut unshared_bytes
         };
         let Some(next) = sum.checked_add(extent.length) else {
-            return estimate();
+            return estimate(Unproven::Beyond);
         };
         *sum = next;
     }
@@ -228,7 +280,7 @@ pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> All
         .checked_add(unshared_bytes)
         .and_then(|counted| allocated.checked_sub(counted));
     let Some(unestablished_bytes) = rest else {
-        return estimate();
+        return estimate(Unproven::Beyond);
     };
     Allocation {
         unshared_bytes,
@@ -340,7 +392,7 @@ pub(crate) fn from_places(
 #[cfg(test)]
 mod tests {
     use super::{
-        Allocation, ApfsAnswer, Domain, Equivalence, Extent, Mapped, from_apfs, from_map,
+        Allocation, ApfsAnswer, Domain, Equivalence, Extent, Mapped, Unproven, from_apfs, from_map,
         from_places,
     };
 
@@ -388,9 +440,14 @@ mod tests {
             physical,
             length,
             shared,
-            uncounted: false,
+            uncounted: None,
             inline: false,
         }
+    }
+
+    /// The estimate of `bytes` that names `cause`.
+    fn estimate(bytes: u64, cause: Unproven) -> Allocation {
+        Allocation::estimated(DOMAIN, bytes).because(cause)
     }
 
     #[test]
@@ -423,9 +480,15 @@ mod tests {
     #[test]
     fn an_extent_without_a_count_leaves_an_estimate() {
         let mut encoded = extent(5 * MIB, 128 * 1024, true);
-        encoded.uncounted = true;
+        encoded.uncounted = Some(Unproven::Encoded);
         let allocation = from_map(DOMAIN, 4 * MIB, &[extent(MIB, MIB, false), encoded]);
-        assert_eq!(allocation, Allocation::estimated(DOMAIN, 4 * MIB));
+        assert_eq!(allocation, estimate(4 * MIB, Unproven::Encoded));
+        // A pending allocation beside it names the estimate, since a later
+        // reading resolves that one.
+        let mut delayed = extent(0, MIB, false);
+        delayed.uncounted = Some(Unproven::Delayed);
+        let allocation = from_map(DOMAIN, 4 * MIB, &[encoded, delayed]);
+        assert_eq!(allocation, estimate(4 * MIB, Unproven::Delayed));
     }
 
     #[test]
@@ -454,33 +517,41 @@ mod tests {
         assert_eq!(allocation.estimated_bytes, None);
 
         let allocation = from_map(DOMAIN, MIB, &mapped);
-        assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
+        assert_eq!(allocation, estimate(MIB, Unproven::Beyond));
     }
 
     #[test]
     fn a_flag_that_the_capture_does_not_know_leaves_no_count() {
         let known = Mapped::from_flags(MIB, MIB, Mapped::SHARED | Mapped::LAST | 0x800 | 0x1000);
-        assert!(known.shared && !known.uncounted && !known.inline);
+        assert!(known.shared && known.uncounted.is_none() && !known.inline);
         let inline = Mapped::from_flags(0, 4096, 0x100 | 0x200 | Mapped::LAST);
-        assert!(inline.inline && !inline.uncounted && !inline.shared);
-        for flags in [Mapped::UNKNOWN, 0x4, Mapped::ENCODED, 0x80] {
-            assert!(Mapped::from_flags(MIB, MIB, flags).uncounted, "{flags:#x}");
+        assert!(inline.inline && inline.uncounted.is_none() && !inline.shared);
+        // The kernel marks a delayed extent's place unknown as well.
+        for (flags, cause) in [
+            (Mapped::UNKNOWN, Unproven::Unplaced),
+            (0x4, Unproven::Delayed),
+            (0x4 | Mapped::UNKNOWN | Mapped::LAST, Unproven::Delayed),
+            (Mapped::ENCODED, Unproven::Encoded),
+            (0x80, Unproven::Encoded),
+        ] {
+            let extent = Mapped::from_flags(MIB, MIB, flags);
+            assert_eq!(extent.uncounted, Some(cause), "{flags:#x}");
         }
         // No header names these bits, with or without a shared extent.
         for flags in [0x10, 0x4000, 0x8000_0000, Mapped::SHARED | 0x4000] {
             let extent = Mapped::from_flags(MIB, MIB, flags);
-            assert!(extent.uncounted, "{flags:#x}");
+            assert_eq!(extent.uncounted, Some(Unproven::Unrecognized), "{flags:#x}");
             let allocation = from_map(DOMAIN, MIB, &[extent]);
-            assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
+            assert_eq!(allocation, estimate(MIB, Unproven::Unrecognized));
         }
     }
 
     #[test]
     fn shared_extents_beyond_the_allocation_leave_an_estimate() {
         let allocation = from_map(DOMAIN, MIB, &[extent(MIB, 2 * MIB, true)]);
-        assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
+        assert_eq!(allocation, estimate(MIB, Unproven::Beyond));
         let allocation = from_map(DOMAIN, MIB, &[extent(u64::MAX, 2, true)]);
-        assert_eq!(allocation, Allocation::estimated(DOMAIN, MIB));
+        assert_eq!(allocation, estimate(MIB, Unproven::Beyond));
     }
 
     fn answer(private: u64, shares_all: bool) -> ApfsAnswer {
@@ -2512,6 +2583,142 @@ mod fixtures {
             unread = missed;
         }
         println!("the record did not qualify after three refreshes");
+    }
+
+    /// The estimates of `record` by their cause, each with its count and
+    /// its bytes, and the units that hold one.
+    fn estimates(
+        record: &Units,
+    ) -> (
+        std::collections::BTreeMap<String, (u64, u64)>,
+        std::collections::BTreeSet<std::path::PathBuf>,
+    ) {
+        let mut causes = std::collections::BTreeMap::new();
+        let mut holding = std::collections::BTreeSet::new();
+        for (start, unit) in record {
+            for observation in &unit.observed {
+                let allocation = &observation.allocation;
+                let Some(bytes) = allocation.estimated_bytes else {
+                    continue;
+                };
+                let cause = allocation
+                    .unproven
+                    .map_or_else(|| "Unstated".to_owned(), |cause| format!("{cause:?}"));
+                let held: &mut (u64, u64) = causes.entry(cause).or_default();
+                held.0 += 1;
+                held.1 += bytes;
+                holding.insert(start.clone());
+            }
+        }
+        (causes, holding)
+    }
+
+    /// The upper bound of `record` as one tree, or none where an estimate
+    /// or an object in two states leaves it none.
+    fn upper_of(record: &Units) -> Option<u64> {
+        let observed: Vec<Observation> = record
+            .values()
+            .flat_map(|unit| unit.observed.iter().cloned())
+            .collect();
+        let mut reference = Reference::new();
+        reference
+            .insert(b"tree", &contributions(&observed, &mut Vec::new()))
+            .unwrap();
+        if !reference.conflicts().unwrap().is_empty() {
+            return None;
+        }
+        reference.bounds().unwrap().upper_bytes
+    }
+
+    /// Prints how a record of real trees loses and regains its upper bound
+    /// while the trees stay in use. Each round captures the trees and then
+    /// measures again only the units that hold an estimate. Two variables
+    /// set the run's length and its pause, as `SUDS_RECOVER_SECONDS` shows.
+    #[test]
+    #[ignore = "a measurement, which asserts nothing"]
+    fn the_recovery_of_a_real_trees_upper_bound() {
+        use std::time::{Duration, Instant};
+
+        let Some(roots) = std::env::var_os("SUDS_SURVEY_ROOT") else {
+            eprintln!("skipped: SUDS_SURVEY_ROOT names no tree");
+            return;
+        };
+        let roots: Vec<std::path::PathBuf> = std::env::split_paths(&roots).collect();
+        let seconds = |name: &str, default: u64| {
+            let stated = std::env::var(name).ok().and_then(|text| text.parse().ok());
+            Duration::from_secs(stated.unwrap_or(default))
+        };
+        let window = seconds("SUDS_RECOVER_SECONDS", 300);
+        let pause = seconds("SUDS_RECOVER_PAUSE", 10);
+        let began = Instant::now();
+        let (mut rounds, mut bounded, mut recovered, mut lost) = (0_u32, 0_u32, 0_u32, 0_u32);
+        while began.elapsed() < window {
+            rounds += 1;
+            let started = Instant::now();
+            let captures = match captures_of(&roots) {
+                Ok(captures) => captures,
+                Err(reason) => {
+                    println!("no reading: {reason}");
+                    return;
+                }
+            };
+            let capture = started.elapsed();
+            let held: Roots = roots
+                .iter()
+                .cloned()
+                .zip(captures.iter().map(|capture| capture.root))
+                .collect();
+            let partial: usize = captures.iter().map(Capture::partial).sum();
+            let mut record: Units = captures
+                .into_iter()
+                .flat_map(|capture| capture.units)
+                .collect();
+            let at = began.elapsed().as_secs();
+            let (causes, mut holding) = estimates(&record);
+            let upper = upper_of(&record);
+            println!(
+                "{at} s: capture {capture:?}, {} units, {partial} read in part, estimates {causes:?} in {} units, upper bound {upper:?}",
+                record.len(),
+                holding.len()
+            );
+            if upper.is_some() || holding.is_empty() {
+                bounded += u32::from(upper.is_some());
+                std::thread::sleep(pause);
+                continue;
+            }
+            let since = Instant::now();
+            let (mut spent, mut refreshed, mut back) = (Duration::ZERO, 0_usize, false);
+            for attempt in 1..=12 {
+                std::thread::sleep(pause);
+                let (cost, unread) = refresh(&mut record, &holding, &held);
+                spent += cost;
+                refreshed += holding.len();
+                let (causes, next) = estimates(&record);
+                let upper = upper_of(&record);
+                println!(
+                    "  refresh {attempt} after {:?}: {} units in {cost:?}, {} unread, estimates {causes:?}, upper bound {upper:?}",
+                    since.elapsed(),
+                    holding.len(),
+                    unread.len()
+                );
+                // A unit that no refresh could read stays to refresh.
+                holding = next;
+                holding.extend(unread);
+                back = upper.is_some();
+                if back || holding.is_empty() {
+                    break;
+                }
+            }
+            recovered += u32::from(back);
+            lost += u32::from(!back);
+            println!(
+                "  upper bound back: {back}, after {:?}, {refreshed} unit refreshes in {spent:?}",
+                since.elapsed()
+            );
+        }
+        println!(
+            "rounds: {rounds}, with an upper bound at once: {bounded}, regained by refresh: {recovered}, not regained: {lost}"
+        );
     }
 
     /// Prints the bounds of `observed` as one unit, or the conflicts that

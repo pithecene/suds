@@ -16,7 +16,7 @@ use crate::contribution::{Allocation, Domain, Stamp};
 #[cfg(target_os = "macos")]
 use crate::contribution::{ApfsAnswer, from_apfs, from_places};
 #[cfg(target_os = "linux")]
-use crate::contribution::{Mapped, from_map};
+use crate::contribution::{Mapped, Unproven, from_map};
 
 /// One extent on the disk: its first byte and its length in bytes. On macOS,
 /// the number of a file's clones stands in for the place on the disk.
@@ -428,7 +428,16 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
 
     let state = State::of(meta);
     let counted = state.allocated != 0 && meta.len() >= FLOOR;
-    let estimate = |domain| Allocation::estimated(domain, state.allocated);
+    let estimate = |domain, cause| Allocation::estimated(domain, state.allocated).because(cause);
+    // A file in another state is a known invalidation. Any other lost
+    // reading of the file's state leaves the file unread.
+    let lost = |moved: bool| {
+        if moved {
+            Unproven::Moved
+        } else {
+            Unproven::Unread
+        }
+    };
     let device = Domain::Device(state.device);
     // The measure opens and maps a file at or above its floor, so an error
     // of those requests is the measure's own there. Below the floor the
@@ -445,7 +454,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     // belong to another file.
     let unvalidated = |failures: Vec<io::Error>, moved: bool| Evidence {
         shared: Ok(Vec::new()),
-        allocation: estimate(device),
+        allocation: estimate(device, lost(moved)),
         failures,
         moved,
     };
@@ -458,7 +467,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
             // the scan's reading of the file no longer stands.
             return Evidence {
                 shared,
-                allocation: estimate(device),
+                allocation: estimate(device, lost(names_another(errno))),
                 failures: failure.into_iter().collect(),
                 moved: names_another(errno),
             };
@@ -538,7 +547,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
         // measure's to report.
         return Evidence {
             shared: shared.and(Ok(Vec::new())),
-            allocation: estimate(device),
+            allocation: estimate(device, lost(moved)),
             failures,
             moved,
         };
@@ -551,7 +560,10 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
                 .collect();
             from_map(domain, state.allocated, &mapped)
         }
-        _ => estimate(domain.unwrap_or(device)),
+        // A Btrfs without an identity leaves a complete map without its
+        // domain. A stopped budget and a failed map leave no complete map.
+        None if !cut && unmapped.is_none() => estimate(device, Unproven::Undomained),
+        _ => estimate(domain.unwrap_or(device), Unproven::Unmapped),
     };
     Evidence {
         shared,
@@ -680,12 +692,16 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
         failures: failure.map(io::Error::from).into_iter().collect(),
         moved,
     };
-    let estimate = |failure, moved| {
-        answer(
-            Allocation::estimated(device, state.allocated),
-            failure,
-            moved,
-        )
+    let estimate = |cause, failure, moved| {
+        let allocation = Allocation::estimated(device, state.allocated).because(cause);
+        answer(allocation, failure, moved)
+    };
+    let lost = |moved: bool| {
+        if moved {
+            Unproven::Moved
+        } else {
+            Unproven::Unread
+        }
     };
     let flags = if directory {
         OFlags::RDONLY | OFlags::DIRECTORY
@@ -700,13 +716,16 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
         Ok(file) => file,
         // A path that names the entry no longer keeps its error, and the
         // scan's reading of the entry no longer stands.
-        Err(errno) => return estimate(Some(errno), names_another(errno)),
+        Err(errno) => {
+            let moved = names_another(errno);
+            return estimate(lost(moved), Some(errno), moved);
+        }
     };
     match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => {}
         // The entry shows another state than the scan read.
-        Ok(_) => return estimate(None, true),
-        Err(errno) => return estimate(Some(errno), false),
+        Ok(_) => return estimate(Unproven::Moved, None, true),
+        Err(errno) => return estimate(Unproven::Unread, Some(errno), false),
     }
     let domain = if directory {
         map::filesystem(&file)
@@ -715,8 +734,8 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
             Ok(false) => Ok(None),
             Ok(true) => match holder_identity(path, state) {
                 Ok(Held::Domain(filesystem)) => Ok(Some(filesystem)),
-                Ok(Held::Unanswered) => return estimate(None, false),
-                Ok(Held::Moved(failure)) => return estimate(failure, true),
+                Ok(Held::Unanswered) => return estimate(Unproven::Undomained, None, false),
+                Ok(Held::Moved(failure)) => return estimate(Unproven::Moved, failure, true),
                 Err(errno) => Err(errno),
             },
             Err(errno) => Err(errno),
@@ -726,7 +745,7 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
     match domain {
         Ok(Some(filesystem)) => answer(open(Domain::Filesystem(filesystem)), None, false),
         Ok(None) => answer(open(device), None, false),
-        Err(errno) => estimate(Some(errno), false),
+        Err(errno) => estimate(Unproven::Undomained, Some(errno), false),
     }
 }
 
@@ -1020,6 +1039,15 @@ pub(crate) fn states_sharing(path: &Path) -> io::Result<bool> {
     Ok(apfs::sharing(path)?.is_some())
 }
 
+/// The questions that this process asked macOS so far: by path, by
+/// directory, and for a place.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn asked() -> [u64; 3] {
+    let read =
+        |count: &std::sync::atomic::AtomicU64| count.load(std::sync::atomic::Ordering::Relaxed);
+    apfs::ASKED.each_ref().map(read)
+}
+
 /// The extent of `shared`, or none where another entry took the path
 /// since the scan read `meta`.
 #[cfg(target_os = "macos")]
@@ -1169,6 +1197,12 @@ mod apfs {
         Place(&'a OwnedFd, &'a mut libc::log2phys),
     }
 
+    /// The questions that this process asked macOS so far, for a
+    /// measurement: by path, by directory, and for a place.
+    #[cfg(test)]
+    pub(super) static ASKED: [std::sync::atomic::AtomicU64; 3] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
     /// What APFS states of a file's clones, with the file's identity.
     pub struct Clones {
         pub device: u64,
@@ -1189,6 +1223,15 @@ mod apfs {
         reason = "no safe interface reads the clone attributes of APFS or the places of a file's data"
     )]
     pub(super) fn ask(ask: Ask<'_>) -> io::Result<i32> {
+        #[cfg(test)]
+        {
+            let kind = match ask {
+                Ask::Path(..) => 0,
+                Ask::Directory(..) => 1,
+                Ask::Place(..) => 2,
+            };
+            ASKED[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // SAFETY: each attribute request holds a valid `attrlist`, a buffer
         // writable for its length, and a NUL-terminated path or an open
         // directory. The place request reads and writes the one `log2phys`

@@ -244,7 +244,9 @@ pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
     let observed = units.into_iter().flat_map(|unit| unit.observed);
     for observation in observed {
         if let Some(earlier) = seen.get(&observation.id) {
-            if *earlier != observation && conflicting.insert(observation.id) {
+            let agrees = earlier.changed == observation.changed
+                && earlier.allocation.agrees(&observation.allocation);
+            if !agrees && conflicting.insert(observation.id) {
                 survey.conflicting_objects = survey.conflicting_objects.saturating_add(1);
             }
             continue;

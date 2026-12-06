@@ -560,8 +560,9 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
                 .collect();
             from_map(domain, state.allocated, &mapped)
         }
-        // A stopped budget, a failed map, and a Btrfs without an identity
-        // each leave the file without a complete map.
+        // A Btrfs without an identity leaves a complete map without its
+        // domain. A stopped budget and a failed map leave no complete map.
+        None if !cut && unmapped.is_none() => estimate(device, Unproven::Undomained),
         _ => estimate(domain.unwrap_or(device), Unproven::Unmapped),
     };
     Evidence {
@@ -691,12 +692,16 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
         failures: failure.map(io::Error::from).into_iter().collect(),
         moved,
     };
-    let estimate = |failure, moved| {
-        answer(
-            Allocation::estimated(device, state.allocated),
-            failure,
-            moved,
-        )
+    let estimate = |cause, failure, moved| {
+        let allocation = Allocation::estimated(device, state.allocated).because(cause);
+        answer(allocation, failure, moved)
+    };
+    let lost = |moved: bool| {
+        if moved {
+            Unproven::Moved
+        } else {
+            Unproven::Unread
+        }
     };
     let flags = if directory {
         OFlags::RDONLY | OFlags::DIRECTORY
@@ -711,13 +716,16 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
         Ok(file) => file,
         // A path that names the entry no longer keeps its error, and the
         // scan's reading of the entry no longer stands.
-        Err(errno) => return estimate(Some(errno), names_another(errno)),
+        Err(errno) => {
+            let moved = names_another(errno);
+            return estimate(lost(moved), Some(errno), moved);
+        }
     };
     match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => {}
         // The entry shows another state than the scan read.
-        Ok(_) => return estimate(None, true),
-        Err(errno) => return estimate(Some(errno), false),
+        Ok(_) => return estimate(Unproven::Moved, None, true),
+        Err(errno) => return estimate(Unproven::Unread, Some(errno), false),
     }
     let domain = if directory {
         map::filesystem(&file)
@@ -726,8 +734,8 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
             Ok(false) => Ok(None),
             Ok(true) => match holder_identity(path, state) {
                 Ok(Held::Domain(filesystem)) => Ok(Some(filesystem)),
-                Ok(Held::Unanswered) => return estimate(None, false),
-                Ok(Held::Moved(failure)) => return estimate(failure, true),
+                Ok(Held::Unanswered) => return estimate(Unproven::Undomained, None, false),
+                Ok(Held::Moved(failure)) => return estimate(Unproven::Moved, failure, true),
                 Err(errno) => Err(errno),
             },
             Err(errno) => Err(errno),
@@ -737,7 +745,7 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
     match domain {
         Ok(Some(filesystem)) => answer(open(Domain::Filesystem(filesystem)), None, false),
         Ok(None) => answer(open(device), None, false),
-        Err(errno) => estimate(Some(errno), false),
+        Err(errno) => estimate(Unproven::Undomained, Some(errno), false),
     }
 }
 

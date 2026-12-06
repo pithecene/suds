@@ -100,6 +100,8 @@ pub(crate) enum Unproven {
     Beyond,
     /// The capture read no complete map of the file.
     Unmapped,
+    /// The filesystem did not answer the domain of the entry's blocks.
+    Undomained,
     /// The capture could not open the file or read its state.
     Unread,
     /// The file showed another state than the scan read.
@@ -117,6 +119,16 @@ impl Allocation {
             estimated_bytes: None,
             unproven: None,
         }
+    }
+
+    /// Whether `other` states the same count and the same sharing. The
+    /// cause of an estimate is a diagnostic and no part of that evidence.
+    pub(crate) fn agrees(&self, other: &Self) -> bool {
+        let evidence = |held: &Self| {
+            let counts = (held.unshared_bytes, held.unestablished_bytes);
+            (held.domain, counts, held.equivalence, held.estimated_bytes)
+        };
+        evidence(self) == evidence(other) && self.extents == other.extents
     }
 
     /// This allocation with the cause of its estimate.
@@ -448,6 +460,15 @@ mod tests {
     /// The estimate of `bytes` that names `cause`.
     fn estimate(bytes: u64, cause: Unproven) -> Allocation {
         Allocation::estimated(DOMAIN, bytes).because(cause)
+    }
+
+    #[test]
+    fn an_estimates_cause_is_no_part_of_its_evidence() {
+        let moved = estimate(4 * MIB, Unproven::Moved);
+        assert!(moved.agrees(&estimate(4 * MIB, Unproven::Delayed)));
+        assert!(moved.agrees(&Allocation::estimated(DOMAIN, 4 * MIB)));
+        assert!(!moved.agrees(&estimate(8 * MIB, Unproven::Moved)));
+        assert!(!moved.agrees(&Allocation::unshared(DOMAIN, 4 * MIB)));
     }
 
     #[test]
@@ -2527,7 +2548,7 @@ mod fixtures {
         for (id, observation) in &new {
             match old.get(id) {
                 None => arrived += 1,
-                Some(held) if held.allocation != observation.allocation => reallocated += 1,
+                Some(held) if !held.allocation.agrees(&observation.allocation) => reallocated += 1,
                 Some(held) if held.changed != observation.changed => restamped += 1,
                 Some(_) => {}
             }
@@ -2595,19 +2616,25 @@ mod fixtures {
     ) {
         let mut causes = std::collections::BTreeMap::new();
         let mut holding = std::collections::BTreeSet::new();
+        // An estimate stays with its object, so a second link adds its
+        // unit and no second count.
+        let mut seen = std::collections::HashSet::new();
         for (start, unit) in record {
             for observation in &unit.observed {
                 let allocation = &observation.allocation;
                 let Some(bytes) = allocation.estimated_bytes else {
                     continue;
                 };
+                holding.insert(start.clone());
+                if !seen.insert(observation.id) {
+                    continue;
+                }
                 let cause = allocation
                     .unproven
                     .map_or_else(|| "Unstated".to_owned(), |cause| format!("{cause:?}"));
                 let held: &mut (u64, u64) = causes.entry(cause).or_default();
                 held.0 += 1;
                 held.1 += bytes;
-                holding.insert(start.clone());
             }
         }
         (causes, holding)
@@ -2638,12 +2665,13 @@ mod fixtures {
 
     /// Whether `bounds` name one side of each threshold: a lower bound at
     /// a threshold proves its level, and an upper bound beneath it proves
-    /// the level's absence, which a recovery needs.
+    /// the level's absence, which a recovery needs. An upper bound covers
+    /// the trees only where the capture read all of them.
     #[cfg(target_os = "macos")]
-    fn resolves(bounds: &reference::Bounds, thresholds: &[u64]) -> bool {
+    fn resolves(bounds: &reference::Bounds, thresholds: &[u64], complete: bool) -> bool {
         thresholds.iter().all(|threshold| {
             bounds.lower_bytes >= *threshold
-                || bounds.upper_bytes.is_some_and(|upper| upper < *threshold)
+                || complete && bounds.upper_bytes.is_some_and(|upper| upper < *threshold)
         })
     }
 
@@ -2662,30 +2690,50 @@ mod fixtures {
             return;
         };
         let roots: Vec<std::path::PathBuf> = std::env::split_paths(&roots).collect();
+        let began = Instant::now();
+        // A stated value that names no way or no count would run another
+        // experiment under this one's name, so only an absent one defaults.
         let mode = std::env::var("SUDS_SURVEY_MODE").unwrap_or_else(|_| "places".to_owned());
-        let ceiling: u64 = std::env::var("SUDS_SURVEY_CEILING")
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(536_870_912_000);
+        assert!(
+            ["attributes", "places", "refined"].contains(&mode.as_str()),
+            "SUDS_SURVEY_MODE names no way: {mode}"
+        );
+        let ceiling: u64 = match std::env::var("SUDS_SURVEY_CEILING") {
+            Ok(text) => text.parse().expect("SUDS_SURVEY_CEILING states bytes"),
+            Err(_) => 536_870_912_000,
+        };
         // The shares of the pressure policy's default thresholds.
         let thresholds = [ceiling / 100 * 80, ceiling / 100 * 95];
         let unit_of = |root: &Path, places: bool| {
             let scan = SharedScan::default().capturing();
             let mut scan = if places { scan } else { scan.without_places() };
             scan.measure(root, Arc::new(|_| false))?;
-            scan.take_units().pop()
+            let errors = scan.error_count();
+            Some((scan.take_units().pop()?, errors))
         };
         let mut record = Units::new();
         let mut captured = Duration::ZERO;
+        // What every capture of the run met, a replaced one included.
+        let (mut unread, mut errors, mut invalidated, mut failures) = (0_u32, 0, 0, 0);
         let started = Instant::now();
         for root in &roots {
-            if let Some(unit) = unit_of(root, mode == "places") {
+            if let Some((unit, lost)) = unit_of(root, mode == "places") {
+                errors += lost;
+                invalidated += unit.invalidated;
+                failures += unit.failure_count;
                 record.insert(root.clone(), unit);
-            } else {
-                println!("no unit: {}", root.display());
+                continue;
             }
+            // A root whose name holds no entry holds nothing.
+            let absent = fs::symlink_metadata(root)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+            unread += u32::from(!absent);
+            let state = if absent { "absent" } else { "unread" };
+            println!("{state}: {}", root.display());
         }
         captured += started.elapsed();
+        let complete =
+            |record: &Units, unread: u32| unread == 0 && record.values().all(|unit| unit.complete);
         println!("mode: {mode}, ceiling: {ceiling}, thresholds: {thresholds:?}");
         println!(
             "first capture: {captured:?}, peak resident memory {:?}, questions by path, by directory, for a place: {:?}",
@@ -2695,7 +2743,12 @@ mod fixtures {
         let mut whole = bounds_as_one(&record);
         println!("first bounds: {whole:?}");
         let mut mapped = 0;
-        if mode == "refined" {
+        let settled = |whole: &Option<reference::Bounds>, record: &Units, unread: u32| {
+            whole
+                .as_ref()
+                .is_some_and(|held| resolves(held, &thresholds, complete(record, unread)))
+        };
+        if mode == "refined" && !settled(&whole, &record, unread) {
             // The root whose own bounds lie widest apart maps first. A
             // root without bounds of its own maps before any other.
             let own = |root: &std::path::PathBuf| {
@@ -2714,20 +2767,21 @@ mod fixtures {
                 .collect();
             widths.sort_by(|a, b| b.cmp(a));
             for (width, root) in widths {
-                if whole
-                    .as_ref()
-                    .is_some_and(|held| resolves(held, &thresholds))
-                {
+                if settled(&whole, &record, unread) {
                     break;
                 }
                 let started = Instant::now();
-                let Some(unit) = unit_of(root.as_path(), true) else {
-                    println!("no unit: {}", root.display());
+                let Some((unit, lost)) = unit_of(root.as_path(), true) else {
+                    // The root keeps the evidence of its attributes.
+                    println!("not mapped: {}", root.display());
                     continue;
                 };
                 let spent = started.elapsed();
                 captured += spent;
                 mapped += 1;
+                errors += lost;
+                invalidated += unit.invalidated;
+                failures += unit.failure_count;
                 record.insert(root.clone(), unit);
                 whole = bounds_as_one(&record);
                 println!(
@@ -2736,29 +2790,25 @@ mod fixtures {
                 );
             }
         }
-        let count = |read: fn(&crate::scan::CapturedUnit) -> u64| -> u64 {
-            record.values().map(read).sum()
-        };
+        let resolved = settled(&whole, &record, unread);
+        // The time to the last bounds holds each choice of a root to map.
+        let decided = began.elapsed();
         let (causes, _) = estimates(&record);
         println!(
-            "captures: {captured:?} in all, roots mapped after the first: {mapped}, questions by path, by directory, for a place: {:?}",
+            "captures: {captured:?} in all, the last bounds after {decided:?}, roots mapped after the first: {mapped}, questions by path, by directory, for a place: {:?}",
             crate::clones::asked()
         );
         println!(
-            "links: {}, invalidated observations: {}, capture failures: {}, units read in part: {}, estimates: {causes:?}",
+            "links: {}, in every capture: {invalidated} invalidated observations, {failures} capture failures, {errors} traversal errors; unread roots: {unread}, units read in part: {}, estimates: {causes:?}",
             record
                 .values()
                 .map(|unit| unit.observed.len())
                 .sum::<usize>(),
-            count(|unit| unit.invalidated),
-            count(|unit| unit.failure_count),
             record.values().filter(|unit| !unit.complete).count()
         );
         println!(
-            "final bounds: {whole:?}, each threshold resolved: {}",
-            whole
-                .as_ref()
-                .is_some_and(|held| resolves(held, &thresholds))
+            "final bounds: {whole:?}, coverage complete: {}, each threshold resolved: {resolved}",
+            complete(&record, unread)
         );
         println!(
             "peak resident memory with the reference's bounds: {:?}",
@@ -2788,6 +2838,11 @@ mod fixtures {
         let pause = seconds("SUDS_RECOVER_PAUSE", 10);
         let began = Instant::now();
         let (mut rounds, mut bounded, mut recovered, mut lost) = (0_u32, 0_u32, 0_u32, 0_u32);
+        // A round whose bound covers a part of its trees, and one that an
+        // object in two states left without a bound and without an estimate.
+        let (mut narrow, mut conflicted) = (0_u32, 0_u32);
+        // No pause outlasts the run's length.
+        let rest = || std::thread::sleep(pause.min(window.saturating_sub(began.elapsed())));
         while began.elapsed() < window {
             rounds += 1;
             let started = Instant::now();
@@ -2805,6 +2860,7 @@ mod fixtures {
                 .zip(captures.iter().map(|capture| capture.root))
                 .collect();
             let partial: usize = captures.iter().map(Capture::partial).sum();
+            let unmeasured: usize = captures.iter().map(|capture| capture.unmeasured).sum();
             let mut record: Units = captures
                 .into_iter()
                 .flat_map(|capture| capture.units)
@@ -2813,19 +2869,25 @@ mod fixtures {
             let (causes, mut holding) = estimates(&record);
             let upper = upper_of(&record);
             println!(
-                "{at} s: capture {capture:?}, {} units, {partial} read in part, estimates {causes:?} in {} units, upper bound {upper:?}",
+                "{at} s: capture {capture:?}, {} units, {partial} read in part, {unmeasured} unmeasured, estimates {causes:?} in {} units, upper bound {upper:?}",
                 record.len(),
                 holding.len()
             );
             if upper.is_some() || holding.is_empty() {
-                bounded += u32::from(upper.is_some());
-                std::thread::sleep(pause);
+                let whole = partial == 0 && unmeasured == 0;
+                bounded += u32::from(upper.is_some() && whole);
+                narrow += u32::from(upper.is_some() && !whole);
+                conflicted += u32::from(upper.is_none());
+                rest();
                 continue;
             }
             let since = Instant::now();
             let (mut spent, mut refreshed, mut back) = (Duration::ZERO, 0_usize, false);
             for attempt in 1..=12 {
-                std::thread::sleep(pause);
+                if began.elapsed() >= window {
+                    break;
+                }
+                rest();
                 let (cost, unread) = refresh(&mut record, &holding, &held);
                 spent += cost;
                 refreshed += holding.len();
@@ -2853,7 +2915,7 @@ mod fixtures {
             );
         }
         println!(
-            "rounds: {rounds}, with an upper bound at once: {bounded}, regained by refresh: {recovered}, not regained: {lost}"
+            "rounds: {rounds}, with an upper bound at once: {bounded}, with one of a part of the trees: {narrow}, without one by a conflict alone: {conflicted}, regained by refresh: {recovered}, not regained: {lost}"
         );
     }
 

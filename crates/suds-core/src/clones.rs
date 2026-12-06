@@ -548,25 +548,46 @@ pub(crate) fn holder_of(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
 }
 
 /// The identity of the Btrfs that holds the entry at `path`, which its
-/// directory answers where the directory still holds the entry in `state`
-/// on its own device. A mount at the entry's name, or another entry
-/// there, answers none. Suds follows no link to reach the directory.
+/// directory answers where it still holds the entry in `state` on its own
+/// device. The kernel resolves the directory through no link, and the
+/// entry across no mount. A refusal on either ground answers none.
 #[cfg(target_os = "linux")]
-fn holder_identity(path: &Path, state: State) -> Result<Option<[u8; 16]>, rustix::io::Errno> {
-    use rustix::fs::{Mode, OFlags, fstat, open, openat};
+pub(crate) fn holder_identity(
+    path: &Path,
+    state: State,
+) -> Result<Option<[u8; 16]>, rustix::io::Errno> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fstat, openat2};
+    use rustix::io::Errno;
 
     let Some((holder, name)) = holder_of(path) else {
         return Ok(None);
     };
-    let unfollowed = OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let holder = open(
+    // A link in the path, a mount at the name, and a kernel without the
+    // guarded lookup each leave the identity unanswered, and none is an
+    // error of the capture.
+    let guarded = |opened: Result<_, Errno>| match opened {
+        Ok(opened) => Ok(Some(opened)),
+        Err(Errno::LOOP | Errno::XDEV | Errno::NOSYS) => Ok(None),
+        Err(errno) => Err(errno),
+    };
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let opened = openat2(
+        CWD,
         holder,
-        OFlags::RDONLY | OFlags::DIRECTORY | unfollowed,
+        directory,
         Mode::empty(),
-    )?;
+        ResolveFlags::NO_SYMLINKS,
+    );
+    let Some(holder) = guarded(opened)? else {
+        return Ok(None);
+    };
     // The entry that the held directory names proves that this directory
-    // is the one that holds the object, whatever its path names by now.
-    let entry = openat(&holder, name, OFlags::PATH | unfollowed, Mode::empty())?;
+    // holds the object, whatever its path names by now.
+    let entry = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let within = ResolveFlags::NO_XDEV | ResolveFlags::BENEATH;
+    let Some(entry) = guarded(openat2(&holder, name, entry, Mode::empty(), within))? else {
+        return Ok(None);
+    };
     if opened_state(&fstat(&entry)?) != state || fstat(&holder)?.st_dev != state.device {
         return Ok(None);
     }

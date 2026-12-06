@@ -538,8 +538,8 @@ pub(crate) fn raw_flags(path: &Path) -> io::Result<Vec<u32>> {
 
 /// The allocation of an entry that is no regular file, with the error of a
 /// failed request. No request states whether another object holds such an
-/// entry's blocks, so their sharing stays open in its domain. A link on a
-/// Btrfs answers no domain unless Suds follows it, so it is an estimate.
+/// entry's blocks, so their sharing stays open in its domain. On a Btrfs
+/// a directory answers that domain, for itself or for an entry that it holds.
 #[cfg(target_os = "linux")]
 pub(crate) fn entry_allocation(
     path: &Path,
@@ -574,7 +574,24 @@ pub(crate) fn entry_allocation(
     } else {
         match map::is_btrfs(&file) {
             Ok(false) => Ok(None),
-            Ok(true) => return estimate(None),
+            // An entry lies on its directory's filesystem, and in its
+            // directory's subvolume unless a mount stands at its name. The
+            // directory on the entry's own device therefore answers the
+            // identity that the entry cannot.
+            Ok(true) => {
+                let parent = path.parent().and_then(|parent| {
+                    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+                    open(parent, flags, Mode::empty()).ok()
+                });
+                let Some(parent) = parent else {
+                    return estimate(None);
+                };
+                match fstat(&parent) {
+                    Ok(held) if held.st_dev == state.device => map::filesystem(&parent),
+                    Ok(_) => return estimate(None),
+                    Err(errno) => Err(errno),
+                }
+            }
             Err(errno) => Err(errno),
         }
     };

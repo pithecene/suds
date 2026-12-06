@@ -1275,27 +1275,33 @@ mod fixtures {
         let cloned = clone(&path, &dir.path().join("partner"));
         File::open(&path).unwrap().sync_all().unwrap();
         let meta = fs::symlink_metadata(&path).unwrap();
-        let shared = cloned
-            && raw_map(&path)
-                .is_some_and(|flags| flags.iter().any(|flags| flags & super::Mapped::SHARED != 0));
+        // The measure discounts a shared extent only where its length
+        // counts blocks at a known place.
+        let countable = |flags: &u32| {
+            let excluded = super::Mapped::ENCODED | super::Mapped::UNKNOWN;
+            flags & super::Mapped::SHARED != 0 && flags & excluded == 0
+        };
+        let shared = cloned && raw_map(&path).is_some_and(|flags| flags.iter().any(countable));
         if shared {
             let steady = crate::clones::evidence(&path, &meta, &|| false);
             assert!(!steady.shared.unwrap().is_empty());
         }
 
         // The budget's question comes after the first state check and
-        // before the map, so the fixture grows the file there, once.
-        let grown = std::cell::Cell::new(false);
-        let grow = || {
-            if !grown.replace(true) {
-                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-                file.write_all(&noise(MIB, 23)).unwrap();
+        // before the map, so the fixture halves the file there, once. The
+        // shorter map fits the count that the scan read, so only the last
+        // state check tells the capture that it describes another state.
+        let shrunk = std::cell::Cell::new(false);
+        let shrink = || {
+            if !shrunk.replace(true) {
+                let file = OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_len(MIB as u64).unwrap();
                 file.sync_all().unwrap();
             }
             false
         };
-        let evidence = crate::clones::evidence(&path, &meta, &grow);
-        assert!(grown.get());
+        let evidence = crate::clones::evidence(&path, &meta, &shrink);
+        assert!(shrunk.get());
         assert!(evidence.shared.unwrap().is_empty());
         assert_eq!(
             evidence.allocation.estimated_bytes,
@@ -1328,18 +1334,18 @@ mod fixtures {
         let bounds = bounds(&observed);
         let allocated = meta.blocks() * 512;
         let allocation = &observed[0].allocation;
+        // A link answers no request unless Suds follows it. On a Btrfs its
+        // directory answers the filesystem's identity in its place, and
+        // the link's device names the domain on any other filesystem.
         if on_btrfs() {
-            // A Btrfs answers no domain for a link that Suds may not
-            // follow, so the link's count stays an estimate.
-            assert_eq!(allocation.estimated_bytes, Some(allocated));
-            assert_eq!(bounds.upper_bytes, None);
+            assert!(matches!(allocation.domain, Domain::Filesystem(_)));
         } else {
             assert_eq!(allocation.domain, Domain::Device(meta.dev()));
-            assert_eq!(allocation.estimated_bytes, None);
-            assert_eq!(allocation.unestablished_bytes, allocated);
-            assert_eq!(allocation.unshared_bytes, 0);
-            assert_eq!(bounds.upper_bytes, Some(allocated));
         }
+        assert_eq!(allocation.estimated_bytes, None);
+        assert_eq!(allocation.unestablished_bytes, allocated);
+        assert_eq!(allocation.unshared_bytes, 0);
+        assert_eq!(bounds.upper_bytes, Some(allocated));
     }
 
     /// An entry with several links reaches its unit under each name even
@@ -1577,6 +1583,19 @@ mod fixtures {
             units.iter().map(|unit| unit.failure_count).sum::<u64>(),
         );
         let observed = flatten(units);
+        // The memory that the captured observations hold: each one's own
+        // size, and the places that its allocation keeps on the heap.
+        let places: usize = observed
+            .iter()
+            .map(|observation| observation.allocation.extents.capacity())
+            .sum();
+        let held =
+            observed.capacity() * size_of::<Observation>() + places * size_of::<super::Extent>();
+        println!(
+            "held: {} observations of {} bytes, {places} places, {held} bytes",
+            observed.len(),
+            size_of::<Observation>(),
+        );
         report("with places", &observed);
         let survey = crate::scan::survey_allocation(root).unwrap();
         println!("{survey:#?}");

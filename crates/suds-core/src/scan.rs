@@ -217,7 +217,7 @@ pub struct AllocationSurvey {
     pub complete: bool,
     /// The entries that the traversal could not read.
     pub error_count: u64,
-    /// The files whose evidence a request of the capture failed to read.
+    /// The capture's own requests that failed. One file can fail several.
     pub failure_count: u64,
 }
 
@@ -289,8 +289,8 @@ pub(crate) struct CapturedUnit {
     /// regular files, and each directory, link, or other entry that holds
     /// blocks of its own.
     pub(crate) observed: Vec<Observation>,
-    /// The files whose evidence a request of the capture failed to read.
-    /// The measure's own errors stay apart and unchanged.
+    /// The capture's own requests that failed, of which one entry can fail
+    /// several. The measure's errors stay apart and unchanged.
     pub(crate) failure_count: u64,
     /// The first of those failures, in the traversal's order.
     pub(crate) failures: Vec<ScanError>,
@@ -643,8 +643,8 @@ struct Walker {
     /// The unit of each finished measurement since the caller last took
     /// them.
     units: Vec<CapturedUnit>,
-    /// The files of the active measurement whose evidence a request of the
-    /// capture failed to read, and the first of those failures.
+    /// The capture's own requests that failed in the active measurement,
+    /// and the first of those failures.
     failure_count: u64,
     failures: Vec<ScanError>,
     /// The placed allocation of each captured object with several links,

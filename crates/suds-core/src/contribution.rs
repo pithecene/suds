@@ -2616,6 +2616,12 @@ mod fixtures {
     /// The upper bound of `record` as one tree, or none where an estimate
     /// or an object in two states leaves it none.
     fn upper_of(record: &Units) -> Option<u64> {
+        bounds_as_one(record)?.upper_bytes
+    }
+
+    /// The bounds of `record` as one tree, or none where an object shows
+    /// two states.
+    fn bounds_as_one(record: &Units) -> Option<reference::Bounds> {
         let observed: Vec<Observation> = record
             .values()
             .flat_map(|unit| unit.observed.iter().cloned())
@@ -2627,7 +2633,137 @@ mod fixtures {
         if !reference.conflicts().unwrap().is_empty() {
             return None;
         }
-        reference.bounds().unwrap().upper_bytes
+        Some(reference.bounds().unwrap())
+    }
+
+    /// Whether `bounds` name one side of each threshold: a lower bound at
+    /// a threshold proves its level, and an upper bound beneath it proves
+    /// the level's absence, which a recovery needs.
+    #[cfg(target_os = "macos")]
+    fn resolves(bounds: &reference::Bounds, thresholds: &[u64]) -> bool {
+        thresholds.iter().all(|threshold| {
+            bounds.lower_bytes >= *threshold
+                || bounds.upper_bytes.is_some_and(|upper| upper < *threshold)
+        })
+    }
+
+    /// Prints the cost of one way to gather the evidence of real trees on
+    /// APFS, for a comparison across processes. `SUDS_SURVEY_MODE` names
+    /// the way: `attributes`, `places`, or `refined`, which maps a root's
+    /// places only while a threshold of `SUDS_SURVEY_CEILING` stays open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a measurement, which asserts nothing"]
+    fn the_cost_of_a_real_trees_evidence() {
+        use std::time::{Duration, Instant};
+
+        let Some(roots) = std::env::var_os("SUDS_SURVEY_ROOT") else {
+            eprintln!("skipped: SUDS_SURVEY_ROOT names no tree");
+            return;
+        };
+        let roots: Vec<std::path::PathBuf> = std::env::split_paths(&roots).collect();
+        let mode = std::env::var("SUDS_SURVEY_MODE").unwrap_or_else(|_| "places".to_owned());
+        let ceiling: u64 = std::env::var("SUDS_SURVEY_CEILING")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(536_870_912_000);
+        // The shares of the pressure policy's default thresholds.
+        let thresholds = [ceiling / 100 * 80, ceiling / 100 * 95];
+        let unit_of = |root: &Path, places: bool| {
+            let scan = SharedScan::default().capturing();
+            let mut scan = if places { scan } else { scan.without_places() };
+            scan.measure(root, Arc::new(|_| false))?;
+            scan.take_units().pop()
+        };
+        let mut record = Units::new();
+        let mut captured = Duration::ZERO;
+        let started = Instant::now();
+        for root in &roots {
+            if let Some(unit) = unit_of(root, mode == "places") {
+                record.insert(root.clone(), unit);
+            } else {
+                println!("no unit: {}", root.display());
+            }
+        }
+        captured += started.elapsed();
+        println!("mode: {mode}, ceiling: {ceiling}, thresholds: {thresholds:?}");
+        println!(
+            "first capture: {captured:?}, peak resident memory {:?}, questions by path, by directory, for a place: {:?}",
+            peak(),
+            crate::clones::asked()
+        );
+        let mut whole = bounds_as_one(&record);
+        println!("first bounds: {whole:?}");
+        let mut mapped = 0;
+        if mode == "refined" {
+            // The root whose own bounds lie widest apart maps first. A
+            // root without bounds of its own maps before any other.
+            let own = |root: &std::path::PathBuf| {
+                let unit: Units = record
+                    .get_key_value(root)
+                    .map(|(root, unit)| (root.clone(), unit.clone()))
+                    .into_iter()
+                    .collect();
+                bounds_as_one(&unit)
+                    .and_then(|own| Some(own.upper_bytes? - own.lower_bytes))
+                    .unwrap_or(u64::MAX)
+            };
+            let mut widths: Vec<(u64, std::path::PathBuf)> = record
+                .keys()
+                .map(|root| (own(root), root.clone()))
+                .collect();
+            widths.sort_by(|a, b| b.cmp(a));
+            for (width, root) in widths {
+                if whole
+                    .as_ref()
+                    .is_some_and(|held| resolves(held, &thresholds))
+                {
+                    break;
+                }
+                let started = Instant::now();
+                let Some(unit) = unit_of(root.as_path(), true) else {
+                    println!("no unit: {}", root.display());
+                    continue;
+                };
+                let spent = started.elapsed();
+                captured += spent;
+                mapped += 1;
+                record.insert(root.clone(), unit);
+                whole = bounds_as_one(&record);
+                println!(
+                    "mapped {} of width {width} in {spent:?}: {whole:?}",
+                    root.display()
+                );
+            }
+        }
+        let count = |read: fn(&crate::scan::CapturedUnit) -> u64| -> u64 {
+            record.values().map(read).sum()
+        };
+        let (causes, _) = estimates(&record);
+        println!(
+            "captures: {captured:?} in all, roots mapped after the first: {mapped}, questions by path, by directory, for a place: {:?}",
+            crate::clones::asked()
+        );
+        println!(
+            "links: {}, invalidated observations: {}, capture failures: {}, units read in part: {}, estimates: {causes:?}",
+            record
+                .values()
+                .map(|unit| unit.observed.len())
+                .sum::<usize>(),
+            count(|unit| unit.invalidated),
+            count(|unit| unit.failure_count),
+            record.values().filter(|unit| !unit.complete).count()
+        );
+        println!(
+            "final bounds: {whole:?}, each threshold resolved: {}",
+            whole
+                .as_ref()
+                .is_some_and(|held| resolves(held, &thresholds))
+        );
+        println!(
+            "peak resident memory with the reference's bounds: {:?}",
+            peak()
+        );
     }
 
     /// Prints how a record of real trees loses and regains its upper bound

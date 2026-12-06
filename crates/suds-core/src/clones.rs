@@ -1031,6 +1031,15 @@ pub(crate) fn states_sharing(path: &Path) -> io::Result<bool> {
     Ok(apfs::sharing(path)?.is_some())
 }
 
+/// The questions that this process asked macOS so far: by path, by
+/// directory, and for a place.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn asked() -> [u64; 3] {
+    let read =
+        |count: &std::sync::atomic::AtomicU64| count.load(std::sync::atomic::Ordering::Relaxed);
+    apfs::ASKED.each_ref().map(read)
+}
+
 /// The extent of `shared`, or none where another entry took the path
 /// since the scan read `meta`.
 #[cfg(target_os = "macos")]
@@ -1180,6 +1189,12 @@ mod apfs {
         Place(&'a OwnedFd, &'a mut libc::log2phys),
     }
 
+    /// The questions that this process asked macOS so far, for a
+    /// measurement: by path, by directory, and for a place.
+    #[cfg(test)]
+    pub(super) static ASKED: [std::sync::atomic::AtomicU64; 3] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
     /// What APFS states of a file's clones, with the file's identity.
     pub struct Clones {
         pub device: u64,
@@ -1200,6 +1215,15 @@ mod apfs {
         reason = "no safe interface reads the clone attributes of APFS or the places of a file's data"
     )]
     pub(super) fn ask(ask: Ask<'_>) -> io::Result<i32> {
+        #[cfg(test)]
+        {
+            let kind = match ask {
+                Ask::Path(..) => 0,
+                Ask::Directory(..) => 1,
+                Ask::Place(..) => 2,
+            };
+            ASKED[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // SAFETY: each attribute request holds a valid `attrlist`, a buffer
         // writable for its length, and a NUL-terminated path or an open
         // directory. The place request reads and writes the one `log2phys`

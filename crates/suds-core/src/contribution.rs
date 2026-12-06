@@ -99,7 +99,6 @@ impl Allocation {
     }
 
     /// An allocation of a proven count whose sharing stays open.
-    #[cfg(target_os = "macos")]
     pub(crate) fn unestablished(domain: Domain, bytes: u64) -> Self {
         Allocation {
             unestablished_bytes: bytes,
@@ -195,13 +194,14 @@ impl Mapped {
 /// blocks `stat` counts as `allocated` bytes.
 ///
 /// The kernel states sharing for each extent. A shared extent keeps its
-/// place, and an extent that no other object holds is unshared. The map
-/// covers the file's data alone, so the allocation beyond it, such as a
-/// block of extended attributes, has no place, and its sharing stays open.
-/// So does inline data that the kernel marks shared. An extent without a
-/// count leaves the whole file an estimate, since `stat` then reports
-/// bytes that the file may not occupy. A map that exceeds the allocation
-/// describes a file that changed under the scan, which is an estimate too.
+/// place, and an extent at a place that no other object holds is unshared.
+/// Inline data lies at no place, so it yields no unshared bytes, shared or
+/// not. The map covers the file's data alone, so the allocation beyond it,
+/// such as a block of extended attributes, has no place either. The
+/// sharing of all those bytes stays open. An extent without a count leaves
+/// the whole file an estimate, since `stat` then reports bytes that the
+/// file may not occupy. A map that exceeds the allocation describes a file
+/// that changed under the scan, which is an estimate too.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> Allocation {
     let estimate = || Allocation::estimated(domain, allocated);
@@ -212,20 +212,20 @@ pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> All
     let mut placed = 0_u64;
     let mut unshared_bytes = 0_u64;
     for extent in mapped {
-        let sum = match (extent.shared, extent.inline) {
-            (true, true) => continue,
-            (true, false) if extent.length > 0 => {
-                if extent.physical.checked_add(extent.length).is_none() {
-                    return estimate();
-                }
-                extents.push(Extent {
-                    start: extent.physical,
-                    length: extent.length,
-                });
-                &mut placed
+        if extent.inline || extent.length == 0 {
+            continue;
+        }
+        let sum = if extent.shared {
+            if extent.physical.checked_add(extent.length).is_none() {
+                return estimate();
             }
-            (true, false) => continue,
-            (false, _) => &mut unshared_bytes,
+            extents.push(Extent {
+                start: extent.physical,
+                length: extent.length,
+            });
+            &mut placed
+        } else {
+            &mut unshared_bytes
         };
         let Some(next) = sum.checked_add(extent.length) else {
             return estimate();
@@ -449,17 +449,17 @@ mod tests {
 
     #[test]
     fn inline_data_reaches_no_place() {
-        let mut inline = extent(0, 4096, false);
-        inline.inline = true;
-        let allocation = from_map(DOMAIN, 4096, &[inline]);
-        assert_eq!(allocation, Allocation::unshared(DOMAIN, 4096));
-
-        // Inline data that another object holds has no place to count once.
-        inline.shared = true;
-        let allocation = from_map(DOMAIN, 4096, &[inline]);
-        assert!(allocation.extents.is_empty());
-        assert_eq!(allocation.unshared_bytes, 0);
-        assert_eq!(allocation.unestablished_bytes, 4096);
+        // Decision 0008 lets no extent without a known place yield
+        // unshared bytes, whether the kernel marks it shared or not.
+        for shared in [false, true] {
+            let mut inline = extent(0, 4096, shared);
+            inline.inline = true;
+            let allocation = from_map(DOMAIN, 4096, &[inline]);
+            assert!(allocation.extents.is_empty());
+            assert_eq!(allocation.unshared_bytes, 0);
+            assert_eq!(allocation.unestablished_bytes, 4096);
+            assert_eq!(allocation.estimated_bytes, None);
+        }
     }
 
     #[test]
@@ -599,19 +599,24 @@ mod fixtures {
 
     const MIB: usize = 1 << 20;
 
-    /// Writes `bytes` bytes that no filesystem compresses, and syncs them.
-    fn fill(path: &Path, bytes: usize, seed: u64) {
+    /// `bytes` bytes that no filesystem compresses, so a fixture that
+    /// expects a proven count holds on a mount that compresses.
+    fn noise(bytes: usize, seed: u64) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let data: Vec<u8> = (0..bytes)
+        (0..bytes)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
                 state.to_le_bytes()[0]
             })
-            .collect();
+            .collect()
+    }
+
+    /// Writes `bytes` bytes of noise, and syncs them.
+    fn fill(path: &Path, bytes: usize, seed: u64) {
         let mut file = File::create(path).unwrap();
-        file.write_all(&data).unwrap();
+        file.write_all(&noise(bytes, seed)).unwrap();
         file.sync_all().unwrap();
     }
 
@@ -642,13 +647,40 @@ mod fixtures {
         fs::symlink_metadata(path).unwrap().blocks() * 512
     }
 
+    /// The regular files that a capturing scan of `root` observed. A
+    /// fixture of files knows the allocation of its files alone, so the
+    /// directories that hold them stay out, whatever blocks they hold.
     fn observe(root: &Path) -> Vec<Observation> {
+        let mut files = std::collections::HashSet::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                pending.extend(
+                    fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else if meta.is_file() {
+                files.insert((meta.dev(), meta.ino()));
+            }
+        }
+        observe_all(root)
+            .into_iter()
+            .filter(|observation| {
+                files.contains(&(observation.id.namespace.0, observation.id.inode))
+            })
+            .collect()
+    }
+
+    /// Every object that a capturing scan of `root` observed.
+    fn observe_all(root: &Path) -> Vec<Observation> {
         let mut scan = SharedScan::default().capturing();
         scan.measure(root, Arc::new(|_| false)).unwrap();
         flatten(scan.take_units())
     }
 
-    /// The files of `units` in their order, as one list.
+    /// The objects of `units` in their order, as one list.
     fn flatten(units: Vec<crate::scan::CapturedUnit>) -> Vec<Observation> {
         units.into_iter().flat_map(|unit| unit.observed).collect()
     }
@@ -718,15 +750,23 @@ mod fixtures {
     }
 
     /// Whether the filesystem of the temporary directory, which holds every
-    /// fixture, maps a file's data. The answer comes from the filesystem's
-    /// own name, and from nothing that the capture returned.
+    /// fixture, maps a file's data. A filesystem that the qualification
+    /// names always does. For any other one, such as an overlay, the
+    /// answer comes from the kernel's raw map of a probe file. No answer
+    /// comes from what the capture returned.
     #[cfg(target_os = "linux")]
     fn maps_files() -> bool {
         // The numbers of Btrfs, of ext4 with its predecessors, and of XFS.
         // The field's width differs between processors.
         const MAPPING: [i128; 3] = [0x9123_683E, 0xEF53, 0x5846_5342];
         let kind = rustix::fs::statfs(std::env::temp_dir()).unwrap().f_type;
-        MAPPING.contains(&i128::from(kind))
+        if MAPPING.contains(&i128::from(kind)) {
+            return true;
+        }
+        let dir = TempDir::new().unwrap();
+        let probe = dir.path().join("probe");
+        fill(&probe, 4096, 99);
+        crate::clones::raw_flags(&probe).is_ok_and(|flags| !flags.is_empty())
     }
 
     #[cfg(target_os = "macos")]
@@ -818,7 +858,7 @@ mod fixtures {
             .open(root.join("diverged"))
             .unwrap();
         diverged.seek(SeekFrom::Start(0)).unwrap();
-        diverged.write_all(&vec![0x5A; MIB]).unwrap();
+        diverged.write_all(&noise(MIB, 51)).unwrap();
         diverged.sync_all().unwrap();
         // The pair shares three of its four mebibytes, and each file holds
         // one of its own.
@@ -841,7 +881,7 @@ mod fixtures {
         let mut file = File::create(&path).unwrap();
         for index in 0..200_u64 {
             file.seek(SeekFrom::Start(index * 64 * 1024)).unwrap();
-            file.write_all(&[index.to_le_bytes()[0] | 1; 4096]).unwrap();
+            file.write_all(&noise(4096, 100 + index)).unwrap();
         }
         file.sync_all().unwrap();
         let known = allocated(&path);
@@ -861,9 +901,9 @@ mod fixtures {
         let mut file = File::create(&source).unwrap();
         // APFS filled a gap of 4 MiB with blocks and kept one of 24 MiB as a
         // hole, on macOS 26.7.
-        file.write_all(&[0xA5; 64 * 1024]).unwrap();
+        file.write_all(&noise(64 * 1024, 52)).unwrap();
         file.seek(SeekFrom::Start(24 * MIB as u64)).unwrap();
-        file.write_all(&[0x5A; 64 * 1024]).unwrap();
+        file.write_all(&noise(64 * 1024, 53)).unwrap();
         file.sync_all().unwrap();
         if !clone(&source, &root.join("clone")) {
             eprintln!("skipped a cloned sparse file: the filesystem clones no file");
@@ -1003,6 +1043,13 @@ mod fixtures {
         let (read, found) = (dir.path().join("read"), dir.path().join("found"));
         fill(&read, 64 * 1024, 9);
         fill(&found, 2 * MIB, 10);
+        // The file that took the path shares its blocks, where the
+        // filesystem clones, so its map holds ranges that the measure
+        // must not discount from the file that the scan read.
+        let cloned = clone(&found, &dir.path().join("partner"));
+        if cloned {
+            File::open(&found).unwrap().sync_all().unwrap();
+        }
         let meta = fs::symlink_metadata(&read).unwrap();
 
         let open = |allocation: &super::Allocation| {
@@ -1018,6 +1065,7 @@ mod fixtures {
         let evidence = crate::clones::evidence(&found, &meta, &|| false);
         assert_eq!(open(&evidence.allocation), allocated(&read));
         assert!(evidence.failure.is_none(), "a replaced file is no error");
+        assert!(evidence.shared.unwrap().is_empty());
 
         // The same file in another state proves as little: here it grew
         // in place after the scan read its metadata.
@@ -1026,6 +1074,68 @@ mod fixtures {
         assert_ne!(allocated(&read), before);
         let evidence = crate::clones::evidence(&read, &meta, &|| false);
         assert_eq!(open(&evidence.allocation), before);
+        assert!(evidence.shared.unwrap().is_empty());
+    }
+
+    /// A measurement that cannot read one directory saw a part of its
+    /// tree, and a later measurement of the same scan that reads all of
+    /// its own tree is complete again.
+    #[test]
+    fn a_unit_whose_tree_holds_an_unreadable_directory_is_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let (partial, whole) = (dir.path().join("partial"), dir.path().join("whole"));
+        let closed = partial.join("closed");
+        fs::create_dir_all(&closed).unwrap();
+        fs::create_dir(&whole).unwrap();
+        fill(&partial.join("seen"), 4096, 18);
+        fill(&closed.join("unseen"), 4096, 19);
+        fill(&whole.join("seen"), 4096, 20);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&closed).is_ok();
+
+        let mut scan = SharedScan::default().capturing();
+        scan.measure(&partial, Arc::new(|_| false)).unwrap();
+        scan.measure(&whole, Arc::new(|_| false)).unwrap();
+        let units = scan.take_units();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            eprintln!("skipped an unreadable directory: this user reads any directory");
+            return;
+        }
+        assert_eq!(units.len(), 2);
+        assert!(!units[0].complete, "a directory of the tree stayed unread");
+        assert!(units[1].complete);
+    }
+
+    /// The measure opens and maps a file at or above its floor, so a
+    /// failure there is the measure's own error. The capture adds no
+    /// failure of its own for the same request.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_file_that_nothing_can_open_is_the_measures_error_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let path = root.join("closed");
+        fill(&path, 64 * 1024, 21);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&path).is_ok() {
+            eprintln!("skipped a large file that nothing can open: this user opens any file");
+            return;
+        }
+
+        let mut plain = SharedScan::default();
+        plain.measure(root, Arc::new(|_| false)).unwrap();
+        let mut scan = SharedScan::default().capturing();
+        scan.measure(root, Arc::new(|_| false)).unwrap();
+        assert_eq!(plain.error_count(), 1);
+        assert_eq!(scan.error_count(), 1);
+        let units = scan.take_units();
+        assert_eq!(units[0].failure_count, 0);
+        assert!(!units[0].complete);
     }
 
     /// A request of the capture alone that fails reaches the unit's
@@ -1053,9 +1163,12 @@ mod fixtures {
         let units = scan.take_units();
         assert_eq!(units[0].failure_count, 1);
         assert_eq!(units[0].failures[0].path, path);
-        assert_eq!(
-            units[0].observed[0].allocation.estimated_bytes,
-            Some(allocated(&path))
+        let estimate = Some(allocated(&path));
+        assert!(
+            units[0]
+                .observed
+                .iter()
+                .any(|observation| observation.allocation.estimated_bytes == estimate)
         );
     }
 
@@ -1077,10 +1190,16 @@ mod fixtures {
         #[cfg(target_os = "macos")]
         {
             let state = crate::clones::State::of(&meta);
-            let stopped = crate::clones::placed(&path, state, &|| true).unwrap();
-            assert_eq!(stopped, None);
-            let running = crate::clones::placed(&path, state, &|| false).unwrap();
-            assert!(running.is_some_and(|allocation| !allocation.extents.is_empty()));
+            let stopped = crate::clones::placed(&path, state, &|| true);
+            assert_eq!(stopped.allocation, None);
+            assert!(stopped.failure.is_none());
+            let running = crate::clones::placed(&path, state, &|| false);
+            assert!(running.failure.is_none());
+            assert!(
+                running
+                    .allocation
+                    .is_some_and(|allocation| !allocation.extents.is_empty())
+            );
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = meta;
@@ -1105,8 +1224,18 @@ mod fixtures {
         file.write_all(&vec![b'a'; MIB]).unwrap();
         file.sync_all().unwrap();
 
-        // A megabyte of one letter compresses on any filesystem that took
-        // the flag, so the capture owes the estimate.
+        // A filesystem can take the flag and still store the data as it
+        // came. The kernel's raw map states whether it encoded the file,
+        // and only then does the capture owe the estimate.
+        let encoded = crate::clones::raw_flags(&path).is_ok_and(|flags| {
+            flags
+                .iter()
+                .any(|flags| flags & super::Mapped::ENCODED != 0)
+        });
+        if !encoded {
+            eprintln!("skipped a compressed file: the filesystem encoded nothing");
+            return;
+        }
         let observed = observe(root);
         let estimated = observed[0]
             .allocation
@@ -1243,8 +1372,6 @@ mod fixtures {
         assert!(starts.contains(&checkout.as_path()), "{starts:?}");
         assert!(captured.units.iter().all(|unit| unit.complete));
         assert!(captured.units.iter().all(|unit| unit.failure_count == 0));
-        let unshared: u64 = captured.units.iter().map(|unit| unit.other_bytes).sum();
-        assert_eq!(unshared, other, "each directory's blocks reach a unit");
         if !captured
             .units
             .iter()
@@ -1255,14 +1382,30 @@ mod fixtures {
         let mut domains = Vec::new();
         let mut shadow = Reference::new();
         for unit in &captured.units {
-            let mut contributions = contributions(&unit.observed, &mut domains);
-            contributions.push(Contribution::Unshared {
-                bytes: unit.other_bytes,
-            });
             let key = unit.start.as_os_str().as_encoded_bytes();
-            shadow.insert(key, &contributions).unwrap();
+            shadow
+                .insert(key, &contributions(&unit.observed, &mut domains))
+                .unwrap();
         }
-        assert_eq!(shadow.bounds().unwrap().exact(), Some(known));
+        // No request states whether another object holds a directory's
+        // blocks, or a small file's data inside the filesystem's metadata.
+        // The bounds differ by at most those open bytes, and they agree
+        // where the filesystem leaves none open.
+        let mut seen = HashSet::new();
+        let open: u64 = captured
+            .units
+            .iter()
+            .flat_map(|unit| &unit.observed)
+            .filter(|observation| seen.insert(observation.id))
+            .map(|observation| observation.allocation.unestablished_bytes)
+            .sum();
+        assert!(open >= other, "each directory's blocks reach a unit");
+        let shadow = shadow.bounds().unwrap();
+        let upper = shadow
+            .upper_bytes
+            .expect("no file of the fixture is an estimate");
+        assert!(shadow.lower_bytes <= known && known <= upper, "{shadow:?}");
+        assert!(upper - shadow.lower_bytes <= open, "{shadow:?}");
 
         // The scanner's own figures count the same entries. They discount
         // a clone above its floor and a hard link, so they sum to the same
@@ -1341,8 +1484,15 @@ mod fixtures {
         let started = std::time::Instant::now();
         let mut scan = SharedScan::default().capturing().without_places();
         scan.measure(root, Arc::new(|_| false)).unwrap();
-        let observed = flatten(scan.take_units());
-        println!("attributes alone, capture: {:?}", started.elapsed());
+        let units = scan.take_units();
+        println!(
+            "attributes alone, capture: {:?}, complete: {}, traversal errors: {}, capture failures: {}",
+            started.elapsed(),
+            units.iter().all(|unit| unit.complete),
+            scan.error_count(),
+            units.iter().map(|unit| unit.failure_count).sum::<u64>(),
+        );
+        let observed = flatten(units);
         report("attributes alone", &observed);
         // The comparison of places reads each object once.
         let mut seen = std::collections::HashSet::new();

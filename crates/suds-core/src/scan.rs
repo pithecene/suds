@@ -17,7 +17,7 @@ use std::time::Instant;
 use crate::ahead::{Ahead, Body, Claims, Entry, Head, Layout, START_AT, Slot};
 use crate::budget::{Budget, BudgetTracker, ExecutionOutcome};
 use crate::clones::{self, Counted, Extent};
-use crate::contribution::{Allocation, Namespace, ObjectId, Observation, Stamp};
+use crate::contribution::{Allocation, Domain, Namespace, ObjectId, Observation, Stamp};
 use crate::inspection::{ChildScan, EntryRevision, RootScan, ScanError};
 use crate::model::{EntryKind, ErrorKind, Measure, RootStatus};
 use crate::platform::RootSpec;
@@ -212,9 +212,6 @@ pub struct AllocationSurvey {
     pub estimated_bytes: u64,
     /// The objects that two links showed in different states.
     pub conflicting_objects: u64,
-    /// The allocated bytes of the entries that are no regular file, such
-    /// as each directory's own blocks.
-    pub other_bytes: u64,
     /// Whether the survey saw the whole tree. A survey that stopped at its
     /// budget, or that could not read an entry, states a part alone.
     pub complete: bool,
@@ -239,7 +236,6 @@ pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
         ..AllocationSurvey::default()
     };
     for unit in &units {
-        survey.other_bytes = survey.other_bytes.saturating_add(unit.other_bytes);
         survey.failure_count = survey.failure_count.saturating_add(unit.failure_count);
     }
     let observed = units.into_iter().flat_map(|unit| unit.observed);
@@ -290,12 +286,10 @@ pub(crate) struct CapturedUnit {
     /// Whether the measurement saw its whole tree: it neither stopped, nor
     /// deferred a directory, nor failed to read an entry.
     pub(crate) complete: bool,
-    /// Each captured file in the traversal's order, with every link.
+    /// Each captured object in the traversal's order, with every link: the
+    /// regular files, and each directory, link, or other entry that holds
+    /// blocks of its own.
     pub(crate) observed: Vec<Observation>,
-    /// The allocated bytes of the counted entries that are no regular
-    /// file, such as each directory's own blocks. No other object holds
-    /// them.
-    pub(crate) other_bytes: u64,
     /// The files whose evidence a request of the capture failed to read.
     /// The measure's own errors stay apart and unchanged.
     pub(crate) failure_count: u64,
@@ -492,7 +486,6 @@ impl SharedScan {
                 start: start.to_path_buf(),
                 complete,
                 observed: std::mem::take(&mut self.walker.observed),
-                other_bytes: std::mem::take(&mut self.walker.other_bytes),
                 failure_count: std::mem::take(&mut self.walker.failure_count),
                 failures: std::mem::take(&mut self.walker.failures),
             });
@@ -651,9 +644,6 @@ struct Walker {
     /// The unit of each finished measurement since the caller last took
     /// them.
     units: Vec<CapturedUnit>,
-    /// The allocated bytes of the entries that are no regular file, which
-    /// the active measurement of a capturing scan counted.
-    other_bytes: u64,
     /// The files of the active measurement whose evidence a request of the
     /// capture failed to read, and the first of those failures.
     failure_count: u64,
@@ -698,7 +688,6 @@ impl Walker {
             capture: false,
             observed: Vec::new(),
             units: Vec::new(),
-            other_bytes: 0,
             failure_count: 0,
             failures: Vec::new(),
             #[cfg(target_os = "macos")]
@@ -981,30 +970,30 @@ impl Walker {
             Err(err) => self.record_error(path, err),
         }
         tally.count(*kind, *meta, counts_storage, counted_before);
-        if self.capture {
-            match captured {
-                Some(captured) => {
-                    if let Some((kind, message)) = &captured.failure {
-                        self.record_failure(path, *kind, message.clone());
-                    }
-                    let id = ObjectId {
-                        namespace: Namespace(meta.dev),
-                        inode: meta.ino,
-                    };
-                    let allocation = self.place(path, meta, id, captured);
-                    self.observed.push(Observation {
-                        id,
-                        changed: captured.changed,
-                        allocation,
-                    });
-                }
-                // A directory, a symbolic link, and any other entry hold
-                // their own blocks, which no other object shares.
-                None if counts_storage && *kind != EntryKind::File => {
-                    self.other_bytes = self.other_bytes.saturating_add(meta.allocated_bytes);
-                }
-                None => {}
+        // An entry that is no regular file reaches the unit by its identity
+        // too, where it holds blocks, so two links to one such object count
+        // once. A regular file reaches it whatever its size.
+        if self.capture
+            && let Some(captured) = captured
+            && (*kind == EntryKind::File || meta.allocated_bytes > 0)
+        {
+            if let Some((kind, message)) = &captured.failure {
+                self.record_failure(path, *kind, message.clone());
             }
+            let id = ObjectId {
+                namespace: Namespace(meta.dev),
+                inode: meta.ino,
+            };
+            let allocation = if *kind == EntryKind::File {
+                self.place(path, meta, id, captured)
+            } else {
+                captured.allocation.clone()
+            };
+            self.observed.push(Observation {
+                id,
+                changed: captured.changed,
+                allocation,
+            });
         }
         Some(EntryRevision::from_entry_meta(*meta, *kind))
     }
@@ -1059,18 +1048,19 @@ impl Walker {
             return placed.clone();
         }
         let tracker = self.tracker.as_ref();
-        let placed = match clones::placed(path, state, &|| tracker.is_stopped()) {
-            Ok(Some(placed)) => placed,
-            Ok(None) => attributes.clone(),
-            Err(err) => {
-                self.record_failure(path, err.kind(), err.to_string());
-                attributes.clone()
-            }
+        let placed = clones::placed(path, state, &|| tracker.is_stopped());
+        if let Some(failure) = &placed.failure {
+            self.record_failure(path, failure.kind(), failure.to_string());
+        }
+        // Only an answer of the filesystem serves a later link. A link
+        // whose request failed leaves the next one to ask for itself.
+        let Some(allocation) = placed.allocation else {
+            return attributes.clone();
         };
         if meta.nlink > 1 {
-            self.placed.insert(id, (state, placed.clone()));
+            self.placed.insert(id, (state, allocation.clone()));
         }
-        placed
+        allocation
     }
 
     /// No other system needs a second request for a file's places.
@@ -1152,17 +1142,33 @@ pub(crate) fn probe_with(
     }
     // A capturing probe reads the measure's shared extents and the file's
     // evidence in one pass, so the file's map is read once.
-    let (shared, captured) = match capture.filter(|_| kind == EntryKind::File && !mount) {
-        Some(tracker) => {
+    let changed = Stamp::from_parts(meta.ctime(), meta.ctime_nsec());
+    let (shared, captured) = match capture.filter(|_| !mount) {
+        Some(tracker) if kind == EntryKind::File => {
             let evidence = clones::evidence(path, &meta, &|| tracker.is_stopped());
             let captured = Captured {
-                changed: Stamp::from_parts(meta.ctime(), meta.ctime_nsec()),
+                changed,
                 allocation: evidence.allocation,
                 failure: evidence
                     .failure
                     .map(|failure| (failure.kind(), failure.to_string())),
             };
             (evidence.shared, Some(captured))
+        }
+        // `stat` counts the blocks of a directory, a link, or another
+        // entry, and no request states whether another object holds them,
+        // such as a block of extended attributes that two directories
+        // name. Their sharing stays open.
+        Some(_) => {
+            let captured = Captured {
+                changed,
+                allocation: Allocation::unestablished(
+                    Domain::Device(meta.dev()),
+                    meta.blocks().saturating_mul(BLOCK_UNIT),
+                ),
+                failure: None,
+            };
+            (Ok(Vec::new()), Some(captured))
         }
         None if kind == EntryKind::File && !mount => (clones::shared(path, &meta), None),
         None => (Ok(Vec::new()), None),

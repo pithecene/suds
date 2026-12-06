@@ -9,6 +9,8 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-06
+
 ### Added
 
 - **A reclaim plan names every reason that keeps a candidate**: `suds reclaim` lists each reason that its checks find, with its fact, in the REASON column and the JSON's new `reasons` field. The field `kept` still names the first reason, and no rule of removal changes. Past the first reason, no check calls Git, so the plan launches Git as often as before. `suds maintain` names the first reason alone. Before this change a claim hid every other reason.
@@ -271,7 +273,8 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Readable plans**: the reclaim table names the reason for each kept directory before its fact, and a store that Suds could not measure shows no size and one line of the failure. The default budget of ccache rises to 10 GiB, above the 5 GiB at which ccache bounds its own cache, so the plan no longer trims a cache at its own limit.
 - **Build state with a fetched repository**: `suds reclaim` kept every build directory that held a Git repository, which kept each CMake build that fetches a dependency. It now asks Git about each such repository and keeps the directory only where one holds a change or a commit that no remote and no tag holds. The development profile lists such a repository as part of its build state and as no checkout.
 
-[Unreleased]: https://github.com/pithecene/suds/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/pithecene/suds/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/pithecene/suds/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/pithecene/suds/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/pithecene/suds/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/pithecene/suds/compare/v0.1.9...v0.1.10

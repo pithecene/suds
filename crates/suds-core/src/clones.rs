@@ -505,10 +505,22 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     };
     // The map describes the state that the scan read only where the
     // opened file still shows it.
-    match fstat(&file) {
-        Ok(after) if opened_state(&after) == state => {}
-        Ok(_) => return unvalidated(failure),
-        Err(errno) => return unvalidated(failure.or(Some(errno.into()))),
+    let steady = match fstat(&file) {
+        Ok(after) => opened_state(&after) == state,
+        Err(errno) => {
+            failure = failure.or(Some(errno.into()));
+            false
+        }
+    };
+    if !steady {
+        // The ranges that the map did return could belong to another
+        // state of the file. An error of the map itself stays the
+        // measure's to report.
+        return Evidence {
+            shared: shared.and(Ok(Vec::new())),
+            allocation: estimate(device),
+            failure,
+        };
     }
     let allocation = match domain {
         Some(domain) if !cut && unmapped.is_none() => {
@@ -536,6 +548,81 @@ pub(crate) fn raw_flags(path: &Path) -> io::Result<Vec<u32>> {
 
     let file = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     Ok(map::flags(&file)?)
+}
+
+/// The allocation of a directory, a link, or another entry that is no
+/// regular file, whose metadata the scan read as `meta`, with the error of
+/// a request that failed. `stat` counts such an entry's blocks, and no
+/// request states whether another object holds them, so their sharing
+/// stays open in the entry's allocation domain.
+///
+/// A Btrfs names that domain by its own identity, which a directory
+/// answers. A link answers no request without being followed, so a link on
+/// a Btrfs is an estimate, as is any entry whose domain stays unknown or
+/// which shows another state than `meta` once opened.
+#[cfg(target_os = "linux")]
+pub(crate) fn entry_allocation(
+    path: &Path,
+    meta: &Metadata,
+    directory: bool,
+) -> (Allocation, Option<io::Error>) {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+
+    let state = State::of(meta);
+    let device = Domain::Device(state.device);
+    let estimate = |failure| (Allocation::estimated(device, state.allocated), failure);
+    let flags = if directory {
+        OFlags::RDONLY | OFlags::DIRECTORY
+    } else {
+        OFlags::PATH
+    };
+    let file = match open(
+        path,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(errno) => return estimate(Some(errno.into())),
+    };
+    match fstat(&file) {
+        Ok(opened) if opened_state(&opened) == state => {}
+        Ok(_) => return estimate(None),
+        Err(errno) => return estimate(Some(errno.into())),
+    }
+    let domain = if directory {
+        map::filesystem(&file)
+    } else {
+        match map::is_btrfs(&file) {
+            Ok(false) => Ok(None),
+            Ok(true) => return estimate(None),
+            Err(errno) => Err(errno),
+        }
+    };
+    match domain {
+        Ok(Some(filesystem)) => (
+            Allocation::unestablished(Domain::Filesystem(filesystem), state.allocated),
+            None,
+        ),
+        Ok(None) => (Allocation::unestablished(device, state.allocated), None),
+        Err(errno) => estimate(Some(errno.into())),
+    }
+}
+
+/// The allocation of an entry that is no regular file, as `stat` counts
+/// its blocks. No request states whether another object holds them, so
+/// their sharing stays open on the entry's device, which names the domain
+/// on a system whose filesystems span no second device.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn entry_allocation(
+    _path: &Path,
+    meta: &Metadata,
+    _directory: bool,
+) -> (Allocation, Option<io::Error>) {
+    let state = State::of(meta);
+    (
+        Allocation::unestablished(Domain::Device(state.device), state.allocated),
+        None,
+    )
 }
 
 /// No other system states a file's sharing, so its count stays an estimate.
@@ -671,13 +758,20 @@ mod map {
     /// headers name `BTRFS_SUPER_MAGIC`.
     const BTRFS: i128 = 0x9123_683E;
 
+    /// Whether a Btrfs holds `file`. The kernel states a filesystem's kind
+    /// in a field whose width and sign differ between processors, so the
+    /// comparison reads its low 32 bits as they stand.
+    pub fn is_btrfs(file: &OwnedFd) -> Result<bool, Errno> {
+        let kind = i128::from(rustix::fs::fstatfs(file)?.f_type);
+        Ok(kind & 0xFFFF_FFFF == BTRFS)
+    }
+
     /// The identity of the Btrfs that holds `file`, which every subvolume
     /// of it shares. A filesystem of another kind answers none, and its
     /// device then names its domain. An error states that the kind stayed
     /// unknown, or that a Btrfs did not answer its identity.
     pub fn filesystem(file: &OwnedFd) -> Result<Option<[u8; 16]>, Errno> {
-        // The field's width differs between processors.
-        if i128::from(rustix::fs::fstatfs(file)?.f_type) != BTRFS {
+        if !is_btrfs(file)? {
             return Ok(None);
         }
         let mut answer = Identity {

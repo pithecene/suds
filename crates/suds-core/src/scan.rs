@@ -17,7 +17,7 @@ use std::time::Instant;
 use crate::ahead::{Ahead, Body, Claims, Entry, Head, Layout, START_AT, Slot};
 use crate::budget::{Budget, BudgetTracker, ExecutionOutcome};
 use crate::clones::{self, Counted, Extent};
-use crate::contribution::{Allocation, Domain, Namespace, ObjectId, Observation, Stamp};
+use crate::contribution::{Allocation, Namespace, ObjectId, Observation, Stamp};
 use crate::inspection::{ChildScan, EntryRevision, RootScan, ScanError};
 use crate::model::{EntryKind, ErrorKind, Measure, RootStatus};
 use crate::platform::RootSpec;
@@ -970,12 +970,10 @@ impl Walker {
             Err(err) => self.record_error(path, err),
         }
         tally.count(*kind, *meta, counts_storage, counted_before);
-        // An entry that is no regular file reaches the unit by its identity
-        // too, where it holds blocks, so two links to one such object count
-        // once. A regular file reaches it whatever its size.
+        // Each entry for which the probe captured evidence reaches the unit
+        // by its identity, so two links to one object count once.
         if self.capture
             && let Some(captured) = captured
-            && (*kind == EntryKind::File || meta.allocated_bytes > 0)
         {
             if let Some((kind, message)) = &captured.failure {
                 self.record_failure(path, *kind, message.clone());
@@ -1052,12 +1050,14 @@ impl Walker {
         if let Some(failure) = &placed.failure {
             self.record_failure(path, failure.kind(), failure.to_string());
         }
-        // Only an answer of the filesystem serves a later link. A link
-        // whose request failed leaves the next one to ask for itself.
+        // Only a whole answer of the filesystem serves a later link. A link
+        // whose requests failed, in part or in all, leaves the next one to
+        // ask for itself.
+        let whole = placed.failure.is_none();
         let Some(allocation) = placed.allocation else {
             return attributes.clone();
         };
-        if meta.nlink > 1 {
+        if whole && meta.nlink > 1 {
             self.placed.insert(id, (state, allocation.clone()));
         }
         allocation
@@ -1155,21 +1155,23 @@ pub(crate) fn probe_with(
             };
             (evidence.shared, Some(captured))
         }
-        // `stat` counts the blocks of a directory, a link, or another
-        // entry, and no request states whether another object holds them,
-        // such as a block of extended attributes that two directories
-        // name. Their sharing stays open.
-        Some(_) => {
+        // A directory, a link, or another entry reaches the capture where
+        // it holds blocks, such as a block of extended attributes that two
+        // directories can name. An entry with several links reaches it
+        // without blocks too, so a record of the object from before a
+        // change conflicts with it. A directory's links count its
+        // subdirectories, and no second name.
+        Some(_) if meta.blocks() > 0 || (kind != EntryKind::Directory && meta.nlink() > 1) => {
+            let (allocation, failure) =
+                clones::entry_allocation(path, &meta, kind == EntryKind::Directory);
             let captured = Captured {
                 changed,
-                allocation: Allocation::unestablished(
-                    Domain::Device(meta.dev()),
-                    meta.blocks().saturating_mul(BLOCK_UNIT),
-                ),
-                failure: None,
+                allocation,
+                failure: failure.map(|failure| (failure.kind(), failure.to_string())),
             };
             (Ok(Vec::new()), Some(captured))
         }
+        Some(_) => (Ok(Vec::new()), None),
         None if kind == EntryKind::File && !mount => (clones::shared(path, &meta), None),
         None => (Ok(Vec::new()), None),
     };

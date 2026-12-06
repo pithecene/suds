@@ -180,8 +180,12 @@ resolved Suds state.
      every unit that holds such a sum in the object's allocation domain.
      The trigger names the domain because a clone's source may lie in
      another namespace.
-     Unshared bytes without identity belong to no file object, as a
-     directory's own blocks do, so no later link or clone reaches them.
+     Unshared bytes without identity belong to no object that a link or a
+     clone can reach, and a provider states them only where it proves that
+     no other object holds them. A directory's own blocks are no such
+     bytes while a provider cannot rule out a block that two directories
+     name: they reach the record as an object with its identity, and their
+     sharing stays open.
 5. **Replacement.** A unit's new observation replaces its old one whole. A
    unit leaves the state only once Suds proves its absence, and Suds resolves
    each path relative to a descriptor that follows no link. A permission

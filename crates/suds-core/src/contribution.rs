@@ -758,15 +758,33 @@ mod fixtures {
     fn maps_files() -> bool {
         // The numbers of Btrfs, of ext4 with its predecessors, and of XFS.
         // The field's width differs between processors.
+        // The field's sign differs too, so the comparison reads its low 32
+        // bits as they stand.
         const MAPPING: [i128; 3] = [0x9123_683E, 0xEF53, 0x5846_5342];
         let kind = rustix::fs::statfs(std::env::temp_dir()).unwrap().f_type;
-        if MAPPING.contains(&i128::from(kind)) {
+        if MAPPING.contains(&(i128::from(kind) & 0xFFFF_FFFF)) {
             return true;
         }
         let dir = TempDir::new().unwrap();
         let probe = dir.path().join("probe");
         fill(&probe, 4096, 99);
-        crate::clones::raw_flags(&probe).is_ok_and(|flags| !flags.is_empty())
+        raw_map(&probe).is_some_and(|flags| !flags.is_empty())
+    }
+
+    /// The raw flags of each extent of the file at `path`, or none where
+    /// the filesystem offers no map. Any other failure of the probe is no
+    /// answer about the filesystem, so the fixture fails with it.
+    #[cfg(target_os = "linux")]
+    fn raw_map(path: &Path) -> Option<Vec<u32>> {
+        match crate::clones::raw_flags(path) {
+            Ok(flags) => Some(flags),
+            Err(err) => {
+                // The numbers of ENOTTY, EINVAL, and EOPNOTSUPP.
+                let unsupported = matches!(err.raw_os_error(), Some(25 | 22 | 95));
+                assert!(unsupported, "the probe of {} failed: {err}", path.display());
+                None
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1227,7 +1245,7 @@ mod fixtures {
         // A filesystem can take the flag and still store the data as it
         // came. The kernel's raw map states whether it encoded the file,
         // and only then does the capture owe the estimate.
-        let encoded = crate::clones::raw_flags(&path).is_ok_and(|flags| {
+        let encoded = raw_map(&path).is_some_and(|flags| {
             flags
                 .iter()
                 .any(|flags| flags & super::Mapped::ENCODED != 0)
@@ -1245,6 +1263,79 @@ mod fixtures {
         let bounds = bounds(&observed);
         assert_eq!(bounds.upper_bytes, None);
         assert_eq!(bounds.estimated_bytes, Some(estimated));
+    }
+
+    /// A file can change after the capture held it to the state that the
+    /// scan read. The reading of its map then describes another state, so
+    /// the capture keeps neither the map's ranges nor a proven count.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_changes_under_its_map_keeps_no_range_and_no_count() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("file");
+        fill(&path, 2 * MIB, 22);
+        if !clone(&path, &dir.path().join("partner")) {
+            eprintln!("skipped a file that changes under its map: the filesystem clones no file");
+            return;
+        }
+        File::open(&path).unwrap().sync_all().unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let steady = crate::clones::evidence(&path, &meta, &|| false);
+        assert!(
+            !steady.shared.unwrap().is_empty(),
+            "the clone shares its data"
+        );
+
+        // The budget's question comes after the first state check and
+        // before the map, so the fixture grows the file there, once.
+        let grown = std::cell::Cell::new(false);
+        let grow = || {
+            if !grown.replace(true) {
+                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                file.write_all(&noise(MIB, 23)).unwrap();
+                file.sync_all().unwrap();
+            }
+            false
+        };
+        let evidence = crate::clones::evidence(&path, &meta, &grow);
+        assert!(grown.get());
+        assert!(evidence.shared.unwrap().is_empty());
+        assert_eq!(
+            evidence.allocation.estimated_bytes,
+            Some(meta.blocks() * 512)
+        );
+        assert!(evidence.allocation.extents.is_empty());
+    }
+
+    /// Two links to one symbolic link name one object. It reaches the
+    /// unit by its identity under each link, with or without blocks, so
+    /// the reference counts it once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_links_to_one_symbolic_link_count_once() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let link = root.join("link");
+        // A target this long needs a block of its own on ext4.
+        std::os::unix::fs::symlink("t".repeat(200), &link).unwrap();
+        fs::hard_link(&link, root.join("link-again")).unwrap();
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert_eq!(meta.nlink(), 2);
+
+        let observed: Vec<Observation> = observe_all(root)
+            .into_iter()
+            .filter(|observation| observation.id.inode == meta.ino())
+            .collect();
+        assert_eq!(observed.len(), 2, "each link shows the object");
+        assert_eq!(observed[0], observed[1]);
+        let bounds = bounds(&observed);
+        let allocated = meta.blocks() * 512;
+        match observed[0].allocation.estimated_bytes {
+            // A Btrfs answers no domain for a link that Suds may not follow.
+            Some(estimate) => assert_eq!(estimate, allocated),
+            None => assert_eq!(bounds.upper_bytes, Some(allocated)),
+        }
+        assert!(bounds.lower_bytes <= allocated);
     }
 
     /// Two subvolumes of one Btrfs number their objects apart and share

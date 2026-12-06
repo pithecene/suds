@@ -90,7 +90,6 @@ impl Allocation {
     }
 
     /// An allocation whose count the provider could not prove.
-    #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn estimated(domain: Domain, bytes: u64) -> Self {
         Allocation {
             estimated_bytes: Some(bytes),
@@ -1067,14 +1066,13 @@ mod fixtures {
             assert_eq!(allocation.unshared_bytes, 0);
             assert!(allocation.extents.is_empty());
             assert_eq!(allocation.equivalence, None);
-            // Linux proves no count without the file's map, and APFS
-            // proved the count that the scan read.
-            allocation
-                .estimated_bytes
-                .unwrap_or(allocation.unestablished_bytes)
+            assert_eq!(allocation.unestablished_bytes, 0);
+            // A reading that no longer stands proves no count either.
+            allocation.estimated_bytes
         };
         let evidence = crate::clones::evidence(&found, &meta, &|| false);
-        assert_eq!(open(&evidence.allocation), allocated(&read));
+        assert_eq!(open(&evidence.allocation), Some(allocated(&read)));
+        assert!(evidence.moved, "the scan's reading is known to be invalid");
         assert!(evidence.failures.is_empty(), "a replaced file is no error");
         assert!(evidence.shared.unwrap().is_empty());
 
@@ -1084,8 +1082,68 @@ mod fixtures {
         fill(&read, 256 * 1024, 16);
         assert_ne!(allocated(&read), before);
         let evidence = crate::clones::evidence(&read, &meta, &|| false);
-        assert_eq!(open(&evidence.allocation), before);
+        assert_eq!(open(&evidence.allocation), Some(before));
+        assert!(evidence.moved);
         assert!(evidence.shared.unwrap().is_empty());
+    }
+
+    /// A file that shares its blocks can change between the scan's reading
+    /// and the requests for its places. The requests then answer nothing
+    /// for the state that the scan read, which is no missing place: the
+    /// observation keeps none of the scan's evidence.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_changes_under_its_places_keeps_none_of_the_scans_evidence() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("file");
+        fill(&path, 2 * MIB, 23);
+        if !clone(&path, &dir.path().join("partner")) {
+            eprintln!("skipped a file that changes under its places: no clone here");
+            return;
+        }
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let state = crate::clones::State::of(&meta);
+        let attributes = crate::clones::evidence(&path, &meta, &|| false).allocation;
+        assert!(
+            attributes.equivalence.is_some(),
+            "a whole clone is a member"
+        );
+
+        // The budget's question comes after the first state check and
+        // before the first place, so the fixture halves the file there.
+        let shrunk = std::cell::Cell::new(false);
+        let shrink = || {
+            if !shrunk.replace(true) {
+                let file = OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_len(MIB as u64).unwrap();
+                file.sync_all().unwrap();
+            }
+            false
+        };
+        let placed = crate::clones::placed(&path, state, &shrink);
+        assert!(shrunk.get());
+        assert!(placed.moved, "the last state check saw another state");
+        assert_eq!(placed.allocation, None);
+        assert!(placed.failure.is_none(), "a changed file is no error");
+        let kept = placed.over(&attributes, state);
+        assert_eq!(
+            kept,
+            super::Allocation::estimated(kept.domain, state.allocated)
+        );
+
+        // A file that changed before the requests answers the same way at
+        // the first state check, without one request.
+        let placed = crate::clones::placed(&path, state, &|| false);
+        assert!(placed.moved);
+        assert_eq!(placed.over(&attributes, state).equivalence, None);
+
+        // A stopped budget and a file without a place are no change, so
+        // the attributes' evidence stands for them.
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let state = crate::clones::State::of(&meta);
+        let stopped = crate::clones::placed(&path, state, &|| true);
+        assert!(!stopped.moved);
+        assert_eq!(stopped.over(&attributes, state), attributes);
     }
 
     /// A measurement that cannot read one directory saw a part of its
@@ -1302,6 +1360,7 @@ mod fixtures {
         };
         let evidence = crate::clones::evidence(&path, &meta, &shrink);
         assert!(shrunk.get());
+        assert!(evidence.moved, "the last state check saw another state");
         assert!(evidence.shared.unwrap().is_empty());
         assert_eq!(
             evidence.allocation.estimated_bytes,

@@ -412,6 +412,7 @@ fn build_probed(raw: RawAttrs) -> Option<Probed> {
                         raw.ext_flags,
                     ),
                     failures: Vec::new(),
+                    moved: false,
                 });
             Some(Probed {
                 captured,

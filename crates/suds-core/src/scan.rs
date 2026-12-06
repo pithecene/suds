@@ -219,6 +219,9 @@ pub struct AllocationSurvey {
     pub error_count: u64,
     /// The capture's own requests that failed. One file can fail several.
     pub failure_count: u64,
+    /// The observations that the capture found invalid: the entry showed
+    /// another state than the scan had read.
+    pub invalidated_count: u64,
 }
 
 /// Surveys the allocation evidence beneath `path` on its filesystem, in a
@@ -236,6 +239,7 @@ pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
     };
     for unit in &units {
         survey.failure_count = survey.failure_count.saturating_add(unit.failure_count);
+        survey.invalidated_count = survey.invalidated_count.saturating_add(unit.invalidated);
     }
     let observed = units.into_iter().flat_map(|unit| unit.observed);
     for observation in observed {
@@ -292,6 +296,10 @@ pub(crate) struct CapturedUnit {
     /// The capture's own requests that failed, of which one entry can fail
     /// several. The measure's errors stay apart and unchanged.
     pub(crate) failure_count: u64,
+    /// The observations of the unit that the capture found invalid, since
+    /// the entry showed another state than the scan had read. Each needs a
+    /// refresh, and its count is an estimate until then.
+    pub(crate) invalidated: u64,
     /// The first of those failures, in the traversal's order.
     pub(crate) failures: Vec<ScanError>,
 }
@@ -486,6 +494,7 @@ impl SharedScan {
                 complete,
                 observed: std::mem::take(&mut self.walker.observed),
                 failure_count: std::mem::take(&mut self.walker.failure_count),
+                invalidated: std::mem::take(&mut self.walker.invalidated),
                 failures: std::mem::take(&mut self.walker.failures),
             });
         }
@@ -582,6 +591,25 @@ pub(crate) struct Captured {
     /// The kind and the text of the error of each request that the capture
     /// alone made for the entry and that failed.
     pub(crate) failures: Vec<(io::ErrorKind, String)>,
+    /// The entry showed another state than the probe's metadata, so this
+    /// observation no longer stands.
+    pub(crate) moved: bool,
+}
+
+impl Captured {
+    /// What a probe keeps of the evidence that it read at `changed`.
+    fn of(changed: Stamp, evidence: &clones::Evidence) -> Self {
+        Captured {
+            changed,
+            allocation: evidence.allocation.clone(),
+            failures: evidence
+                .failures
+                .iter()
+                .map(|failure| (failure.kind(), failure.to_string()))
+                .collect(),
+            moved: evidence.moved,
+        }
+    }
 }
 
 /// One entry's metadata, its kind, and whether a mount point stands there.
@@ -647,6 +675,9 @@ struct Walker {
     /// and the first of those failures.
     failure_count: u64,
     failures: Vec<ScanError>,
+    /// The observations of the active measurement that the capture found
+    /// invalid.
+    invalidated: u64,
     /// The placed allocation of each captured object with several links,
     /// with the state that it describes.
     #[cfg(target_os = "macos")]
@@ -689,6 +720,7 @@ impl Walker {
             units: Vec::new(),
             failure_count: 0,
             failures: Vec::new(),
+            invalidated: 0,
             #[cfg(target_os = "macos")]
             placed: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -977,6 +1009,9 @@ impl Walker {
             for (kind, message) in &captured.failures {
                 self.record_failure(path, *kind, message.clone());
             }
+            if captured.moved {
+                self.invalidated = self.invalidated.saturating_add(1);
+            }
             let id = ObjectId {
                 namespace: Namespace(meta.dev),
                 inode: meta.ino,
@@ -1047,13 +1082,18 @@ impl Walker {
         if let Some(failure) = &placed.failure {
             self.record_failure(path, failure.kind(), failure.to_string());
         }
+        // A file that shows another state than the scan read keeps none of
+        // the scan's evidence. Decision 0008 lets no known invalidation
+        // stay qualified, so the unit counts it and its count is an
+        // estimate.
+        if placed.moved {
+            self.invalidated = self.invalidated.saturating_add(1);
+        }
         // Only a whole answer of the filesystem serves a later link. A link
         // whose requests failed, in part or in all, leaves the next one to
         // ask for itself.
-        let whole = placed.failure.is_none();
-        let Some(allocation) = placed.allocation else {
-            return attributes.clone();
-        };
+        let whole = placed.failure.is_none() && placed.allocation.is_some();
+        let allocation = placed.over(attributes, state);
         if whole && meta.nlink > 1 {
             self.placed.insert(id, (state, allocation.clone()));
         }
@@ -1141,15 +1181,7 @@ pub(crate) fn probe_with(
     let (shared, captured) = match capture.filter(|_| !mount) {
         Some(tracker) if kind == EntryKind::File => {
             let evidence = clones::evidence(path, &meta, &|| tracker.is_stopped());
-            let captured = Captured {
-                changed,
-                allocation: evidence.allocation,
-                failures: evidence
-                    .failures
-                    .iter()
-                    .map(|failure| (failure.kind(), failure.to_string()))
-                    .collect(),
-            };
+            let captured = Captured::of(changed, &evidence);
             (evidence.shared, Some(captured))
         }
         // An entry that is no regular file reaches the capture where it
@@ -1157,17 +1189,8 @@ pub(crate) fn probe_with(
         // too, so an earlier record of the object conflicts with it. A
         // directory's links count its subdirectories and no second name.
         Some(_) if meta.blocks() > 0 || (kind != EntryKind::Directory && meta.nlink() > 1) => {
-            let (allocation, failure) =
-                clones::entry_allocation(path, &meta, kind == EntryKind::Directory);
-            let captured = Captured {
-                changed,
-                allocation,
-                failures: failure
-                    .iter()
-                    .map(|failure| (failure.kind(), failure.to_string()))
-                    .collect(),
-            };
-            (Ok(Vec::new()), Some(captured))
+            let evidence = clones::entry_allocation(path, &meta, kind == EntryKind::Directory);
+            (Ok(Vec::new()), Some(Captured::of(changed, &evidence)))
         }
         Some(_) => (Ok(Vec::new()), None),
         None if kind == EntryKind::File && !mount => (clones::shared(path, &meta), None),

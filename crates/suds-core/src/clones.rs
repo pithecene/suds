@@ -191,6 +191,9 @@ pub(crate) struct Evidence {
     /// The error of each request that the capture alone made and that
     /// failed. The measure keeps its own errors, and these never join them.
     pub(crate) failures: Vec<io::Error>,
+    /// The file showed another state than the scan read, so the scan's
+    /// observation of it no longer stands.
+    pub(crate) moved: bool,
 }
 
 /// The state of a file as the scan's metadata showed it. Evidence that a
@@ -233,21 +236,19 @@ fn opened_state(opened: &rustix::fs::Stat) -> State {
 
 /// The allocation of the file at `path` by the places of its data, where
 /// the opened file shows `state` before and after the requests. The answer
-/// holds no allocation where APFS placed no run or the budget stopped. It
-/// holds the error of a request that no hole and no missing place explains.
+/// holds no allocation where APFS placed no run or the budget stopped. A
+/// file that shows another state is `moved`, which is no missing place.
 #[cfg(target_os = "macos")]
 pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> Placed {
     use rustix::fs::{Mode, OFlags, SeekFrom, fstat, fstatfs, open, seek};
     use rustix::io::Errno;
 
-    let failed = |errno: Errno| Placed {
-        allocation: None,
-        failure: Some(errno.into()),
+    let answer = |allocation, failure: Option<io::Error>, moved| Placed {
+        allocation,
+        failure,
+        moved,
     };
-    let none = Placed {
-        allocation: None,
-        failure: None,
-    };
+    let failed = |errno: Errno| answer(None, Some(errno.into()), false);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match open(path, flags, Mode::empty()) {
         Ok(file) => file,
@@ -255,7 +256,7 @@ pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> P
     };
     let opened = match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => opened,
-        Ok(_) => return none,
+        Ok(_) => return answer(None, None, true),
         Err(errno) => return failed(errno),
     };
     let block = match fstatfs(&file) {
@@ -282,7 +283,7 @@ pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> P
         };
         while at < hole {
             if stopped() {
-                return none;
+                return answer(None, None, false);
             }
             match apfs::place(&file, at, hole - at) {
                 Ok(Some((place, length))) => {
@@ -307,28 +308,15 @@ pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> P
     }
     match fstat(&file) {
         Ok(after) if opened_state(&after) == state => {}
-        Ok(_) => {
-            return Placed {
-                allocation: None,
-                failure,
-            };
-        }
+        Ok(_) => return answer(None, failure, true),
         Err(errno) => return failed(errno),
     }
-    let allocation = if pieces.is_empty() {
-        None
-    } else {
-        from_places(
-            Domain::Device(state.device),
-            state.allocated,
-            block,
-            &pieces,
-        )
-    };
-    Placed {
-        allocation,
-        failure,
+    if pieces.is_empty() {
+        return answer(None, failure, false);
     }
+    let domain = Domain::Device(state.device);
+    let allocation = from_places(domain, state.allocated, block, &pieces);
+    answer(allocation, failure, false)
 }
 
 /// What the place requests for one file answered.
@@ -336,6 +324,22 @@ pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> P
 pub(crate) struct Placed {
     pub(crate) allocation: Option<Allocation>,
     pub(crate) failure: Option<io::Error>,
+    /// The opened file showed another state than the scan read, so the
+    /// scan's evidence for it no longer stands.
+    pub(crate) moved: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl Placed {
+    /// The allocation that the object's observation states, given what the
+    /// attributes stated for the state that the scan read. A file that
+    /// moved keeps none of that evidence, and its count is an estimate.
+    pub(crate) fn over(self, attributes: &Allocation, state: State) -> Allocation {
+        if self.moved {
+            return Allocation::estimated(attributes.domain, state.allocated);
+        }
+        self.allocation.unwrap_or_else(|| attributes.clone())
+    }
 }
 
 /// What a capturing probe reads of the regular file at `path`, whose
@@ -346,7 +350,8 @@ pub(crate) struct Placed {
 pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool) -> Evidence {
     let state = State::of(meta);
     let domain = Domain::Device(state.device);
-    let (allocation, failure) = match apfs::sharing(path) {
+    let open = || Allocation::unestablished(domain, state.allocated);
+    let (allocation, failure, moved) = match apfs::sharing(path) {
         Ok(Some(sharing)) if sharing.state == state => (
             apfs_allocation(
                 domain,
@@ -357,17 +362,19 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool
                 Some(sharing.flags),
             ),
             None,
+            false,
         ),
-        Ok(_) => (Allocation::unestablished(domain, state.allocated), None),
-        Err(err) => (
-            Allocation::unestablished(domain, state.allocated),
-            Some(err),
-        ),
+        // An answer about another state shows that the scan's reading no
+        // longer stands, so even its count is an estimate.
+        Ok(Some(_)) => (Allocation::estimated(domain, state.allocated), None, true),
+        Ok(None) => (open(), None, false),
+        Err(err) => (open(), Some(err), false),
     };
     Evidence {
         shared: shared(path, meta),
         allocation,
         failures: failure.into_iter().collect(),
+        moved,
     }
 }
 
@@ -414,10 +421,11 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     // A file that the capture cannot hold to the state that the scan read
     // gives the measure no range to discount, since the range could
     // belong to another file.
-    let unvalidated = |failures: Vec<io::Error>| Evidence {
+    let unvalidated = |failures: Vec<io::Error>, moved: bool| Evidence {
         shared: Ok(Vec::new()),
         allocation: estimate(device),
         failures,
+        moved,
     };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match open(path, flags, Mode::empty()) {
@@ -428,13 +436,14 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
                 shared,
                 allocation: estimate(device),
                 failures: failure.into_iter().collect(),
+                moved: false,
             };
         }
     };
     match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => {}
-        Ok(_) => return unvalidated(Vec::new()),
-        Err(errno) => return unvalidated(vec![errno.into()]),
+        Ok(_) => return unvalidated(Vec::new(), true),
+        Err(errno) => return unvalidated(vec![errno.into()], false),
     }
     // Each failed request of the capture keeps its own error.
     let mut failures: Vec<io::Error> = Vec::new();
@@ -491,14 +500,15 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     };
     // The map describes the state that the scan read only where the
     // opened file still shows it.
-    let steady = match fstat(&file) {
-        Ok(after) => opened_state(&after) == state,
+    let moved = match fstat(&file) {
+        Ok(after) if opened_state(&after) == state => None,
+        Ok(_) => Some(true),
         Err(errno) => {
             failures.push(errno.into());
-            false
+            Some(false)
         }
     };
-    if !steady {
+    if let Some(moved) = moved {
         // The ranges that the map did return could belong to another
         // state of the file. An error of the map itself stays the
         // measure's to report.
@@ -506,6 +516,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
             shared: shared.and(Ok(Vec::new())),
             allocation: estimate(device),
             failures,
+            moved,
         };
     }
     let allocation = match domain {
@@ -522,6 +533,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
         shared,
         allocation,
         failures,
+        moved: false,
     }
 }
 
@@ -599,16 +611,25 @@ pub(crate) fn holder_identity(
 /// entry's blocks, so their sharing stays open in its domain. On a Btrfs
 /// a directory answers that domain, for itself or for an entry that it holds.
 #[cfg(target_os = "linux")]
-pub(crate) fn entry_allocation(
-    path: &Path,
-    meta: &Metadata,
-    directory: bool,
-) -> (Allocation, Option<io::Error>) {
+pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) -> Evidence {
     use rustix::fs::{Mode, OFlags, fstat, open};
+    use rustix::io::Errno;
 
     let state = State::of(meta);
     let device = Domain::Device(state.device);
-    let estimate = |failure| (Allocation::estimated(device, state.allocated), failure);
+    let answer = |allocation, failure: Option<Errno>, moved| Evidence {
+        shared: Ok(Vec::new()),
+        allocation,
+        failures: failure.map(io::Error::from).into_iter().collect(),
+        moved,
+    };
+    let estimate = |failure, moved| {
+        answer(
+            Allocation::estimated(device, state.allocated),
+            failure,
+            moved,
+        )
+    };
     let flags = if directory {
         OFlags::RDONLY | OFlags::DIRECTORY
     } else {
@@ -620,12 +641,13 @@ pub(crate) fn entry_allocation(
         Mode::empty(),
     ) {
         Ok(file) => file,
-        Err(errno) => return estimate(Some(errno.into())),
+        Err(errno) => return estimate(Some(errno), false),
     };
     match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => {}
-        Ok(_) => return estimate(None),
-        Err(errno) => return estimate(Some(errno.into())),
+        // The entry shows another state than the scan read.
+        Ok(_) => return estimate(None, true),
+        Err(errno) => return estimate(Some(errno), false),
     }
     let domain = if directory {
         map::filesystem(&file)
@@ -634,19 +656,17 @@ pub(crate) fn entry_allocation(
             Ok(false) => Ok(None),
             Ok(true) => match holder_identity(path, state) {
                 Ok(Some(filesystem)) => Ok(Some(filesystem)),
-                Ok(None) => return estimate(None),
+                Ok(None) => return estimate(None, false),
                 Err(errno) => Err(errno),
             },
             Err(errno) => Err(errno),
         }
     };
+    let open = |domain| Allocation::unestablished(domain, state.allocated);
     match domain {
-        Ok(Some(filesystem)) => (
-            Allocation::unestablished(Domain::Filesystem(filesystem), state.allocated),
-            None,
-        ),
-        Ok(None) => (Allocation::unestablished(device, state.allocated), None),
-        Err(errno) => estimate(Some(errno.into())),
+        Ok(Some(filesystem)) => answer(open(Domain::Filesystem(filesystem)), None, false),
+        Ok(None) => answer(open(device), None, false),
+        Err(errno) => estimate(Some(errno), false),
     }
 }
 
@@ -655,16 +675,14 @@ pub(crate) fn entry_allocation(
 /// their sharing stays open on the entry's device, which names the domain
 /// on a system whose filesystems span no second device.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn entry_allocation(
-    _path: &Path,
-    meta: &Metadata,
-    _directory: bool,
-) -> (Allocation, Option<io::Error>) {
+pub(crate) fn entry_allocation(_path: &Path, meta: &Metadata, _directory: bool) -> Evidence {
     let state = State::of(meta);
-    (
-        Allocation::unestablished(Domain::Device(state.device), state.allocated),
-        None,
-    )
+    Evidence {
+        shared: Ok(Vec::new()),
+        allocation: Allocation::unestablished(Domain::Device(state.device), state.allocated),
+        failures: Vec::new(),
+        moved: false,
+    }
 }
 
 /// No other system states a file's sharing, so its count stays an estimate.
@@ -675,6 +693,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool
         shared: shared(path, meta),
         allocation: Allocation::estimated(Domain::Device(state.device), state.allocated),
         failures: Vec::new(),
+        moved: false,
     }
 }
 

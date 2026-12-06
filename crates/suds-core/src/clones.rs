@@ -153,9 +153,9 @@ pub(crate) fn apfs_extent(number: u64, bytes: u64) -> Option<Extent> {
 }
 
 /// The allocation of a file on `domain` by the attributes that APFS
-/// returned for it. `allocated` counts every fork. A filesystem that leaves
-/// an attribute out states nothing of the file's sharing, which then stays
-/// open.
+/// returned for it, where `allocated` counts every fork. A filesystem that
+/// leaves an attribute out states nothing of the file's sharing, which
+/// then stays open.
 #[cfg(target_os = "macos")]
 pub(crate) fn apfs_allocation(
     domain: Domain,
@@ -232,16 +232,9 @@ fn opened_state(opened: &rustix::fs::Stat) -> State {
 }
 
 /// The allocation of the file at `path` by the places of its data, where
-/// the opened file still shows `state`. The places belong to the opened
-/// file. The function asks `stopped` before each run.
-///
-/// The allocation is none where the opened file shows another state
-/// before or after the requests, where the budget stopped them, and where
-/// APFS answered no run's place, so the caller keeps what the attributes
-/// stated. Where APFS answered some runs and then none, or then failed,
-/// the answered runs stand and the sharing of the rest stays open. The
-/// failure is the error of a request that neither a hole, nor the end of
-/// the data, nor a file without places explains.
+/// the opened file shows `state` before and after the requests. The answer
+/// holds no allocation where APFS placed no run or the budget stopped. It
+/// holds the error of a request that no hole and no missing place explains.
 #[cfg(target_os = "macos")]
 pub(crate) fn placed(path: &Path, state: State, stopped: &dyn Fn() -> bool) -> Placed {
     use rustix::fs::{Mode, OFlags, SeekFrom, fstat, fstatfs, open, seek};
@@ -346,10 +339,9 @@ pub(crate) struct Placed {
 }
 
 /// What a capturing probe reads of the regular file at `path`, whose
-/// metadata the scan read as `meta`. APFS answers for a path, so the
-/// answer names its file and that file's state. An answer about another
-/// state than `meta` leaves the sharing open, and so does an answer that
-/// fails. The answer is one call, which no budget interrupts.
+/// metadata the scan read as `meta`. APFS answers for a path and names the
+/// state that it describes. Another state than `meta`, or a failed answer,
+/// leaves the sharing open. No budget interrupts the one call.
 #[cfg(target_os = "macos")]
 pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool) -> Evidence {
     let state = State::of(meta);
@@ -396,17 +388,10 @@ fn opened_state(opened: &rustix::fs::Stat) -> State {
     }
 }
 
-/// What a capturing probe reads of the regular file at `path`, whose
-/// metadata the scan read as `meta`, in one reading of the kernel's map.
-/// The function asks `stopped` before each page of the map.
-///
-/// The shared extents follow the rules of `shared`, floor included. The
-/// allocation comes from the whole map of a file of any size. It is an
-/// estimate wherever the map proves no count for the state that `meta`
-/// showed: where Suds cannot open or map the file, where the opened file
-/// shows another state before or after the reading, where the budget
-/// stopped the reading, and where a Btrfs does not answer its identity.
-/// `stat` alone proves no count on a filesystem that compresses.
+/// What a capturing probe reads when it maps the regular file at `path`
+/// once, and asks `stopped` before each page. The shared extents follow
+/// `shared`. The allocation is an estimate wherever the map proves no count
+/// for the state that `meta` showed, since `stat` alone proves none.
 #[cfg(target_os = "linux")]
 pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool) -> Evidence {
     use rustix::fs::{Mode, OFlags, fstat, open};
@@ -550,16 +535,10 @@ pub(crate) fn raw_flags(path: &Path) -> io::Result<Vec<u32>> {
     Ok(map::flags(&file)?)
 }
 
-/// The allocation of a directory, a link, or another entry that is no
-/// regular file, whose metadata the scan read as `meta`, with the error of
-/// a request that failed. `stat` counts such an entry's blocks, and no
-/// request states whether another object holds them, so their sharing
-/// stays open in the entry's allocation domain.
-///
-/// A Btrfs names that domain by its own identity, which a directory
-/// answers. A link answers no request without being followed, so a link on
-/// a Btrfs is an estimate, as is any entry whose domain stays unknown or
-/// which shows another state than `meta` once opened.
+/// The allocation of an entry that is no regular file, with the error of a
+/// failed request. No request states whether another object holds such an
+/// entry's blocks, so their sharing stays open in its domain. A link on a
+/// Btrfs answers no domain unless Suds follows it, so it is an estimate.
 #[cfg(target_os = "linux")]
 pub(crate) fn entry_allocation(
     path: &Path,
@@ -741,11 +720,9 @@ mod map {
         reason = "rustix offers the kernel's extent map and a Btrfs's identity through its unsafe ioctl alone"
     )]
     fn ask(file: &OwnedFd, ask: Ask<'_>) -> Result<(), Errno> {
-        // SAFETY: each opcode is its request's own, and its size field
-        // states the bytes of the structure beside it, which holds the
-        // kernel's layout. FIEMAP writes at most `room` extents behind its
-        // header, which `Request` holds, and the identity request writes at
-        // most the 1024 bytes of `Identity`.
+        // SAFETY: each opcode's size field states the bytes of the structure
+        // beside it, which holds the kernel's layout. FIEMAP writes at most
+        // `room` extents behind its header, which `Request` holds.
         match ask {
             Ask::Map(request) => unsafe { ioctl(file, Updater::<OPCODE, Request>::new(request)) },
             Ask::Identity(answer) => unsafe {
@@ -932,19 +909,17 @@ mod apfs {
         pub state: State,
         /// The allocated bytes of the data alone.
         pub data_allocated: u64,
-        /// The bytes that a removal of the file would free at once.
+        /// The bytes that this file alone holds, which its removal frees.
         pub private: u64,
         /// The number that the file shares with its whole clones.
         pub clone: u64,
         pub flags: u64,
     }
 
-    /// The first place on the device of the run of `file` that starts at
-    /// byte `at`, with the bytes that lie there in one piece, at most
-    /// `length`. The system's headers name the request `F_LOG2PHYS_EXT`.
-    /// The answer is none where the run has no place: the filesystem
-    /// states no places, as for a file that it compresses, or the run is a
-    /// hole. Any other refusal is an error.
+    /// The device's first place for the run of `file` at byte `at`, and the
+    /// bytes that lie there in one piece, at most `length`. The request is
+    /// `F_LOG2PHYS_EXT`. A hole answers none, as does a file whose
+    /// filesystem states no places, and any other refusal is an error.
     pub fn place(file: &OwnedFd, at: u64, length: u64) -> io::Result<Option<(u64, u64)>> {
         let (Ok(contiguous), Ok(offset)) = (i64::try_from(length), i64::try_from(at)) else {
             return Ok(None);
@@ -1024,9 +999,8 @@ mod apfs {
     /// Size of the kernel's packed single-file answer buffer.
     const ANSWER_LEN: usize = 4 + 20 + 4 + 8 + 8 + 8 + 8;
 
-    /// One question for the single boundary to the system's calls on
-    /// macOS: the attributes of a path or of a directory's entries, or the
-    /// place of one run of an open file.
+    /// One question for the single boundary to macOS: a path's attributes,
+    /// a directory's entries with theirs, or the place of an open file's run.
     pub(super) enum Ask<'a> {
         Path(&'a CStr, &'a mut libc::attrlist, &'a mut [u8]),
         Directory(&'a OwnedFd, &'a mut libc::attrlist, &'a mut [u8]),
@@ -1044,19 +1018,17 @@ mod apfs {
         pub bytes: u64,
     }
 
-    /// Asks macOS for the attributes of one path (`getattrlist`), for those
-    /// of an open directory's entries (`getattrlistbulk`), or for the place
-    /// of one run of an open file (`fcntl` with `F_LOG2PHYS_EXT`).
+    /// Asks macOS through `getattrlist`, `getattrlistbulk`, or `fcntl` with
+    /// `F_LOG2PHYS_EXT`, as the question requires.
     #[expect(
         unsafe_code,
         reason = "no safe interface reads the clone attributes of APFS or the places of a file's data"
     )]
     pub(super) fn ask(ask: Ask<'_>) -> io::Result<i32> {
-        // SAFETY: each attribute request holds a valid `attrlist` and a
-        // buffer that is writable for its length, with a NUL-terminated
-        // path or an open directory descriptor. The place request reads
-        // and writes the one `log2phys` that its pointer names, on an open
-        // descriptor.
+        // SAFETY: each attribute request holds a valid `attrlist`, a buffer
+        // writable for its length, and a NUL-terminated path or an open
+        // directory. The place request reads and writes the one `log2phys`
+        // that its pointer names, on an open descriptor.
         let status = match ask {
             Ask::Path(path, request, buf) => unsafe {
                 libc::getattrlist(

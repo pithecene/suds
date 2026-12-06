@@ -221,9 +221,8 @@ pub struct AllocationSurvey {
     pub failure_count: u64,
 }
 
-/// Surveys the allocation evidence of the entry at `path` and everything
-/// beneath it on its filesystem, in a scan of its own. It returns `None`
-/// when the scan cannot measure `path` itself.
+/// Surveys the allocation evidence beneath `path` on its filesystem, in a
+/// scan of its own. It returns `None` when the scan cannot measure `path`.
 pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
     let mut scan = SharedScan::default().capturing();
     scan.measure(path, Arc::new(|_| false))?;
@@ -997,7 +996,7 @@ impl Walker {
     }
 
     /// Records that a request of the capture alone failed for `path`. The
-    /// measure's own errors and their count stay as they are.
+    /// measure's own errors keep their count.
     fn record_failure(&mut self, path: &Path, kind: io::ErrorKind, message: String) {
         self.failure_count = self.failure_count.saturating_add(1);
         if self.failures.len() < SAMPLE_LIMIT {
@@ -1014,12 +1013,10 @@ impl Walker {
         }
     }
 
-    /// The allocation of a captured file by the places of its data, where
-    /// its filesystem names clones without a place and states the places
-    /// on request. A file whose every byte is unshared keeps its captured
-    /// allocation, and so does a file whose places the filesystem does not
-    /// state. The request costs an open file, so an object with several
-    /// links asks once for each state that its links show.
+    /// The allocation that a captured file's places state, where its
+    /// filesystem answers them on request. A wholly unshared file keeps
+    /// its captured allocation, like a file without stated places. An
+    /// object with several links asks once for each state that they show.
     #[cfg(target_os = "macos")]
     fn place(
         &mut self,
@@ -1120,12 +1117,10 @@ impl Walker {
     }
 }
 
-/// Reads the metadata of one entry on a filesystem of `device`, and decides
-/// whether a mount point stands there. A failed check of the mount point
-/// leaves the entry unmeasured and the root partial, because the scan cannot
-/// rule out a mount boundary. With `capture`, the probe also reads the
-/// allocation evidence of a regular file, which costs further calls. Those
-/// calls end once the budget that `capture` names stops the work.
+/// Reads one entry's metadata on a filesystem of `device` and decides
+/// whether a mount point stands there. A failed mount check leaves the
+/// entry unmeasured and the root partial. With `capture`, the probe also
+/// reads the entry's evidence, until the budget that `capture` names stops.
 pub(crate) fn probe_with(
     path: &Path,
     chosen: bool,
@@ -1141,7 +1136,7 @@ pub(crate) fn probe_with(
         mount = is_mount_root(path)?;
     }
     // A capturing probe reads the measure's shared extents and the file's
-    // evidence in one pass, so the file's map is read once.
+    // evidence in one pass, so it reads the file's map once.
     let changed = Stamp::from_parts(meta.ctime(), meta.ctime_nsec());
     let (shared, captured) = match capture.filter(|_| !mount) {
         Some(tracker) if kind == EntryKind::File => {
@@ -1155,12 +1150,10 @@ pub(crate) fn probe_with(
             };
             (evidence.shared, Some(captured))
         }
-        // A directory, a link, or another entry reaches the capture where
-        // it holds blocks, such as a block of extended attributes that two
-        // directories can name. An entry with several links reaches it
-        // without blocks too, so a record of the object from before a
-        // change conflicts with it. A directory's links count its
-        // subdirectories, and no second name.
+        // An entry that is no regular file reaches the capture where it
+        // holds blocks. One with several links reaches it without blocks
+        // too, so an earlier record of the object conflicts with it. A
+        // directory's links count its subdirectories and no second name.
         Some(_) if meta.blocks() > 0 || (kind != EntryKind::Directory && meta.nlink() > 1) => {
             let (allocation, failure) =
                 clones::entry_allocation(path, &meta, kind == EntryKind::Directory);

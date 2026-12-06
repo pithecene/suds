@@ -150,7 +150,8 @@ impl Mapped {
     const DELAYED: u32 = 0x4;
     /// The filesystem compressed or otherwise encoded the extent.
     pub(crate) const ENCODED: u32 = 0x8;
-    /// The filesystem encrypted the extent, which is encoded too.
+    /// The filesystem encrypted the extent, and it marks such an extent
+    /// encoded too.
     const ENCRYPTED: u32 = 0x80;
     /// The extent's bounds lie on no block boundary.
     const UNALIGNED: u32 = 0x100;
@@ -190,18 +191,10 @@ impl Mapped {
     }
 }
 
-/// The allocation of a file whose complete map is `mapped` and whose
-/// blocks `stat` counts as `allocated` bytes.
-///
-/// The kernel states sharing for each extent. A shared extent keeps its
-/// place, and an extent at a place that no other object holds is unshared.
-/// Inline data lies at no place, so it yields no unshared bytes, shared or
-/// not. The map covers the file's data alone, so the allocation beyond it,
-/// such as a block of extended attributes, has no place either. The
-/// sharing of all those bytes stays open. An extent without a count leaves
-/// the whole file an estimate, since `stat` then reports bytes that the
-/// file may not occupy. A map that exceeds the allocation describes a file
-/// that changed under the scan, which is an estimate too.
+/// The allocation of a file by its complete map and its `allocated` bytes.
+/// A shared extent keeps its place, and an extent that no other object
+/// holds is unshared. Inline data and any allocation beyond the map stay
+/// open. A map without a count, or beyond the allocation, is an estimate.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn from_map(domain: Domain, allocated: u64, mapped: &[Mapped]) -> Allocation {
     let estimate = || Allocation::estimated(domain, allocated);
@@ -254,7 +247,7 @@ pub(crate) struct ApfsAnswer {
     pub(crate) allocated: u64,
     /// The allocated bytes of the data fork alone.
     pub(crate) data_allocated: u64,
-    /// The bytes that a removal of the file would free at once.
+    /// The bytes that this file alone holds, which its removal frees.
     pub(crate) private: u64,
     /// The number that the file shares with its whole clones.
     pub(crate) clone: u64,
@@ -262,14 +255,10 @@ pub(crate) struct ApfsAnswer {
     pub(crate) shares_all: bool,
 }
 
-/// The allocation of a file by what APFS answered about it.
-///
-/// A file that shares every block of its data is a member of its clone
-/// group, without a place. Of any other file, the private bytes are
-/// unshared, since a removal of the file would free them at once. The
-/// sharing of the rest stays open: a clone or a snapshot holds those
-/// bytes, and the attributes name neither. A file that no clone and no
-/// snapshot holds states its whole allocation private.
+/// The allocation of a file by what APFS answered about it. A file whose
+/// data shares every block is a member of its clone group, without a place.
+/// Of any other file, the private bytes are unshared. The rest stays open,
+/// since a clone or a snapshot holds it and the attributes name neither.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn from_apfs(domain: Domain, answer: ApfsAnswer) -> Allocation {
     let ApfsAnswer {
@@ -301,17 +290,10 @@ pub(crate) fn from_apfs(domain: Domain, answer: ApfsAnswer) -> Allocation {
     }
 }
 
-/// The allocation of a file that may share, by the places of its data.
-/// Each of `pieces` is a run of the file's bytes with its first place on
-/// the device, and `block` is the size of the filesystem's blocks.
-///
-/// A file occupies whole blocks, so each piece widens to its blocks'
-/// bounds, and two clones then name one block alike. The widened pieces
-/// reach the allocation as mapped places, whether another file shares them
-/// or not, since a place counts once however many files name it. The
-/// allocation beyond them, such as another fork, has no place, and its
-/// sharing stays open. Pieces that exceed the allocation describe a file
-/// that changed under the scan, and the function then returns none.
+/// The allocation of a file by the places of its data. Each of `pieces` is
+/// a run with its first place, and `block` is the filesystem's block size.
+/// A piece widens to whole blocks and counts once as a mapped place, and
+/// the rest stays open. Pieces beyond the allocation return none.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn from_places(
     domain: Domain,
@@ -365,7 +347,7 @@ mod tests {
 
     #[test]
     fn places_widen_to_their_blocks_and_join() {
-        // A file of 100 bytes occupies one block, as its clone does.
+        // A file of 100 bytes occupies one block, like its clone.
         let tiny = from_places(DOMAIN, 4096, 4096, &[(8192, 100)]).unwrap();
         assert_eq!(
             tiny.extents,
@@ -749,11 +731,10 @@ mod fixtures {
             .collect()
     }
 
-    /// Whether the filesystem of the temporary directory, which holds every
-    /// fixture, maps a file's data. A filesystem that the qualification
-    /// names always does. For any other one, such as an overlay, the
-    /// answer comes from the kernel's raw map of a probe file. No answer
-    /// comes from what the capture returned.
+    /// Whether the temporary directory's filesystem maps a file's data. A
+    /// filesystem that the qualification names maps files. Any other mount
+    /// answers through the kernel's raw map of a probe file, and never
+    /// through what the capture returned.
     #[cfg(target_os = "linux")]
     fn maps_files() -> bool {
         // The numbers of Btrfs, of ext4 with its predecessors, and of XFS.
@@ -853,13 +834,16 @@ mod fixtures {
             eprintln!("skipped a whole clone: the filesystem clones no file");
             return;
         }
-        let known = allocated(&root.join("source"));
+        exact(root, "a whole clone", allocated(&root.join("source")));
+    }
 
+    /// Holds the files beneath `root` to both bounds at `known` bytes,
+    /// where the fixture's filesystem maps files.
+    fn exact(root: &Path, fixture: &str, known: u64) {
         let observed = observe(root);
-        if !proven(&observed, "a whole clone") {
-            return;
+        if proven(&observed, fixture) {
+            assert_eq!(bounds(&observed).exact(), Some(known));
         }
-        assert_eq!(bounds(&observed).exact(), Some(known));
     }
 
     #[test]
@@ -879,16 +863,9 @@ mod fixtures {
         diverged.write_all(&noise(MIB, 51)).unwrap();
         diverged.sync_all().unwrap();
         // The pair shares three of its four mebibytes, and each file holds
-        // one of its own.
-        let known = 5 * MIB as u64;
-
-        let observed = observe(root);
-        if !proven(&observed, "a diverged clone") {
-            return;
-        }
-        // Both filesystems name the shared place, so the evidence proves
-        // the sum.
-        assert_eq!(bounds(&observed).exact(), Some(known));
+        // one of its own. Both filesystems name the shared place, so the
+        // evidence proves the sum.
+        exact(root, "a diverged clone", 5 * MIB as u64);
     }
 
     #[test]
@@ -955,8 +932,8 @@ mod fixtures {
             eprintln!("skipped a cloned resource fork: the filesystem clones no file");
             return;
         }
-        // The clone shares the data and the fork, so the pair occupies what
-        // one of them does.
+        // The clone shares the data and the fork, so the pair occupies one
+        // file's blocks.
         let known = allocated(&source);
         let fork = known - MIB as u64;
         assert!(fork > 0, "the fixture's file holds a second fork");
@@ -990,7 +967,7 @@ mod fixtures {
         let later = observe(&second);
 
         // The stale record holds the clone's partner by no place and no
-        // group, which is the sharing that revokes it.
+        // group. Decision 0008 revokes a record for such sharing.
         assert!(earlier[0].allocation.extents.is_empty());
         assert_eq!(earlier[0].allocation.equivalence, None);
         assert!(!later[0].allocation.extents.is_empty());
@@ -1133,22 +1110,9 @@ mod fixtures {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_large_file_that_nothing_can_open_is_the_measures_error_alone() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new().unwrap();
-        let root = dir.path();
-        let path = root.join("closed");
-        fill(&path, 64 * 1024, 21);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-        if File::open(&path).is_ok() {
-            eprintln!("skipped a large file that nothing can open: this user opens any file");
+        let Some((_dir, _path, plain, mut scan)) = closed_file(64 * 1024, 21) else {
             return;
-        }
-
-        let mut plain = SharedScan::default();
-        plain.measure(root, Arc::new(|_| false)).unwrap();
-        let mut scan = SharedScan::default().capturing();
-        scan.measure(root, Arc::new(|_| false)).unwrap();
+        };
         assert_eq!(plain.error_count(), 1);
         assert_eq!(scan.error_count(), 1);
         let units = scan.take_units();
@@ -1156,27 +1120,39 @@ mod fixtures {
         assert!(!units[0].complete);
     }
 
-    /// A request of the capture alone that fails reaches the unit's
-    /// failures, while the measure's errors stay as they were.
+    /// A file that nothing may open, alone in a new directory, with a plain
+    /// scan and a capturing scan that measured the directory. The fixture
+    /// states that it skipped where this user opens any file.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_file_that_the_capture_cannot_open_is_a_failure_of_the_unit_alone() {
+    fn closed_file(
+        bytes: usize,
+        seed: u64,
+    ) -> Option<(TempDir, std::path::PathBuf, SharedScan, SharedScan)> {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new().unwrap();
-        let root = dir.path();
-        let path = root.join("closed");
-        fill(&path, 4096, 17);
+        let path = dir.path().join("closed");
+        fill(&path, bytes, seed);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(&path).is_ok() {
-            eprintln!("skipped a file that the capture cannot open: this user opens any file");
-            return;
+            eprintln!("skipped a file that nothing can open: this user opens any file");
+            return None;
         }
-
         let mut plain = SharedScan::default();
-        plain.measure(root, Arc::new(|_| false)).unwrap();
+        plain.measure(dir.path(), Arc::new(|_| false)).unwrap();
         let mut scan = SharedScan::default().capturing();
-        scan.measure(root, Arc::new(|_| false)).unwrap();
+        scan.measure(dir.path(), Arc::new(|_| false)).unwrap();
+        Some((dir, path, plain, scan))
+    }
+
+    /// A request of the capture alone that fails reaches the unit's
+    /// failures, while the measure's errors keep their count.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_the_capture_cannot_open_is_a_failure_of_the_unit_alone() {
+        let Some((_dir, path, plain, mut scan)) = closed_file(4096, 17) else {
+            return;
+        };
         assert_eq!(scan.error_count(), plain.error_count());
         let units = scan.take_units();
         assert_eq!(units[0].failure_count, 1);

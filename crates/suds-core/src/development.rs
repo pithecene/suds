@@ -1159,7 +1159,7 @@ pub(crate) struct InspectSlice {
     pub shared_checkouts: HashSet<PathBuf>,
     pub shared_builds: HashSet<PathBuf>,
     /// The allocation evidence of each measurement of the slice, where the
-    /// caller asked for its capture. The figures above stay as they are.
+    /// caller asked for its capture. The figures above keep their values.
     #[cfg_attr(
         not(test),
         expect(

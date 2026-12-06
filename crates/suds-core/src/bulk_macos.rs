@@ -128,9 +128,8 @@ impl<'a> RecordCursor<'a> {
 
 /// Lists `dir` with `getattrlistbulk(2)` while enforcing `max_entries` and
 /// cancellation, returning pre-probed metadata and APFS clone info for regular
-/// files while preserving traversal errors. With `capture`, the listing
-/// also asks for each file's change time and private bytes, which only a
-/// capturing scan reads.
+/// files while preserving traversal errors. With `capture`, each file also
+/// carries the change time and private bytes that a capturing scan reads.
 pub(crate) fn read_dir_bulk(
     dir: &Path,
     device: u64,

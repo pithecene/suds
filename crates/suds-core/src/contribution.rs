@@ -613,11 +613,27 @@ mod fixtures {
 
     #[cfg(target_os = "linux")]
     fn clone(from: &Path, to: &Path) -> bool {
+        use rustix::io::Errno;
+
         let source = File::open(from).unwrap();
         let target = File::create(to).unwrap();
-        let cloned = rustix::fs::ioctl_ficlone(&target, &source).is_ok();
+        let cloned = match rustix::fs::ioctl_ficlone(&target, &source) {
+            Ok(()) => true,
+            // A filesystem that clones no file refuses in one of these
+            // ways, and any other error is a failure of the fixture.
+            Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::INVAL | Errno::XDEV) => false,
+            Err(errno) => panic!("the clone of {} failed: {errno}", from.display()),
+        };
         target.sync_all().unwrap();
         cloned
+    }
+
+    /// Whether a Btrfs holds the temporary directory, by the filesystem's
+    /// own number.
+    #[cfg(target_os = "linux")]
+    fn on_btrfs() -> bool {
+        let kind = rustix::fs::statfs(std::env::temp_dir()).unwrap().f_type;
+        i128::from(kind) & 0xFFFF_FFFF == 0x9123_683E
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1059,7 +1075,7 @@ mod fixtures {
         };
         let evidence = crate::clones::evidence(&found, &meta, &|| false);
         assert_eq!(open(&evidence.allocation), allocated(&read));
-        assert!(evidence.failure.is_none(), "a replaced file is no error");
+        assert!(evidence.failures.is_empty(), "a replaced file is no error");
         assert!(evidence.shared.unwrap().is_empty());
 
         // The same file in another state proves as little: here it grew
@@ -1250,17 +1266,22 @@ mod fixtures {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("file");
         fill(&path, 2 * MIB, 22);
-        if !clone(&path, &dir.path().join("partner")) {
-            eprintln!("skipped a file that changes under its map: the filesystem clones no file");
+        if !maps_files() {
+            eprintln!("skipped a file that changes under its map: the filesystem maps no file");
             return;
         }
+        // A clone gives the map a range to discard, where the filesystem
+        // clones and its raw map marks the range shared.
+        let cloned = clone(&path, &dir.path().join("partner"));
         File::open(&path).unwrap().sync_all().unwrap();
         let meta = fs::symlink_metadata(&path).unwrap();
-        let steady = crate::clones::evidence(&path, &meta, &|| false);
-        assert!(
-            !steady.shared.unwrap().is_empty(),
-            "the clone shares its data"
-        );
+        let shared = cloned
+            && raw_map(&path)
+                .is_some_and(|flags| flags.iter().any(|flags| flags & super::Mapped::SHARED != 0));
+        if shared {
+            let steady = crate::clones::evidence(&path, &meta, &|| false);
+            assert!(!steady.shared.unwrap().is_empty());
+        }
 
         // The budget's question comes after the first state check and
         // before the map, so the fixture grows the file there, once.
@@ -1306,12 +1327,53 @@ mod fixtures {
         assert_eq!(observed[0], observed[1]);
         let bounds = bounds(&observed);
         let allocated = meta.blocks() * 512;
-        match observed[0].allocation.estimated_bytes {
-            // A Btrfs answers no domain for a link that Suds may not follow.
-            Some(estimate) => assert_eq!(estimate, allocated),
-            None => assert_eq!(bounds.upper_bytes, Some(allocated)),
+        let allocation = &observed[0].allocation;
+        if on_btrfs() {
+            // A Btrfs answers no domain for a link that Suds may not
+            // follow, so the link's count stays an estimate.
+            assert_eq!(allocation.estimated_bytes, Some(allocated));
+            assert_eq!(bounds.upper_bytes, None);
+        } else {
+            assert_eq!(allocation.domain, Domain::Device(meta.dev()));
+            assert_eq!(allocation.estimated_bytes, None);
+            assert_eq!(allocation.unestablished_bytes, allocated);
+            assert_eq!(allocation.unshared_bytes, 0);
+            assert_eq!(bounds.upper_bytes, Some(allocated));
         }
-        assert!(bounds.lower_bytes <= allocated);
+    }
+
+    /// An entry with several links reaches its unit under each name even
+    /// where it holds no block, so a record of the object from before a
+    /// change has something to conflict with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_links_to_one_entry_without_blocks_both_reach_the_unit() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let pipe = root.join("pipe");
+        mknodat(CWD, &pipe, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        fs::hard_link(&pipe, root.join("pipe-again")).unwrap();
+        let meta = fs::symlink_metadata(&pipe).unwrap();
+        assert_eq!((meta.nlink(), meta.blocks()), (2, 0));
+
+        let observed: Vec<Observation> = observe_all(root)
+            .into_iter()
+            .filter(|observation| observation.id.inode == meta.ino())
+            .collect();
+        assert_eq!(observed.len(), 2, "each name shows the object");
+        assert_eq!(observed[0], observed[1]);
+        // A lone entry without blocks, like the directory that holds only
+        // these names on a Btrfs, reaches no unit.
+        let lone = root.join("lone");
+        mknodat(CWD, &lone, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        let lone = fs::symlink_metadata(&lone).unwrap().ino();
+        assert!(
+            observe_all(root)
+                .iter()
+                .all(|observation| observation.id.inode != lone)
+        );
     }
 
     /// Two subvolumes of one Btrfs number their objects apart and share

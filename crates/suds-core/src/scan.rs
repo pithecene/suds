@@ -579,9 +579,9 @@ impl EntryMeta {
 pub(crate) struct Captured {
     pub(crate) changed: Stamp,
     pub(crate) allocation: Allocation,
-    /// The kind and the text of the error of a request that the capture
-    /// alone made for the file.
-    pub(crate) failure: Option<(io::ErrorKind, String)>,
+    /// The kind and the text of the error of each request that the capture
+    /// alone made for the entry and that failed.
+    pub(crate) failures: Vec<(io::ErrorKind, String)>,
 }
 
 /// One entry's metadata, its kind, and whether a mount point stands there.
@@ -974,7 +974,7 @@ impl Walker {
         if self.capture
             && let Some(captured) = captured
         {
-            if let Some((kind, message)) = &captured.failure {
+            for (kind, message) in &captured.failures {
                 self.record_failure(path, *kind, message.clone());
             }
             let id = ObjectId {
@@ -1144,9 +1144,11 @@ pub(crate) fn probe_with(
             let captured = Captured {
                 changed,
                 allocation: evidence.allocation,
-                failure: evidence
-                    .failure
-                    .map(|failure| (failure.kind(), failure.to_string())),
+                failures: evidence
+                    .failures
+                    .iter()
+                    .map(|failure| (failure.kind(), failure.to_string()))
+                    .collect(),
             };
             (evidence.shared, Some(captured))
         }
@@ -1160,7 +1162,10 @@ pub(crate) fn probe_with(
             let captured = Captured {
                 changed,
                 allocation,
-                failure: failure.map(|failure| (failure.kind(), failure.to_string())),
+                failures: failure
+                    .iter()
+                    .map(|failure| (failure.kind(), failure.to_string()))
+                    .collect(),
             };
             (Ok(Vec::new()), Some(captured))
         }

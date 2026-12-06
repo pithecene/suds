@@ -188,9 +188,9 @@ pub(crate) struct Evidence {
     /// of `shared`.
     pub(crate) shared: io::Result<Vec<Extent>>,
     pub(crate) allocation: Allocation,
-    /// The error of a request that the capture alone made. The measure
-    /// keeps its own errors, and this one never joins them.
-    pub(crate) failure: Option<io::Error>,
+    /// The error of each request that the capture alone made and that
+    /// failed. The measure keeps its own errors, and these never join them.
+    pub(crate) failures: Vec<io::Error>,
 }
 
 /// The state of a file as the scan's metadata showed it. Evidence that a
@@ -367,7 +367,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool
     Evidence {
         shared: shared(path, meta),
         allocation,
-        failure,
+        failures: failure.into_iter().collect(),
     }
 }
 
@@ -414,10 +414,10 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     // A file that the capture cannot hold to the state that the scan read
     // gives the measure no range to discount, since the range could
     // belong to another file.
-    let unvalidated = |failure: Option<io::Error>| Evidence {
+    let unvalidated = |failures: Vec<io::Error>| Evidence {
         shared: Ok(Vec::new()),
         allocation: estimate(device),
-        failure,
+        failures,
     };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match open(path, flags, Mode::empty()) {
@@ -427,23 +427,24 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
             return Evidence {
                 shared,
                 allocation: estimate(device),
-                failure,
+                failures: failure.into_iter().collect(),
             };
         }
     };
     match fstat(&file) {
         Ok(opened) if opened_state(&opened) == state => {}
-        Ok(_) => return unvalidated(None),
-        Err(errno) => return unvalidated(Some(errno.into())),
+        Ok(_) => return unvalidated(Vec::new()),
+        Err(errno) => return unvalidated(vec![errno.into()]),
     }
-    let mut failure = None;
+    // Each failed request of the capture keeps its own error.
+    let mut failures: Vec<io::Error> = Vec::new();
     // A Btrfs that names no identity leaves its places comparable to no
     // other subvolume's, so its map then proves nothing.
     let domain = match map::filesystem(&file) {
         Ok(Some(filesystem)) => Some(Domain::Filesystem(filesystem)),
         Ok(None) => Some(device),
         Err(errno) => {
-            failure = Some(errno.into());
+            failures.push(errno.into());
             None
         }
     };
@@ -484,7 +485,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
         None => Ok(Vec::new()),
         Some(errno) => {
             let (shared, mapping) = common(errno);
-            failure = failure.or(mapping);
+            failures.extend(mapping);
             shared
         }
     };
@@ -493,7 +494,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     let steady = match fstat(&file) {
         Ok(after) => opened_state(&after) == state,
         Err(errno) => {
-            failure = failure.or(Some(errno.into()));
+            failures.push(errno.into());
             false
         }
     };
@@ -504,7 +505,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
         return Evidence {
             shared: shared.and(Ok(Vec::new())),
             allocation: estimate(device),
-            failure,
+            failures,
         };
     }
     let allocation = match domain {
@@ -520,7 +521,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, stopped: &dyn Fn() -> bool)
     Evidence {
         shared,
         allocation,
-        failure,
+        failures,
     }
 }
 
@@ -611,7 +612,7 @@ pub(crate) fn evidence(path: &Path, meta: &Metadata, _stopped: &dyn Fn() -> bool
     Evidence {
         shared: shared(path, meta),
         allocation: Allocation::estimated(Domain::Device(state.device), state.allocated),
-        failure: None,
+        failures: Vec::new(),
     }
 }
 

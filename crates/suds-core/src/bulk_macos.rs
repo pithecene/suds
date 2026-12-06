@@ -411,7 +411,7 @@ fn build_probed(raw: RawAttrs) -> Option<Probed> {
                         raw.clone_id,
                         raw.ext_flags,
                     ),
-                    failure: None,
+                    failures: Vec::new(),
                 });
             Some(Probed {
                 captured,

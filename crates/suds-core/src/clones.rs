@@ -611,7 +611,12 @@ pub(crate) fn holder_identity(path: &Path, state: State) -> Result<Held, rustix:
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     );
-    let Some(holder) = guarded(opened)? else {
+    let holder = match opened {
+        // No directory stands at the holder's path any more.
+        Err(errno @ (Errno::NOENT | Errno::NOTDIR)) => return Ok(Held::Moved(Some(errno))),
+        opened => guarded(opened)?,
+    };
+    let Some(holder) = holder else {
         return Ok(Held::Unanswered);
     };
     // The entry that the held directory names proves that this directory
@@ -620,14 +625,14 @@ pub(crate) fn holder_identity(path: &Path, state: State) -> Result<Held, rustix:
     let within = ResolveFlags::NO_XDEV | ResolveFlags::BENEATH;
     let entry = match openat2(&holder, name, entry, Mode::empty(), within) {
         // The directory holds the name no longer.
-        Err(Errno::NOENT) => return Ok(Held::Moved),
+        Err(errno @ Errno::NOENT) => return Ok(Held::Moved(Some(errno))),
         opened => guarded(opened)?,
     };
     let Some(entry) = entry else {
         return Ok(Held::Unanswered);
     };
     if opened_state(&fstat(&entry)?) != state {
-        return Ok(Held::Moved);
+        return Ok(Held::Moved(None));
     }
     if fstat(&holder)?.st_dev != state.device {
         return Ok(Held::Unanswered);
@@ -644,8 +649,9 @@ pub(crate) enum Held {
     /// No guarded lookup reached the entry, or the filesystem names none.
     Unanswered,
     /// The directory holds another entry at the name, or none, so the
-    /// scan's reading of the entry no longer stands.
-    Moved,
+    /// scan's reading of the entry no longer stands. A lookup that failed
+    /// on the way keeps its error.
+    Moved(Option<rustix::io::Errno>),
 }
 
 /// Whether the error of an open shows that the path names the file that
@@ -710,7 +716,7 @@ pub(crate) fn entry_allocation(path: &Path, meta: &Metadata, directory: bool) ->
             Ok(true) => match holder_identity(path, state) {
                 Ok(Held::Domain(filesystem)) => Ok(Some(filesystem)),
                 Ok(Held::Unanswered) => return estimate(None, false),
-                Ok(Held::Moved) => return estimate(None, true),
+                Ok(Held::Moved(failure)) => return estimate(failure, true),
                 Err(errno) => Err(errno),
             },
             Err(errno) => Err(errno),
@@ -1010,8 +1016,8 @@ pub(crate) fn shared(path: &Path, meta: &Metadata) -> io::Result<Vec<Extent>> {
 /// Whether APFS states every attribute of the sharing of the file at
 /// `path`, so a fixture knows what the capture can prove of it.
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) fn states_sharing(path: &Path) -> bool {
-    matches!(apfs::sharing(path), Ok(Some(_)))
+pub(crate) fn states_sharing(path: &Path) -> io::Result<bool> {
+    Ok(apfs::sharing(path)?.is_some())
 }
 
 /// The extent of `shared`, or none where another entry took the path
@@ -1026,8 +1032,13 @@ fn clone_extent(path: &Path, meta: &Metadata) -> io::Result<Option<Vec<Extent>>>
     let Some(clones) = apfs::clones(path)? else {
         return Ok(Some(Vec::new()));
     };
+    // The identity comes first: a file that shares nothing can have taken
+    // the path as well as a clone.
     if (clones.device, clones.inode) != (meta.dev(), meta.ino()) {
         return Ok(None);
+    }
+    if !clones.whole {
+        return Ok(Some(Vec::new()));
     }
     let bytes = clones.bytes.min(meta.blocks() * 512);
     Ok(Some(
@@ -1158,10 +1169,12 @@ mod apfs {
         Place(&'a OwnedFd, &'a mut libc::log2phys),
     }
 
-    /// A file whose data shares every block with another file.
+    /// What APFS states of a file's clones, with the file's identity.
     pub struct Clones {
         pub device: u64,
         pub inode: u64,
+        /// The file's data shares every block with another file.
+        pub whole: bool,
         /// The number that the file shares with its clones.
         pub number: u64,
         /// The allocated bytes of the data alone. A resource fork is no part
@@ -1226,8 +1239,8 @@ mod apfs {
         i64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap())
     }
 
-    /// The clones of the file at `path`, or none where the file shares less
-    /// than every block or the filesystem names no clones.
+    /// The clones of the file at `path` with its identity, or none where
+    /// the filesystem names no clones.
     pub fn clones(path: &Path) -> io::Result<Option<Clones>> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let mut request = libc::attrlist {
@@ -1256,13 +1269,13 @@ mod apfs {
         let complete = returned_common == request.commonattr
             && returned_file == request.fileattr
             && returned_fork == request.forkattr;
-        let flags = read_u64(&buf, 52);
-        if !complete || flags & SHARES_ALL == 0 {
+        if !complete {
             return Ok(None);
         }
         Ok(Some(Clones {
             device: u64::from(read_i32(&buf, 24).cast_unsigned()),
             inode: read_u64(&buf, 28),
+            whole: read_u64(&buf, 52) & SHARES_ALL != 0,
             number: read_u64(&buf, 44),
             bytes: u64::try_from(read_i64(&buf, 36)).unwrap_or(0),
         }))

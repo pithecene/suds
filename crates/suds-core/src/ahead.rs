@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::budget::{BudgetTracker, apply_background_thread_policy};
 use crate::model::EntryKind;
-use crate::scan::{Probed, entry_kind, probe_at};
+use crate::scan::{Probed, entry_kind, probe_with};
 
 /// The most threads that read ahead.
 const WORKER_LIMIT: usize = 8;
@@ -400,6 +400,8 @@ pub(crate) struct Ahead {
     claims: Claims,
     device: u64,
     check_file_mounts: bool,
+    /// Whether each probe also reads a regular file's allocation evidence.
+    capture: bool,
     tracker: Arc<BudgetTracker>,
     /// Whether the threads have joined. Before they join, the traversal
     /// reads each directory itself and no directory waits in the pool.
@@ -413,6 +415,7 @@ impl Ahead {
         claims: Claims,
         device: u64,
         check_file_mounts: bool,
+        capture: bool,
         tracker: Arc<BudgetTracker>,
     ) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -421,6 +424,7 @@ impl Ahead {
             claims,
             device,
             check_file_mounts,
+            capture,
             tracker,
             joined: AtomicBool::new(false),
             held: AtomicUsize::new(0),
@@ -604,6 +608,7 @@ impl Ahead {
             self.device,
             self.tracker.budget().max_dir_entries,
             &self.tracker,
+            self.capture,
         ) {
             Ok(ListOutcome::Listed(listing, preprobed, unnamed)) => {
                 head.listing = Some(Arc::new(listing));
@@ -668,9 +673,23 @@ impl Ahead {
             }
             let path = dir.join(name);
             let cached = preprobed.as_mut().and_then(|iter| iter.next()).flatten();
+            // A listing that left a file's change time out captured no
+            // evidence for it, so a capturing scan probes that file itself.
+            let uncaptured = |probed: &io::Result<Probed>| {
+                self.capture
+                    && probed.as_ref().is_ok_and(|probed| {
+                        probed.kind == EntryKind::File && !probed.mount && probed.captured.is_none()
+                    })
+            };
             let probed = match cached {
-                Some(probed) => probed,
-                None => probe_at(&path, false, self.device, self.check_file_mounts),
+                Some(probed) if !uncaptured(&probed) => probed,
+                _ => probe_with(
+                    &path,
+                    false,
+                    self.device,
+                    self.check_file_mounts,
+                    self.capture.then_some(self.tracker.as_ref()),
+                ),
             };
             let enters = probed
                 .as_ref()
@@ -713,15 +732,23 @@ enum ListOutcome {
 
 /// Lists a directory's names in byte order while enforcing per-directory entry
 /// limits and cancellation before allocating or probing an oversized directory.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        unused_variables,
+        reason = "only the bulk listing of macOS reads the capture switch"
+    )
+)]
 fn list_bounded(
     dir: &Path,
     device: u64,
     max_entries: Option<usize>,
     tracker: &BudgetTracker,
+    capture: bool,
 ) -> io::Result<ListOutcome> {
     #[cfg(target_os = "macos")]
     if !crate::bench::reference_scan_enabled() {
-        match crate::bulk_macos::read_dir_bulk(dir, device, max_entries, tracker)? {
+        match crate::bulk_macos::read_dir_bulk(dir, device, max_entries, tracker, capture)? {
             crate::bulk_macos::BulkOutcome::Listed { entries, unnamed } => {
                 let mut names = Vec::with_capacity(entries.len());
                 let mut kinds = Vec::with_capacity(entries.len());
@@ -783,7 +810,7 @@ fn list_bounded(
 #[cfg(test)]
 fn list(dir: &Path) -> io::Result<(Listing, Vec<io::Error>)> {
     let tracker = BudgetTracker::new(crate::budget::Budget::default());
-    match list_bounded(dir, 0, None, &tracker)? {
+    match list_bounded(dir, 0, None, &tracker, false)? {
         ListOutcome::Listed(listing, _, unnamed) => Ok((listing, unnamed)),
         ListOutcome::Deferred(_) | ListOutcome::Stopped => {
             Err(io::Error::other("unexpected stop in unbounded list"))
@@ -925,7 +952,7 @@ mod tests {
             max_total_readers: 4,
             ..crate::budget::Budget::default()
         });
-        let ahead = super::Ahead::new(Arc::new(|_| false), device, false, tracker);
+        let ahead = super::Ahead::new(Arc::new(|_| false), device, false, false, tracker);
         let start = super::Slot::start(dir.path().to_path_buf());
         let (_, body) = ahead.body(&start).unwrap();
         for child in &body.children {

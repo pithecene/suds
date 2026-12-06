@@ -1044,6 +1044,7 @@ fn maintain_locked(
             prior_machine_paths: &prior_machine_paths,
             prior_dedup,
             scan_entry_cap,
+            capture: false,
         },
         None,
     );
@@ -1525,6 +1526,7 @@ fn maintain_locked(
                 prior_machine_paths: &[],
                 prior_dedup: None,
                 scan_entry_cap: None,
+                capture: false,
             },
             None,
         );

@@ -4,7 +4,7 @@
 //! regular file. It examines each entry through `symlink_metadata`, so a
 //! symbolic link counts as one entry and the scan never follows it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, FileType, Metadata};
 use std::io;
@@ -17,6 +17,7 @@ use std::time::Instant;
 use crate::ahead::{Ahead, Body, Claims, Entry, Head, Layout, START_AT, Slot};
 use crate::budget::{Budget, BudgetTracker, ExecutionOutcome};
 use crate::clones::{self, Counted, Extent};
+use crate::contribution::{Allocation, Namespace, ObjectId, Observation, Stamp};
 use crate::inspection::{ChildScan, EntryRevision, RootScan, ScanError};
 use crate::model::{EntryKind, ErrorKind, Measure, RootStatus};
 use crate::platform::RootSpec;
@@ -190,12 +191,117 @@ pub fn measure_entry(path: &Path, device: u64) -> EntryMeasure {
     }
 }
 
+/// How the regular files beneath one entry divide among the forms of
+/// allocation evidence in decision 0008. Each object counts once, whatever
+/// the number of its links. The survey derives no bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllocationSurvey {
+    pub objects: u64,
+    /// Bytes that the filesystem states no other object holds.
+    pub unshared_bytes: u64,
+    /// Shared bytes at mapped places, summed for each object that holds
+    /// them, so two clones count one place twice.
+    pub mapped_bytes: u64,
+    /// Bytes of whole allocations that clone groups share, summed for each
+    /// member.
+    pub equivalence_bytes: u64,
+    /// Bytes of a proven count whose sharing stays open.
+    pub unestablished_bytes: u64,
+    /// The objects whose count the provider could not prove.
+    pub estimated_objects: u64,
+    pub estimated_bytes: u64,
+    /// The objects that two links showed in different states.
+    pub conflicting_objects: u64,
+    /// Whether the survey saw the whole tree. A survey that stopped at its
+    /// budget, or that could not read an entry, states a part alone.
+    pub complete: bool,
+    /// The entries that the traversal could not read.
+    pub error_count: u64,
+    /// The capture's own requests that failed. One file can fail several.
+    pub failure_count: u64,
+    /// The observations that the capture found invalid: the entry showed
+    /// another state than the scan had read.
+    pub invalidated_count: u64,
+}
+
+/// Surveys the allocation evidence beneath `path` on its filesystem, in a
+/// scan of its own. It returns `None` when the scan cannot measure `path`.
+pub fn survey_allocation(path: &Path) -> Option<AllocationSurvey> {
+    let mut scan = SharedScan::default().capturing();
+    scan.measure(path, Arc::new(|_| false))?;
+    let mut seen: HashMap<ObjectId, Observation> = HashMap::new();
+    let mut conflicting = HashSet::new();
+    let units = scan.take_units();
+    let mut survey = AllocationSurvey {
+        complete: units.iter().all(|unit| unit.complete),
+        error_count: scan.error_count(),
+        ..AllocationSurvey::default()
+    };
+    for unit in &units {
+        survey.failure_count = survey.failure_count.saturating_add(unit.failure_count);
+        survey.invalidated_count = survey.invalidated_count.saturating_add(unit.invalidated);
+    }
+    let observed = units.into_iter().flat_map(|unit| unit.observed);
+    for observation in observed {
+        if let Some(earlier) = seen.get(&observation.id) {
+            if *earlier != observation && conflicting.insert(observation.id) {
+                survey.conflicting_objects = survey.conflicting_objects.saturating_add(1);
+            }
+            continue;
+        }
+        let allocation = &observation.allocation;
+        survey.objects = survey.objects.saturating_add(1);
+        if let Some(bytes) = allocation.estimated_bytes {
+            survey.estimated_objects = survey.estimated_objects.saturating_add(1);
+            survey.estimated_bytes = survey.estimated_bytes.saturating_add(bytes);
+        }
+        survey.unshared_bytes = survey
+            .unshared_bytes
+            .saturating_add(allocation.unshared_bytes);
+        for extent in &allocation.extents {
+            survey.mapped_bytes = survey.mapped_bytes.saturating_add(extent.length);
+        }
+        if let Some(equivalence) = allocation.equivalence {
+            survey.equivalence_bytes = survey.equivalence_bytes.saturating_add(equivalence.bytes);
+        }
+        survey.unestablished_bytes = survey
+            .unestablished_bytes
+            .saturating_add(allocation.unestablished_bytes);
+        seen.insert(observation.id, observation);
+    }
+    Some(survey)
+}
+
 /// Shared-storage deduplication state (hard-linked regular files and cloned
 /// extents) preserved across completed bounded inspection slices.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScanDedup {
     pub(crate) linked: HashSet<(u64, u64)>,
     pub(crate) cloned: Counted,
+}
+
+/// The files that one measurement of a capturing scan counted. The
+/// measurement's start names the unit, and the directories that the
+/// measurement set aside belong to the units of their own measurements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedUnit {
+    pub(crate) start: PathBuf,
+    /// Whether the measurement saw its whole tree: it neither stopped, nor
+    /// deferred a directory, nor failed to read an entry.
+    pub(crate) complete: bool,
+    /// Each captured object in the traversal's order, with every link: the
+    /// regular files, and each directory, link, or other entry that holds
+    /// blocks of its own.
+    pub(crate) observed: Vec<Observation>,
+    /// The capture's own requests that failed, of which one entry can fail
+    /// several. The measure's errors stay apart and unchanged.
+    pub(crate) failure_count: u64,
+    /// The observations of the unit that the capture found invalid, since
+    /// the entry showed another state than the scan had read. Each needs a
+    /// refresh, and its count is an estimate until then.
+    pub(crate) invalidated: u64,
+    /// The first of those failures, in the traversal's order.
+    pub(crate) failures: Vec<ScanError>,
 }
 
 /// One traversal that several measurements share. A regular file with
@@ -293,6 +399,27 @@ impl SharedScan {
         }
     }
 
+    /// Makes the scan capture each regular file's allocation evidence
+    /// beside its measurements, which stay as they are.
+    pub(crate) fn capturing(mut self) -> Self {
+        self.walker.capture = true;
+        self
+    }
+
+    /// Makes the capture keep what the attributes of APFS state, and ask
+    /// for no file's places.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn without_places(mut self) -> Self {
+        self.walker.places = false;
+        self
+    }
+
+    /// Takes the units that the scan captured since the last taking, one
+    /// for each measurement, in the measurements' order.
+    pub(crate) fn take_units(&mut self) -> Vec<CapturedUnit> {
+        std::mem::take(&mut self.walker.units)
+    }
+
     pub(crate) fn for_removal() -> Self {
         let mut scan = Self::default();
         scan.walker.check_file_mounts = true;
@@ -351,8 +478,27 @@ impl SharedScan {
         let mut set_aside = Vec::new();
         let cancel = Arc::clone(&self.walker.tracker.budget().cancel);
         let rules = Rules { claims, note };
-        self.walker
-            .walk_within(start, &mut tally, &cancel, Some(rules), &mut set_aside)?;
+        let (deferred, errors) = (self.directories_deferred(), self.walker.error_count);
+        let walked =
+            self.walker
+                .walk_within(start, &mut tally, &cancel, Some(rules), &mut set_aside);
+        if self.walker.capture {
+            // A measurement that stopped, that deferred a directory, or
+            // that could not read an entry saw a part of its tree alone.
+            let complete = walked.is_some()
+                && !self.is_stopped()
+                && deferred == self.directories_deferred()
+                && errors == self.walker.error_count;
+            self.walker.units.push(CapturedUnit {
+                start: start.to_path_buf(),
+                complete,
+                observed: std::mem::take(&mut self.walker.observed),
+                failure_count: std::mem::take(&mut self.walker.failure_count),
+                invalidated: std::mem::take(&mut self.walker.invalidated),
+                failures: std::mem::take(&mut self.walker.failures),
+            });
+        }
+        walked?;
         Some(BoundedMeasure {
             measure: tally.into_measure(),
             set_aside,
@@ -436,9 +582,41 @@ impl EntryMeta {
     }
 }
 
+/// The allocation evidence of one regular file and the change time of its
+/// inode, as the probe read them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Captured {
+    pub(crate) changed: Stamp,
+    pub(crate) allocation: Allocation,
+    /// The kind and the text of the error of each request that the capture
+    /// alone made for the entry and that failed.
+    pub(crate) failures: Vec<(io::ErrorKind, String)>,
+    /// The entry showed another state than the probe's metadata, so this
+    /// observation no longer stands.
+    pub(crate) moved: bool,
+}
+
+impl Captured {
+    /// What a probe keeps of the evidence that it read at `changed`.
+    fn of(changed: Stamp, evidence: &clones::Evidence) -> Self {
+        Captured {
+            changed,
+            allocation: evidence.allocation.clone(),
+            failures: evidence
+                .failures
+                .iter()
+                .map(|failure| (failure.kind(), failure.to_string()))
+                .collect(),
+            moved: evidence.moved,
+        }
+    }
+}
+
 /// One entry's metadata, its kind, and whether a mount point stands there.
 pub(crate) struct Probed {
     pub(crate) meta: EntryMeta,
+    /// The evidence of a regular file, where the probe captured it.
+    pub(crate) captured: Option<Captured>,
     /// Each extent that a regular file shares with another file, or the
     /// reason that the scan could not read the file's extents.
     pub(crate) shared: io::Result<Vec<Extent>>,
@@ -485,6 +663,29 @@ struct Walker {
     mounts: Vec<PathBuf>,
     /// Whether the scan stopped at a cancellation request.
     cancelled: bool,
+    /// Whether the scan captures each regular file's allocation evidence.
+    capture: bool,
+    /// Each captured file that the scan counted since its caller last took
+    /// them, in the traversal's order. Every link to a file appears.
+    observed: Vec<Observation>,
+    /// The unit of each finished measurement since the caller last took
+    /// them.
+    units: Vec<CapturedUnit>,
+    /// The capture's own requests that failed in the active measurement,
+    /// and the first of those failures.
+    failure_count: u64,
+    failures: Vec<ScanError>,
+    /// The observations of the active measurement that the capture found
+    /// invalid.
+    invalidated: u64,
+    /// The placed allocation of each captured object with several links,
+    /// with the state that it describes.
+    #[cfg(target_os = "macos")]
+    placed: HashMap<ObjectId, (clones::State, Allocation)>,
+    /// Whether the capture asks for the places of a file that may share.
+    /// A measurement turns it off to compare the two kinds of evidence.
+    #[cfg(target_os = "macos")]
+    places: bool,
     tracker: Arc<BudgetTracker>,
 }
 
@@ -514,6 +715,16 @@ impl Walker {
             user: rustix::process::geteuid().as_raw(),
             mounts: Vec::new(),
             cancelled: false,
+            capture: false,
+            observed: Vec::new(),
+            units: Vec::new(),
+            failure_count: 0,
+            failures: Vec::new(),
+            invalidated: 0,
+            #[cfg(target_os = "macos")]
+            placed: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            places: true,
             tracker,
         }
     }
@@ -564,6 +775,7 @@ impl Walker {
             claims,
             self.device,
             self.check_file_mounts,
+            self.capture,
             Arc::clone(&self.tracker),
         );
         // Each listing arrives sorted, and the stack takes subdirectories
@@ -699,7 +911,14 @@ impl Walker {
     /// stands there. With `chosen`, the entry is the start that a caller
     /// named, which may be a mount point.
     fn probe(&mut self, path: &Path, chosen: bool) -> Option<Probed> {
-        match probe_at(path, chosen, self.device, self.check_file_mounts) {
+        let probed = probe_with(
+            path,
+            chosen,
+            self.device,
+            self.check_file_mounts,
+            self.capture.then_some(self.tracker.as_ref()),
+        );
+        match probed {
             Ok(probed) => Some(probed),
             Err(err) => {
                 self.record_error(path, &err);
@@ -713,6 +932,7 @@ impl Walker {
     fn count(&mut self, path: &Path, probed: &Probed, tally: &mut Tally) -> Option<EntryRevision> {
         let Probed {
             meta,
+            captured,
             shared,
             kind,
             mount,
@@ -781,7 +1001,115 @@ impl Walker {
             Err(err) => self.record_error(path, err),
         }
         tally.count(*kind, *meta, counts_storage, counted_before);
+        // Each entry for which the probe captured evidence reaches the unit
+        // by its identity, so two links to one object count once.
+        if self.capture
+            && let Some(captured) = captured
+        {
+            for (kind, message) in &captured.failures {
+                self.record_failure(path, *kind, message.clone());
+            }
+            if captured.moved {
+                self.invalidated = self.invalidated.saturating_add(1);
+            }
+            let id = ObjectId {
+                namespace: Namespace(meta.dev),
+                inode: meta.ino,
+            };
+            let allocation = if *kind == EntryKind::File {
+                self.place(path, meta, id, captured)
+            } else {
+                captured.allocation.clone()
+            };
+            self.observed.push(Observation {
+                id,
+                changed: captured.changed,
+                allocation,
+            });
+        }
         Some(EntryRevision::from_entry_meta(*meta, *kind))
+    }
+
+    /// Records that a request of the capture alone failed for `path`. The
+    /// measure's own errors keep their count.
+    fn record_failure(&mut self, path: &Path, kind: io::ErrorKind, message: String) {
+        self.failure_count = self.failure_count.saturating_add(1);
+        if self.failures.len() < SAMPLE_LIMIT {
+            let kind = match kind {
+                io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+                io::ErrorKind::NotFound => ErrorKind::Vanished,
+                _ => ErrorKind::Other,
+            };
+            self.failures.push(ScanError {
+                path: path.to_path_buf(),
+                kind,
+                message,
+            });
+        }
+    }
+
+    /// The allocation that a captured file's places state, where its
+    /// filesystem answers them on request. A wholly unshared file keeps
+    /// its captured allocation, like a file without stated places. An
+    /// object with several links asks once for each state that they show.
+    #[cfg(target_os = "macos")]
+    fn place(
+        &mut self,
+        path: &Path,
+        meta: &EntryMeta,
+        id: ObjectId,
+        captured: &Captured,
+    ) -> Allocation {
+        let attributes = &captured.allocation;
+        if !self.places || (attributes.equivalence.is_none() && attributes.unestablished_bytes == 0)
+        {
+            return attributes.clone();
+        }
+        let state = clones::State {
+            device: meta.dev,
+            inode: meta.ino,
+            allocated: meta.allocated_bytes,
+            changed: captured.changed,
+        };
+        if meta.nlink > 1
+            && let Some((known, placed)) = self.placed.get(&id)
+            && *known == state
+        {
+            return placed.clone();
+        }
+        let tracker = self.tracker.as_ref();
+        let placed = clones::placed(path, state, &|| tracker.is_stopped());
+        if let Some(failure) = &placed.failure {
+            self.record_failure(path, failure.kind(), failure.to_string());
+        }
+        // A file that shows another state than the scan read keeps none of
+        // the scan's evidence. Decision 0008 lets no known invalidation
+        // stay qualified, so the unit counts it and its count is an
+        // estimate.
+        if placed.moved {
+            self.invalidated = self.invalidated.saturating_add(1);
+        }
+        // Only a whole answer of the filesystem serves a later link. A link
+        // whose requests failed, in part or in all, leaves the next one to
+        // ask for itself.
+        let whole = placed.failure.is_none() && placed.allocation.is_some();
+        let allocation = placed.over(attributes, state);
+        if whole && meta.nlink > 1 {
+            self.placed.insert(id, (state, allocation.clone()));
+        }
+        allocation
+    }
+
+    /// No other system needs a second request for a file's places.
+    #[cfg(not(target_os = "macos"))]
+    fn place(
+        &mut self,
+        _path: &Path,
+        _meta: &EntryMeta,
+        _id: ObjectId,
+        captured: &Captured,
+    ) -> Allocation {
+        captured.allocation.clone()
     }
 
     /// Lists a directory's entry names in byte order.
@@ -829,15 +1157,16 @@ impl Walker {
     }
 }
 
-/// Reads the metadata of one entry on a filesystem of `device`, and decides
-/// whether a mount point stands there. A failed check of the mount point
-/// leaves the entry unmeasured and the root partial, because the scan cannot
-/// rule out a mount boundary.
-pub(crate) fn probe_at(
+/// Reads one entry's metadata on a filesystem of `device` and decides
+/// whether a mount point stands there. A failed mount check leaves the
+/// entry unmeasured and the root partial. With `capture`, the probe also
+/// reads the entry's evidence, until the budget that `capture` names stops.
+pub(crate) fn probe_with(
     path: &Path,
     chosen: bool,
     device: u64,
     check_file_mounts: bool,
+    capture: Option<&BudgetTracker>,
 ) -> io::Result<Probed> {
     crate::bench::record_entry_probe();
     let meta = fs::symlink_metadata(path)?;
@@ -846,13 +1175,30 @@ pub(crate) fn probe_at(
     if !chosen && !mount && (kind == EntryKind::Directory || check_file_mounts) {
         mount = is_mount_root(path)?;
     }
-    let shared = if kind == EntryKind::File && !mount {
-        clones::shared(path, &meta)
-    } else {
-        Ok(Vec::new())
+    // A capturing probe reads the measure's shared extents and the file's
+    // evidence in one pass, so it reads the file's map once.
+    let changed = Stamp::from_parts(meta.ctime(), meta.ctime_nsec());
+    let (shared, captured) = match capture.filter(|_| !mount) {
+        Some(tracker) if kind == EntryKind::File => {
+            let evidence = clones::evidence(path, &meta, &|| tracker.is_stopped());
+            let captured = Captured::of(changed, &evidence);
+            (evidence.shared, Some(captured))
+        }
+        // An entry that is no regular file reaches the capture where it
+        // holds blocks. One with several links reaches it without blocks
+        // too, so an earlier record of the object conflicts with it. A
+        // directory's links count its subdirectories and no second name.
+        Some(_) if meta.blocks() > 0 || (kind != EntryKind::Directory && meta.nlink() > 1) => {
+            let evidence = clones::entry_allocation(path, &meta, kind == EntryKind::Directory);
+            (Ok(Vec::new()), Some(Captured::of(changed, &evidence)))
+        }
+        Some(_) => (Ok(Vec::new()), None),
+        None if kind == EntryKind::File && !mount => (clones::shared(path, &meta), None),
+        None => (Ok(Vec::new()), None),
     };
     Ok(Probed {
         meta: EntryMeta::from_metadata(&meta),
+        captured,
         shared,
         kind,
         mount,

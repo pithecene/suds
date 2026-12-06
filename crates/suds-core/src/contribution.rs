@@ -723,9 +723,10 @@ mod fixtures {
     #[cfg(target_os = "linux")]
     fn maps_files() -> bool {
         // The numbers of Btrfs, of ext4 with its predecessors, and of XFS.
-        const MAPPING: [i64; 3] = [0x9123_683E, 0xEF53, 0x5846_5342];
+        // The field's width differs between processors.
+        const MAPPING: [i128; 3] = [0x9123_683E, 0xEF53, 0x5846_5342];
         let kind = rustix::fs::statfs(std::env::temp_dir()).unwrap().f_type;
-        MAPPING.contains(&i64::from(kind))
+        MAPPING.contains(&i128::from(kind))
     }
 
     #[cfg(target_os = "macos")]

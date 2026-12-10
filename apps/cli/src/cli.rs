@@ -124,10 +124,8 @@ pub struct HoldArgs {
     pub build_state: bool,
 
     /// With `release --build-state`, the revision of the `.git` entry that the
-    /// client verified and holds open until the release returns: its device,
-    /// inode, size, and modification time in seconds and nanoseconds. Suds
-    /// refuses the release when the entry at the checkout's `.git` differs
-    /// in any of them.
+    /// client checked and holds open until the release returns. Suds refuses
+    /// the release when the entry at the checkout's `.git` differs in any field.
     #[arg(
         long,
         value_name = "DEVICE:INODE:SIZE:SECONDS:NANOSECONDS",

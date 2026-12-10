@@ -367,13 +367,10 @@ pub fn append_ended(
     release(path, checkout, client, attempt, landed, ended, now)
 }
 
-/// The revision of the `.git` entry of the checkout that a client verified,
-/// written `DEVICE:INODE:SIZE:SECONDS:NANOSECONDS`. The client holds the entry
-/// open until the release returns, so no later entry can reuse the inode. A
-/// linked worktree's `.git` file can be rewritten in place to name another
-/// worktree, so the size and the modification time stand beside the device
-/// and the inode, and a release that states them binds the checked revision
-/// or none.
+/// The revision of the `.git` entry that a client checked and holds open until
+/// the release returns, written `DEVICE:INODE:SIZE:SECONDS:NANOSECONDS`. A
+/// rewrite of a linked worktree's `.git` file keeps its inode and changes its
+/// size or time, so a release binds the checked revision or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedEntry {
     pub device: u64,
@@ -416,8 +413,8 @@ impl std::str::FromStr for ExpectedEntry {
         let [device, inode, size, seconds, nanoseconds] = parts[..] else {
             return Err(refusal());
         };
-        // `u64::from_str` and `i64::from_str` accept a leading `+`, which no
-        // client writes, so each field must be digits with at most a minus.
+        // The standard parsers accept a leading `+`, which no client writes,
+        // so each field must be digits with at most a minus.
         let unsigned = |part: &str| {
             if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
@@ -460,10 +457,9 @@ impl std::str::FromStr for ExpectedEntry {
 }
 
 /// Appends a release of the build state beneath `checkout` alone. The claim
-/// on the checkout stays, and a later record of the same client and attempt
-/// on the checkout protects the build state again. With `expected`, Suds
-/// refuses the release when the `.git` entry at the path is not the revision
-/// that the client checked.
+/// stays, and a later record of the same client and attempt protects the build
+/// state again. Suds refuses a release whose `expected` revision differs from
+/// the `.git` entry at the path.
 pub fn append_build_state_released(
     path: &Path,
     checkout: &Path,

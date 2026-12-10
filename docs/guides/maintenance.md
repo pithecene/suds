@@ -40,17 +40,17 @@ registration adds knowledge and no permission:
   of that client and attempt protects it again.
 - With `--expect-entry DEVICE:INODE:SIZE:SECONDS:NANOSECONDS`, a release of
   the build state names the revision of the `.git` entry that the client
-  verified: its device, its inode, its size, and its modification time in
-  seconds and nanoseconds, each in decimal. Suds refuses the release and
+  verified. The revision holds the device, the inode, the size, and the
+  modification time in seconds and nanoseconds, each in decimal. Suds refuses the release and
   records nothing when the entry at the path differs in any field, as after a
   replacement of the checkout between the client's check and the release.
 - A filesystem can give a removed entry's inode to a new entry. The client
   therefore opens `.git` when it verifies the checkout, reads the revision
   from that open entry after it reads the entry's content, and keeps the
   entry open until the release returns. An open entry keeps its inode, so no
-  replacement can carry the revision. A linked worktree's `.git` file can
-  instead be rewritten in place to name another worktree, and the rewrite
-  changes the size or the modification time.
+  replacement can carry the revision. Any process can instead rewrite a
+  linked worktree's `.git` file in place to name another worktree, and the
+  rewrite changes the size or the modification time.
 - A client can report delivery with `suds release --checkout DIR --client
   bosun --attempt wf-12 --landed COMMIT`. Even with a matching `--landed`
   report, Suds still requires a local remote-tracking reference that contains

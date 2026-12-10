@@ -177,7 +177,8 @@ struct Busy: View {
     }
 }
 
-/// One row's ground in a list: the system's selection color for the selected row.
+/// One row's ground in a list: the system's selection color for the selected row. The selected
+/// row also raises its background's prominence, so its secondary text stays legible here.
 struct RowGround: View {
     let selected: Bool
 

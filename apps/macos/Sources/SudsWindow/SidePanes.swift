@@ -24,8 +24,10 @@ struct DetailPane: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                    ForEach(selection.facts.indices, id: \.self) { position in
-                        FactLine(fact: selection.facts[position])
+                    // Each row receives its own fact. A row that read the list by its position
+                    // could outlive a selection that a filter let go, and read past the end.
+                    ForEach(Array(selection.facts.enumerated()), id: \.offset) { _, fact in
+                        FactLine(fact: fact)
                     }
                     // A checkout may hold a hundred build directories, so their list scrolls
                     // inside the pane and never sets the window's height.
@@ -33,8 +35,8 @@ struct DetailPane: View {
                         Heading("BUILD DIRECTORIES")
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 8) {
-                                ForEach(selection.builds.indices, id: \.self) { position in
-                                    BuildLine(build: selection.builds[position])
+                                ForEach(Array(selection.builds.enumerated()), id: \.offset) { _, build in
+                                    BuildLine(build: build)
                                 }
                             }
                             .padding(.trailing, 12)
@@ -120,8 +122,8 @@ struct StoresPane: View {
                 .padding(.horizontal, 16)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(state.stores.indices, id: \.self) { position in
-                            StoreLine(store: state.stores[position]) { label in
+                        ForEach(Array(state.stores.enumerated()), id: \.offset) { _, store in
+                            StoreLine(store: store) { label in
                                 state.toggleStore(label)
                             }
                         }

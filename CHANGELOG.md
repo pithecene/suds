@@ -9,6 +9,12 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The macOS window survives a list that shrinks**: each row of the macOS window's lists receives its own value, so a filter that hides the selected checkout redraws the detail. Before this change such a filter ended the application with an index out of range.
+- **A large macOS outline answers a key quickly**: the outline draws only its visible rows, and at 100,000 rows it answers a key in under a second. A filter that narrows the outline draws as fast. Before this change each key took about seven seconds, and a filter ended the application.
+- **The macOS window keeps its labels at its least width**: at 880 points the pressure card keeps its level, its notices, and its buttons whole. An outline row leaves out its last change and its bar before its name. A selected row raises its secondary text, which stays legible in light appearance. Before this change those labels truncated to a few letters.
+
 ## [0.1.13] - 2026-12-06
 
 ### Added

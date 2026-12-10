@@ -92,3 +92,9 @@ The trial opened no window and built no application bundle.
   window draws with SwiftUI, and its lists have no measurement at that
   size. A measured shortfall moves a list to AppKit, and the model beneath
   it stays unchanged.
+
+  Answered on 10 December 2026: at 100,000 rows the SwiftUI list of the
+  projects outline took about seven seconds for each key, so the outline
+  moved to an AppKit table. The model beneath it stayed unchanged. The
+  desktop guide's [limits](../guides/desktop.md#limits) give the
+  measurement.

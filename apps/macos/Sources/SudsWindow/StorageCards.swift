@@ -17,76 +17,147 @@ struct PressureCard: View {
         storage.notices.count == 1 ? "1 notice" : "\(storage.notices.count) notices"
     }
 
+    /// The card's width inside its padding.
+    @State private var width: CGFloat = 0
+    /// The width that the header needs with its heading and its time.
+    @State private var widthWithTime: CGFloat = 0
+    /// The width that the header needs with its heading alone.
+    @State private var widthWithHeading: CGFloat = 0
+
     var body: some View {
+        // A narrow card shortens the heading, then moves the time to a line of its own, then
+        // leaves out the heading. It compares widths that change only with the window or the
+        // text: a view that fitted its children at each layout cost 80 ms a key at 100,000 rows.
+        let fullHeader = width == 0 || width >= widthWithTime
+        let withHeading = fullHeader || width >= widthWithHeading
         Card {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Heading("DEVELOPMENT STORAGE")
-                    Pill(text: storage.level, tint: tint)
-                    // The notices stand behind a chip, so their count never moves the storage.
-                    if !storage.notices.isEmpty {
-                        Button {
-                            showingNotices = true
-                        } label: {
-                            Pill(text: noticeCount, tint: Tones.soft)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(noticeCount). Return shows them.")
-                        .popover(isPresented: $showingNotices, arrowEdge: .bottom) {
-                            NoticeList(notices: storage.notices)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Caption(storage.caption)
-                    if storage.loading {
-                        ProgressView().controlSize(.small)
-                    }
-                    if state.page == .storage {
-                        Button("Free space…") {
-                            state.planReclaim(tolerate: false)
-                        }
-                        .disabled(storage.loading)
-                        .accessibilityLabel(
-                            "Free space. Suds plans what it can remove and removes nothing before an approval."
-                        )
-                        Button("History") {
-                            state.history()
-                        }
-                        .accessibilityLabel("History. Each run that the journal records.")
-                    }
-                    Button {
-                        state.measure()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(storage.loading)
-                    .help("Measure again")
-                    .accessibilityLabel("Measure again. Command and R does the same.")
-                    Button {
-                        showAbout()
-                    } label: {
-                        Image(systemName: "info.circle")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("About Suds")
-                    .accessibilityLabel("About Suds")
+            content(heading: withHeading, timeInHeader: fullHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { measured in
+                    width = measured
                 }
-                .frame(height: 24)
-                HStack(alignment: .lastTextBaseline, spacing: 8) {
-                    Text(storage.usage).font(.system(size: 24, weight: .semibold))
-                    Text("of \(storage.ceiling)").foregroundStyle(.secondary)
+                .background(alignment: .topLeading) {
+                    measures
                 }
-                Meter(share: storage.pressureShare, fill: tint, height: 8)
-                Caption(storage.pressureFacts)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(
             "Development storage, \(storage.usage) of \(storage.ceiling), \(storage.level)"
         )
+    }
+
+    /// Two headers that nobody sees, each at its ideal width, which tell the card the widths
+    /// that its header needs.
+    private var measures: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header(heading: true, time: true, live: false)
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { measured in
+                    widthWithTime = measured
+                }
+            header(heading: true, time: false, live: false)
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { measured in
+                    widthWithHeading = measured
+                }
+        }
+        .hidden()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func content(heading: Bool, timeInHeader: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // The header asks for no width of its own, so the form that the card chooses
+            // never widens the card that the choice measures.
+            header(heading: heading, time: timeInHeader)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .frame(height: 24)
+            HStack(alignment: .lastTextBaseline, spacing: 8) {
+                Text(storage.usage).font(.system(size: 24, weight: .semibold))
+                Text("of \(storage.ceiling)").foregroundStyle(.secondary)
+            }
+            Meter(share: storage.pressureShare, fill: tint, height: 8)
+            Caption(storage.pressureFacts)
+            if !timeInHeader && !storage.caption.isEmpty {
+                Caption(storage.caption)
+            }
+        }
+    }
+
+    /// The least width of the heading, which the header's measure counts.
+    private static let leastHeading: CGFloat = 96
+
+    /// The header. A header that only measures, `live` false, presents no notices.
+    private func header(heading: Bool, time: Bool, live: Bool = true) -> some View {
+        HStack(spacing: 8) {
+            if heading {
+                Heading("DEVELOPMENT STORAGE")
+                    .lineLimit(1)
+                    .frame(minWidth: Self.leastHeading, idealWidth: Self.leastHeading, alignment: .leading)
+            }
+            Pill(text: storage.level, tint: tint).fixedSize()
+            // The notices stand behind a chip, so their count never moves the storage.
+            if !storage.notices.isEmpty {
+                Button {
+                    showingNotices = true
+                } label: {
+                    Pill(text: noticeCount, tint: Tones.soft)
+                }
+                .fixedSize()
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(noticeCount). Return shows them.")
+                .popover(isPresented: live ? $showingNotices : .constant(false), arrowEdge: .bottom) {
+                    NoticeList(notices: storage.notices)
+                }
+            }
+            Spacer(minLength: 8)
+            if time {
+                Caption(storage.caption).fixedSize()
+            }
+            if storage.loading {
+                ProgressView().controlSize(.small)
+            }
+            if state.page == .storage {
+                Button("Free space…") {
+                    state.planReclaim(tolerate: false)
+                }
+                .fixedSize()
+                .disabled(storage.loading)
+                .accessibilityLabel(
+                    "Free space. Suds plans what it can remove and removes nothing before an approval."
+                )
+                Button("History") {
+                    state.history()
+                }
+                .fixedSize()
+                .accessibilityLabel("History. Each run that the journal records.")
+            }
+            Button {
+                state.measure()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .disabled(storage.loading)
+            .help("Measure again")
+            .accessibilityLabel("Measure again. Command and R does the same.")
+            Button {
+                showAbout()
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .buttonStyle(.borderless)
+            .help("About Suds")
+            .accessibilityLabel("About Suds")
+        }
     }
 }
 
@@ -123,11 +194,11 @@ struct NoticeList: View {
 
     private var list: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(notices.indices, id: \.self) { position in
+            ForEach(Array(notices.enumerated()), id: \.offset) { position, notice in
                 if position > 0 {
                     Divider()
                 }
-                Text(notices[position])
+                Text(notice)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -171,8 +242,9 @@ struct ClassesCard: View {
                 HStack(alignment: .top, spacing: 24) {
                     ForEach(0..<2, id: \.self) { column in
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(classes.indices.filter { $0 % 2 == column }, id: \.self) { position in
-                                ClassLine(item: classes[position])
+                            let lines = Array(classes.enumerated()).filter { $0.offset % 2 == column }
+                            ForEach(lines, id: \.offset) { _, item in
+                                ClassLine(item: item)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -197,10 +269,10 @@ private struct ShareBar: View {
             let gaps = CGFloat(max(shown.count - 1, 0)) * 2
             let whole = CGFloat(shown.reduce(0) { $0 + $1.share })
             HStack(spacing: 2) {
-                ForEach(shown.indices, id: \.self) { position in
-                    let part = whole > 0 ? CGFloat(shown[position].share) / whole : 0
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, item in
+                    let part = whole > 0 ? CGFloat(item.share) / whole : 0
                     RoundedRectangle(cornerRadius: 3)
-                        .fill(Color(tint: shown[position].tint))
+                        .fill(Color(tint: item.tint))
                         .frame(width: max(0, (geometry.size.width - gaps) * part))
                 }
             }

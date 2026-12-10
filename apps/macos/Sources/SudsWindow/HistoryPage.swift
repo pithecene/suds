@@ -55,11 +55,11 @@ struct HistoryPage: View {
         } else {
             ScrollViewReader { proxy in
                 List {
-                    ForEach(state.journalRows.indices, id: \.self) { position in
-                        let row = state.journalRows[position]
+                    ForEach(state.journalRows, id: \.id) { row in
                         let picked = journal.selected == row.id
                         RunRow(row: row, selected: picked)
                             .listRowInsets(EdgeInsets())
+                            .environment(\.backgroundProminence, picked ? .increased : .standard)
                             .listRowBackground(RowGround(selected: picked))
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -69,7 +69,7 @@ struct HistoryPage: View {
                             .accessibilityAction {
                                 state.historyPick(row.id)
                             }
-                            .id(position)
+                            .id(row.id)
                     }
                 }
                 .listStyle(.plain)
@@ -79,7 +79,10 @@ struct HistoryPage: View {
                 )
                 .onChange(of: state.revealRequests) {
                     if case .history(let row) = state.reveal {
-                        proxy.scrollTo(Int(row))
+                        // The model reveals a row by its position, and the list names each row by its id.
+                        if Int(row) < state.journalRows.count {
+                            proxy.scrollTo(state.journalRows[Int(row)].id)
+                        }
                     }
                 }
             }
@@ -143,8 +146,7 @@ private struct StepsPane: View {
                 }
                 .padding(.horizontal, 16)
                 List {
-                    ForEach(journal.steps.indices, id: \.self) { position in
-                        let step = journal.steps[position]
+                    ForEach(Array(journal.steps.enumerated()), id: \.offset) { _, step in
                         StepRow(done: step.done, name: step.name, detail: step.detail, tall: !step.done)
                             .listRowInsets(EdgeInsets())
                             .accessibilityElement(children: .ignore)

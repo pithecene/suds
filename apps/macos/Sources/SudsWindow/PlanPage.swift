@@ -93,8 +93,7 @@ private struct OutcomeList: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Divider()
             List {
-                ForEach(state.outcomeRows.indices, id: \.self) { position in
-                    let result = state.outcomeRows[position]
+                ForEach(Array(state.outcomeRows.enumerated()), id: \.offset) { _, result in
                     StepRow(done: result.removed, name: result.path, detail: result.detail)
                         .listRowInsets(EdgeInsets())
                         .accessibilityElement(children: .ignore)
@@ -206,20 +205,20 @@ private struct PlanList: View {
     private var rows: some View {
         ScrollViewReader { proxy in
             List {
-                ForEach(state.planRows.indices, id: \.self) { position in
-                    let row = state.planRows[position]
+                ForEach(state.planRows, id: \.id) { row in
                     let picked = plan.selected == row.id
                     PlanRow(row: row, selected: picked) {
                         state.planToggle(row.id)
                     }
                     .listRowInsets(EdgeInsets())
+                    .environment(\.backgroundProminence, picked ? .increased : .standard)
                     .listRowBackground(RowGround(selected: picked))
                     .contentShape(Rectangle())
                     .onTapGesture {
                         state.planPick(row.id)
                     }
                     .accessibilityAddTraits(picked ? .isSelected : [])
-                    .id(position)
+                    .id(row.id)
                 }
             }
             .listStyle(.plain)
@@ -229,7 +228,10 @@ private struct PlanList: View {
             )
             .onChange(of: state.revealRequests) {
                 if case .plan(let row) = state.reveal {
-                    proxy.scrollTo(Int(row))
+                    // The model reveals a row by its position, and the list names each row by its id.
+                    if Int(row) < state.planRows.count {
+                        proxy.scrollTo(state.planRows[Int(row)].id)
+                    }
                 }
             }
         }
@@ -289,8 +291,8 @@ private struct EvidencePane: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(evidence.indices, id: \.self) { position in
-                                Text(evidence[position])
+                            ForEach(Array(evidence.enumerated()), id: \.offset) { position, fact in
+                                Text(fact)
                                     .font(.callout)
                                     .foregroundStyle(position == 0 ? .secondary : .primary)
                                     .textSelection(.enabled)
@@ -328,8 +330,7 @@ private struct KeptPane: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        ForEach(state.planKept.indices, id: \.self) { position in
-                            let group = state.planKept[position]
+                        ForEach(Array(state.planKept.enumerated()), id: \.offset) { _, group in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.label)
                                     .font(.callout)

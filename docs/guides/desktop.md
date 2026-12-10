@@ -346,10 +346,18 @@ command line.
 ## Limits
 
 - The Slint window runs on Linux alone.
-- The macOS window has its build and its tests as its only evidence. No
-  display has shown its layout, its menu bar, or its dialogs, and no
-  screen reader has read it. Its lists have no measurement at 100,000
-  rows.
+- An offscreen harness drew the macOS window's views in light and dark,
+  from 880 to 1,800 points wide. It drew each page and a reclaim's run.
+  The menu bar and the dialogs have no such evidence. A close by the
+  window's button or by the menu has none, and no screen reader has
+  spoken the window.
+- On a 10-core Apple silicon Mac, the macOS outline holds 100,000 rows.
+  It selects a row or answers a key in under a second. A filter that
+  leaves a hundred rows draws in under half a second. A new order takes
+  up to three seconds, and so does a filter cleared to show every row.
+  Of that time, about 1.2 seconds pass before the new rows reach Swift:
+  the model arranges them, and the bridge copies them. The window's
+  update of its table and its drawing take the rest.
 - The registry's records have no view yet. The window shows a store trim
   in the history and starts none.
 - The history reverses no move. An undo still needs the command line.

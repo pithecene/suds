@@ -157,14 +157,15 @@ and moves the installed app to the Trash, and `--remove` moves the
 installed app to the Trash alone. Foundation's Trash serves both from
 macOS 14 on. The installer finishes and checks each copy under a private
 name first: the copy must hold its executable and a valid seal before it
-takes the app's place. One rename then publishes it, and that rename
-replaces only the bundle that the installer checked. The installer acts
+takes the app's place. One rename then publishes it. When another item
+took the installed app's place meanwhile, the rename moves that item into
+the private directory, where it stays, and the output names it. A copy
+that fails partway leaves nothing behind. The installer acts
 only on a bundle with the identifier `sh.pithecene.suds`, and it follows
 no symbolic link inside the directory, the bundle's `Info.plist` included.
 The system resolves the directory's path once, when the installer opens
 it, and every later step acts in the directory that it opened, whose
-path the output names. No
-setting, journal, registry, reading, or schedule changes, so the data in
+path the output names. No setting, journal, registry, reading, or schedule changes, so the data in
 `~/Library/Application Support/Suds` stays. From a checkout, `task
 macos:bundle` assembles the app in `target/suds-macos/app`, and a second
 argument names that app to the installer.

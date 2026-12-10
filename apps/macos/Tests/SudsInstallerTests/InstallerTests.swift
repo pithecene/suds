@@ -137,6 +137,38 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(try place.staging().isEmpty)
     }
 
+    @Test func aCopyThatFailsPartwayLeavesNothingBehind() throws {
+        let place = try Place()
+        let app = try place.app("unreadable")
+        let resource = "\(app)/Contents/Resources/note.txt"
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: resource)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: resource)
+        }
+        #expect {
+            try place.installer.install(app, into: place.directory, replacing: false)
+        } throws: { error in
+            refusal(error, says: "cannot copy")
+        }
+        #expect(!FileManager.default.fileExists(atPath: place.target))
+        #expect(try place.staging().isEmpty)
+    }
+
+    @Test func anExecutableThatIsALinkIsNoExecutable() throws {
+        let place = try Place()
+        let app = try place.app("linked executable")
+        let executable = "\(app)/Contents/MacOS/Suds"
+        try FileManager.default.removeItem(atPath: executable)
+        try FileManager.default.createSymbolicLink(atPath: executable, withDestinationPath: "/usr/bin/true")
+        #expect {
+            try place.installer.install(app, into: place.directory, replacing: false)
+        } throws: { error in
+            refusal(error, says: "holds no executable")
+        }
+        #expect(!FileManager.default.fileExists(atPath: place.target))
+        #expect(try place.staging().isEmpty)
+    }
+
     @Test func aStagedCopyWithABrokenSealReplacesNothing() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)

@@ -339,11 +339,24 @@ func refusal(_ error: any Error, says text: String) -> Bool {
     @Test(arguments: ["new/./Apps", "new/../Apps"])
     func aDotStepPastAMissingDirectoryMovesAsTheSystemDoes(steps: String) throws {
         let place = try Place()
-        let message = try place.installer.install(
-            try place.app("archive"), into: place.root.appendingPathComponent(steps).path, replacing: false)
+        let named = "\(place.root.path)/\(steps)"
+        let message = try place.installer.install(try place.app("archive"), into: named, replacing: false)
         let landed = steps == "new/./Apps" ? "new/Apps" : "Apps"
         #expect(message.hasSuffix("/\(place.root.lastPathComponent)/\(landed)/Suds.app"))
         #expect(FileManager.default.fileExists(atPath: place.root.appendingPathComponent("\(landed)/Suds.app").path))
+        // The system resolves the path as named, with each step taken in turn.
+        #expect(access("\(named)/Suds.app", F_OK) == 0)
+    }
+
+    @Test func aLinkReachedAfterADotStepPastAMissingDirectoryIsFollowed() throws {
+        let place = try Place()
+        let real = place.root.appendingPathComponent("Real Apps").path
+        try FileManager.default.createDirectory(atPath: real, withIntermediateDirectories: true, attributes: trusted)
+        try FileManager.default.createSymbolicLink(atPath: place.root.appendingPathComponent("Apps").path, withDestinationPath: real)
+        let named = "\(place.root.path)/new/../Apps"
+        let message = try place.installer.install(try place.app("archive"), into: named, replacing: false)
+        #expect(message.hasSuffix("/Real Apps/Suds.app"))
+        #expect(access("\(named)/Suds.app", F_OK) == 0)
     }
 
     @Test func aRemovalTrashesTheAppAndAFailedTrashLeavesItInPlace() throws {

@@ -540,8 +540,17 @@ public struct Installer {
             }
             return try Directory(adopting: stepped, named: "\(parent.path)/\(name)")
         }
+        // Creating the directories before this one can make the name reachable, as after a
+        // dot step, so an entry that exists now opens as the system resolves the person's path.
+        let existing = openat(parent.descriptor, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if existing >= 0 {
+            return try Directory(adopting: existing, named: "\(parent.path)/\(name)")
+        }
+        guard errno == ENOENT else {
+            throw Refusal("cannot open \(parent.path)/\(name): \(lastReason())")
+        }
         try parent.requireTrustedPath()
-        guard mkdirat(parent.descriptor, name, 0o755) == 0 || errno == EEXIST else {
+        guard mkdirat(parent.descriptor, name, 0o755) == 0 else {
             throw Refusal("cannot create \(parent.path)/\(name): \(lastReason())")
         }
         let created = openat(parent.descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)

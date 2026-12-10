@@ -97,6 +97,80 @@ private final class Recorder: NSObject, NSWindowDelegate {
         #expect(state.selection.name == state.outline.rows[0].name)
     }
 
+    @Test func aFilterThatHidesTheSelectedCheckoutRedrawsTheDetail() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 {
+            root.deleteLastPathComponent()
+        }
+        let reading = root.appendingPathComponent("docs/assets/reading.json").path
+        let restore = override("SUDS_SHOW_READING", with: reading)
+        defer { restore() }
+
+        let state = WindowState()
+        state.open()
+        try #require(!state.outline.rows.isEmpty)
+        // A checkout's detail lists more facts than an empty selection, and the view draws
+        // each of them before the filter lets the checkout go.
+        state.move(to: 0)
+        state.open(row: 0, open: true)
+        state.move(to: 1)
+        try #require(!state.selection.facts.isEmpty)
+
+        // The view is drawn in a hosting view that no window shows.
+        let hosting = NSHostingView(rootView: WindowView().environment(state))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1280, height: 820)
+        hosting.layoutSubtreeIfNeeded()
+
+        state.query = "no checkout holds this text"
+        state.arrange()
+        #expect(state.selection.facts.isEmpty)
+        // The detail pane drew a fact for each position before, and draws none now.
+        hosting.layoutSubtreeIfNeeded()
+        #expect(!state.selection.hasDetail)
+    }
+
+    @Test func theOutlinesTableHoldsARowForEachRowOfTheModel() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 {
+            root.deleteLastPathComponent()
+        }
+        let reading = root.appendingPathComponent("docs/assets/reading.json").path
+        let restore = override("SUDS_SHOW_READING", with: reading)
+        defer { restore() }
+
+        let state = WindowState()
+        state.open()
+        try #require(!state.outline.rows.isEmpty)
+        let hosting = NSHostingView(rootView: WindowView().environment(state))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1280, height: 820)
+        hosting.layoutSubtreeIfNeeded()
+        let table = try #require(Self.table(in: hosting))
+        #expect(table.numberOfRows == state.outline.rows.count)
+
+        // Opening a project adds its checkouts' rows, and a filter that holds no path empties
+        // the table.
+        state.open(row: 0, open: true)
+        hosting.layoutSubtreeIfNeeded()
+        #expect(table.numberOfRows == state.outline.rows.count)
+        state.query = "no checkout holds this text"
+        state.arrange()
+        hosting.layoutSubtreeIfNeeded()
+        #expect(table.numberOfRows == 0)
+    }
+
+    /// The first table beneath `view`.
+    private static func table(in view: NSView) -> NSTableView? {
+        if let table = view as? NSTableView {
+            return table
+        }
+        for child in view.subviews {
+            if let table = table(in: child) {
+                return table
+            }
+        }
+        return nil
+    }
+
     @Test func aResultOfASlowActReachesTheStateThroughItsWake() async throws {
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("suds-window-tests-\(UUID().uuidString)")

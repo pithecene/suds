@@ -55,11 +55,11 @@ struct HistoryPage: View {
         } else {
             ScrollViewReader { proxy in
                 List {
-                    ForEach(state.journalRows.indices, id: \.self) { position in
-                        let row = state.journalRows[position]
+                    ForEach(Array(state.journalRows.enumerated()), id: \.offset) { position, row in
                         let picked = journal.selected == row.id
                         RunRow(row: row, selected: picked)
                             .listRowInsets(EdgeInsets())
+                            .environment(\.backgroundProminence, picked ? .increased : .standard)
                             .listRowBackground(RowGround(selected: picked))
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -143,8 +143,7 @@ private struct StepsPane: View {
                 }
                 .padding(.horizontal, 16)
                 List {
-                    ForEach(journal.steps.indices, id: \.self) { position in
-                        let step = journal.steps[position]
+                    ForEach(Array(journal.steps.enumerated()), id: \.offset) { _, step in
                         StepRow(done: step.done, name: step.name, detail: step.detail, tall: !step.done)
                             .listRowInsets(EdgeInsets())
                             .accessibilityElement(children: .ignore)

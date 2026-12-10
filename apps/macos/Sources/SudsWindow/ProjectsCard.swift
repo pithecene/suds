@@ -28,8 +28,10 @@ struct ProjectsCard: View {
         Card {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Heading("PROJECTS")
-                    Caption(state.outline.checkoutCount)
+                    // At the window's least width the heading keeps its one line, and the count
+                    // gives way first.
+                    Heading("PROJECTS").fixedSize()
+                    Caption(state.outline.checkoutCount).lineLimit(1)
                     Spacer(minLength: 8)
                     TextField("Filter by path", text: $state.query)
                         .textFieldStyle(.roundedBorder)
@@ -201,40 +203,27 @@ private struct StorageMap: View {
 private struct OutlineList: View {
     @Environment(WindowState.self) private var state
 
+    /// The selected row, when the last request to reveal a row concerns the outline.
+    private var reveal: Int? {
+        guard case .outline = state.reveal, let row = state.selection.row else {
+            return nil
+        }
+        return Int(row)
+    }
+
     var body: some View {
-        let rows = state.outline.rows
-        let selected = state.selection.row
-        ScrollViewReader { proxy in
-            List {
-                ForEach(rows.indices, id: \.self) { position in
-                    let picked = selected == Int32(position)
-                    OutlineRow(item: rows[position], selected: picked)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(RowGround(selected: picked))
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            state.activate(row: position)
-                        }
-                        .accessibilityAddTraits(picked ? .isSelected : [])
-                        .accessibilityAction {
-                            state.activate(row: position)
-                        }
-                        .id(position)
-                }
-            }
-            .listStyle(.plain)
-            .environment(\.defaultMinListRowHeight, 38)
-            .accessibilityLabel("Projects and their checkouts")
-            .onChange(of: state.revealRequests) {
-                if case .outline = state.reveal, let row = state.selection.row {
-                    proxy.scrollTo(Int(row))
-                }
-            }
+        OutlineTable(
+            rows: state.outline.rows,
+            selected: state.selection.row,
+            reveal: reveal,
+            revealRequests: state.revealRequests
+        ) { position in
+            state.activate(row: position)
         }
     }
 }
 
-private struct OutlineRow: View {
+struct OutlineRow: View {
     let item: RowItem
     let selected: Bool
 
@@ -253,6 +242,27 @@ private struct OutlineRow: View {
     }
 
     var body: some View {
+        // A row that cannot hold every column keeps its name readable and leaves out the
+        // least needed column first: the last change, then the state, then the bar. The
+        // spoken label still states each of them.
+        ViewThatFits(in: .horizontal) {
+            line(modified: true, state: true, bar: true)
+            line(modified: false, state: true, bar: true)
+            line(modified: false, state: false, bar: true)
+            line(modified: false, state: false, bar: false)
+        }
+        .padding(.leading, item.project ? 12 : 34)
+        .padding(.trailing, 16)
+        .frame(height: 38)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken)
+        .accessibilityValue(item.project ? (item.open ? "expanded" : "collapsed") : "")
+    }
+
+    /// The least width of the name's column, which the fitting of a row measures against.
+    static let leastName: CGFloat = 140
+
+    private func line(modified: Bool, state: Bool, bar: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: item.open ? "chevron.down" : "chevron.right")
                 .font(.caption2.weight(.semibold))
@@ -267,26 +277,27 @@ private struct OutlineRow: View {
                     .truncationMode(.middle)
                 Caption(item.caption)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text(item.state)
-                .font(.caption)
-                .foregroundStyle(stateTint)
-                .lineLimit(1)
-                .frame(width: 116, alignment: .trailing)
-            Split(share: item.share, buildShare: item.buildShare, fill: Color(tint: item.tint))
-                .frame(width: 150)
+            .frame(minWidth: Self.leastName, idealWidth: Self.leastName, maxWidth: .infinity, alignment: .leading)
+            if state {
+                Text(item.state)
+                    .font(.caption)
+                    .foregroundStyle(stateTint)
+                    .lineLimit(1)
+                    .frame(width: 116, alignment: .trailing)
+            }
+            if bar {
+                Split(share: item.share, buildShare: item.buildShare, fill: Color(tint: item.tint))
+                    .frame(width: 150)
+            }
             Text(item.total)
                 .fontWeight(item.project ? .semibold : .regular)
                 .monospacedDigit()
+                .lineLimit(1)
                 .frame(width: 78, alignment: .trailing)
-            Caption(item.build).frame(width: 104, alignment: .trailing)
-            Caption(item.modified).frame(width: 74, alignment: .trailing)
+            Caption(item.build).lineLimit(1).frame(width: 104, alignment: .trailing)
+            if modified {
+                Caption(item.modified).frame(width: 74, alignment: .trailing)
+            }
         }
-        .padding(.leading, item.project ? 12 : 34)
-        .padding(.trailing, 16)
-        .frame(height: 38)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spoken)
-        .accessibilityValue(item.project ? (item.open ? "expanded" : "collapsed") : "")
     }
 }

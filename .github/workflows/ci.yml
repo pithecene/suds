@@ -42,23 +42,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The Xcode release fixes the Swift compiler and the SDK together, so a new runner image changes neither.
+      # Only the window compiles Swift, so only its job requires the compiler's version.
       - name: 🍎 Select Xcode 26.6
         if: runner.os == 'macOS'
-        run: echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
-
-      - name: 🍎 Verify the SDK
-        if: runner.os == 'macOS'
+        env:
+          PART: ${{ matrix.part }}
         run: |-
-          xcodebuild -version
-          test "$(xcrun --show-sdk-version)" = 26.5
-
-      # Only the window compiles Swift, so only its job requires the compiler's version.
-      - name: 🍎 Verify the Swift Compiler
-        if: matrix.part == 'window' && runner.os == 'macOS'
-        run: |-
-          swift --version
-          swift --version 2>&1 | grep -F 'Swift version 6.3.3 '
+          if [ "$PART" = window ]; then set -- compiler; else set --; fi
+          sh .github/scripts/xcode.sh "$@"
 
       - name: 🧰 Mise
         uses: jdx/mise-action@v4

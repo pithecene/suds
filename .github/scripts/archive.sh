@@ -1,8 +1,8 @@
 #!/bin/sh
 #
 # Builds one platform's release archive of Suds and its SHA-256: the program,
-# the license, the readme, and on Linux the desktop application. A program
-# that states another version fails before anything packs.
+# the license, the readme, on Linux the desktop application, and on macOS
+# Suds.app. A program that states another version fails before anything packs.
 #
 # Usage: archive.sh <version> <platform> <output-directory>
 # Exit status: 0 when packed, 1 for a failed build or another version, 2 for misuse.
@@ -43,6 +43,13 @@ if [ "$(uname -s)" = Linux ]; then
     mkdir -p "$root/share/suds/desktop/assets"
     cp apps/desktop/install.sh "$root/share/suds/desktop/"
     cp apps/desktop/assets/suds.desktop apps/desktop/assets/suds.svg "$root/share/suds/desktop/assets/"
+fi
+# On macOS the archive holds the window as Suds.app, beside the script that installs it.
+if [ "$(uname -s)" = Darwin ]; then
+    task macos:build
+    mkdir -p "$root/share/suds/macos"
+    sh apps/macos/bundle.sh "$version" apps/macos/.build/release/Suds "$root/share/suds/macos"
+    cp apps/macos/install.sh "$root/share/suds/macos/"
 fi
 
 name="suds-$version-$platform.tar.gz"

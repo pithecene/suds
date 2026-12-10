@@ -143,6 +143,29 @@ identifier `suds`. The window draws no menu bar on Linux. Its first card
 carries the two buttons, to measure again and to show About. The Tab key
 reaches each button, and Return or Space presses it.
 
+An archive of a release for macOS holds the window as
+`share/suds/macos/Suds.app`, beside the script `install.sh`. The script
+copies the app into a directory that a person names:
+
+```sh
+sh "$(mise where github:pithecene/suds)/share/suds/macos/install.sh" ~/Applications
+```
+
+When the directory holds Suds already, the script stops and names that
+app's version. The option `--replace` moves the installed app to the Trash
+and puts the archive's app in its place, and `--remove` moves the installed
+app to the Trash alone. Both run the system's command `/usr/bin/trash`, and
+on a system without it the script stops. It acts only on a bundle with the
+identifier `sh.pithecene.suds`, and it follows no symbolic link. No
+setting, journal, registry, reading, or schedule changes, so the data in
+`~/Library/Application Support/Suds` stays. From a checkout, `task
+macos:bundle` assembles the app in `target/suds-macos/app`, and a second
+argument names that app to the script.
+
+The app runs on macOS 14 and later, on Apple silicon. It carries an ad-hoc
+signature: no Developer ID signs it, and Apple has not notarized it, so
+Gatekeeper's assessment rejects it.
+
 About states the version, the commit of the build with its date, the
 copyright of Pithecene LLC, the licence, and the toolkit's attribution.
 The crate `suds-build` holds that text, and `suds --version` prints the
@@ -368,5 +391,5 @@ command line.
 - The window shows no inspection of a root and plans no move of a
   Downloads entry. The web-view application of decision 0001 held both
   and left the repository, and the command line serves both.
-- The macOS window builds from source alone. No release holds it, and it
-  has no application bundle, no icon, and no installer.
+- The archive's check reads the macOS app's bundle without opening it.
+  No evidence shows the app opening from the Finder.

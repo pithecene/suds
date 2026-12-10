@@ -124,8 +124,9 @@ pub struct HoldArgs {
     pub build_state: bool,
 
     /// With `release --build-state`, the device and the inode of the `.git`
-    /// entry that the client verified, as `DEVICE:INODE`. Suds refuses the
-    /// release when another entry stands at the checkout's `.git`.
+    /// entry that the client verified and holds open until the release
+    /// returns, as `DEVICE:INODE`. Suds refuses the release when another
+    /// entry stands at the checkout's `.git`.
     #[arg(long, value_name = "DEVICE:INODE", requires = "build_state")]
     pub expect_entry: Option<ExpectedEntry>,
 }

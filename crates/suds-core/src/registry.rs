@@ -368,8 +368,9 @@ pub fn append_ended(
 }
 
 /// The device and the inode of the `.git` entry of the checkout that a client
-/// verified, written `DEVICE:INODE`. A release that states it binds that
-/// checkout or none.
+/// verified, written `DEVICE:INODE`. The client holds the entry open until
+/// the release returns, so no later entry can reuse the inode, and a release
+/// that states the pair binds that checkout or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedEntry {
     pub device: u64,

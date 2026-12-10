@@ -42,6 +42,10 @@ registration adds knowledge and no permission:
   `.git` entry of the checkout that the client verified. Suds refuses the
   release and records nothing when another entry stands at the path, as after
   a replacement of the checkout between the client's check and the release.
+  A filesystem can give a removed entry's inode to a new entry, so the client
+  opens `.git` when it verifies the checkout, reads the pair from that open
+  entry, and keeps it open until the release returns. An open entry keeps its
+  inode, so no replacement can carry the pair.
 - A client can report delivery with `suds release --checkout DIR --client
   bosun --attempt wf-12 --landed COMMIT`. Even with a matching `--landed`
   report, Suds still requires a local remote-tracking reference that contains

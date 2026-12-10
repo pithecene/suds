@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use suds_core::registry::ExpectedEntry;
 
 /// Local-first environment manager for developer workstations.
 ///
@@ -121,6 +122,12 @@ pub struct HoldArgs {
     /// build state again.
     #[arg(long, conflicts_with_all = ["claim_ended", "landed"])]
     pub build_state: bool,
+
+    /// With `release --build-state`, the device and the inode of the `.git`
+    /// entry that the client verified, as `DEVICE:INODE`. Suds refuses the
+    /// release when another entry stands at the checkout's `.git`.
+    #[arg(long, value_name = "DEVICE:INODE", requires = "build_state")]
+    pub expect_entry: Option<ExpectedEntry>,
 }
 
 #[derive(Debug, Args)]

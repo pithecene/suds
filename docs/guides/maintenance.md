@@ -38,6 +38,10 @@ registration adds knowledge and no permission:
   stands at the path. Once each claim that has not ended releases the build
   state, the build state can leave under the other rules, and a later record
   of that client and attempt protects it again.
+- With `--expect-entry DEVICE:INODE`, a release of the build state names the
+  `.git` entry of the checkout that the client verified. Suds refuses the
+  release and records nothing when another entry stands at the path, as after
+  a replacement of the checkout between the client's check and the release.
 - A client can report delivery with `suds release --checkout DIR --client
   bosun --attempt wf-12 --landed COMMIT`. Even with a matching `--landed`
   report, Suds still requires a local remote-tracking reference that contains

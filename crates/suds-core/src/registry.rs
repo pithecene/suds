@@ -367,14 +367,40 @@ pub fn append_ended(
     release(path, checkout, client, attempt, landed, ended, now)
 }
 
+/// The device and the inode of the `.git` entry of the checkout that a client
+/// verified, written `DEVICE:INODE`. A release that states it binds that
+/// checkout or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedEntry {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl std::str::FromStr for ExpectedEntry {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let parse = |part: &str| part.parse::<u64>().ok();
+        match text.split_once(':') {
+            Some((device, inode)) => match (parse(device), parse(inode)) {
+                (Some(device), Some(inode)) => Ok(ExpectedEntry { device, inode }),
+                _ => Err(format!("{text} is not DEVICE:INODE in decimal digits")),
+            },
+            None => Err(format!("{text} is not DEVICE:INODE in decimal digits")),
+        }
+    }
+}
+
 /// Appends a release of the build state beneath `checkout` alone. The claim
 /// on the checkout stays, and a later record of the same client and attempt
-/// on the checkout protects the build state again.
+/// on the checkout protects the build state again. With `expected`, Suds
+/// refuses the release when another `.git` entry stands at the path.
 pub fn append_build_state_released(
     path: &Path,
     checkout: &Path,
     client: &str,
     attempt: Option<&str>,
+    expected: Option<ExpectedEntry>,
     now: i64,
 ) -> Result<Record, String> {
     // A link in the path would bind another checkout than the one that the
@@ -392,6 +418,18 @@ pub fn append_build_state_released(
     let meta = fs::symlink_metadata(&git)
         .map_err(|err| format!("could not read {}: {err}", git.display()))?;
     let revision = EntryRevision::from_metadata(&meta);
+    if let Some(expected) = expected
+        && (revision.device, revision.inode) != (expected.device, expected.inode)
+    {
+        return Err(format!(
+            "{} holds the entry {}:{}, not the expected {}:{}, so another checkout stands there",
+            git.display(),
+            revision.device,
+            revision.inode,
+            expected.device,
+            expected.inode
+        ));
+    }
     let record = Record {
         schema: REGISTRY_SCHEMA.to_owned(),
         at: timestamp::format_utc(now),
@@ -783,8 +821,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Event, append, append_build_state_released, append_claim, build_state_released, holder,
-        read, reading, standings,
+        Event, ExpectedEntry, append, append_build_state_released, append_claim,
+        build_state_released, holder, read, reading, standings,
     };
 
     /// A checkout whose `.git` entry is a file, as in a linked worktree, and its revision.
@@ -802,7 +840,7 @@ mod tests {
         let path = dir.path().join("registry.jsonl");
         let (checkout, revision) = linked(&dir);
         append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
-        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), None, 20).unwrap();
         let standings = standings(&read(&path).unwrap());
         assert_eq!(standings[&checkout].event, Event::Registered);
         assert!(build_state_released(
@@ -818,7 +856,7 @@ mod tests {
         let path = dir.path().join("registry.jsonl");
         let (checkout, revision) = linked(&dir);
         append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
-        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), None, 20).unwrap();
         append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 30).unwrap();
         let standings = standings(&read(&path).unwrap());
         assert!(!build_state_released(
@@ -834,7 +872,7 @@ mod tests {
         let (checkout, revision) = linked(&dir);
         append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
         append_claim(&path, &checkout, "lab", None, "session t", 15).unwrap();
-        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), None, 20).unwrap();
         let standings = standings(&read(&path).unwrap());
         assert!(!build_state_released(
             &standings[&checkout],
@@ -848,7 +886,7 @@ mod tests {
         let path = dir.path().join("registry.jsonl");
         let (checkout, _) = linked(&dir);
         append_claim(&path, &checkout, "bosun", Some("wf-1"), "session s", 10).unwrap();
-        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), 20).unwrap();
+        append_build_state_released(&path, &checkout, "bosun", Some("wf-1"), None, 20).unwrap();
         // Another checkout replaces the first at the same path.
         fs::remove_file(checkout.join(".git")).unwrap();
         fs::create_dir(checkout.join(".git")).unwrap();
@@ -859,6 +897,55 @@ mod tests {
             &standings[&checkout],
             replaced.as_ref()
         ));
+    }
+
+    #[test]
+    fn a_release_that_expects_another_entry_binds_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        let verified = revision.unwrap();
+        let expected = ExpectedEntry {
+            device: verified.device,
+            inode: verified.inode,
+        };
+        // Another checkout replaces the verified one at the same path. Both
+        // entries exist at once, so the replacement cannot reuse the inode.
+        fs::write(checkout.join(".git.next"), "gitdir: /other\n").unwrap();
+        fs::rename(checkout.join(".git.next"), checkout.join(".git")).unwrap();
+        let refused =
+            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("another checkout stands there")
+        );
+        assert!(
+            read(&path).unwrap().is_empty(),
+            "a refused release appends nothing"
+        );
+        let meta = fs::symlink_metadata(checkout.join(".git")).unwrap();
+        let current = super::EntryRevision::from_metadata(&meta);
+        let matching = ExpectedEntry {
+            device: current.device,
+            inode: current.inode,
+        };
+        append_build_state_released(&path, &checkout, "bosun", None, Some(matching), 30).unwrap();
+        assert_eq!(read(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_expected_entry_is_device_and_inode_in_decimal() {
+        assert_eq!(
+            "16777232:12345".parse::<ExpectedEntry>(),
+            Ok(ExpectedEntry {
+                device: 16777232,
+                inode: 12345
+            })
+        );
+        for text in ["", "1", "1:", ":2", "a:2", "1:2:3", "-1:2"] {
+            assert!(text.parse::<ExpectedEntry>().is_err(), "{text}");
+        }
     }
 
     #[test]
@@ -873,12 +960,12 @@ mod tests {
             fs::create_dir_all(&real).unwrap();
             fs::write(real.join(".git"), "gitdir: /elsewhere\n").unwrap();
             let alias = Path::new("/tmp").join(real.strip_prefix("/private/tmp").unwrap());
-            assert!(append_build_state_released(&path, &alias, "bosun", None, 20).is_err());
+            assert!(append_build_state_released(&path, &alias, "bosun", None, None, 20).is_err());
             assert!(
                 read(&path).unwrap().is_empty(),
                 "a refused release appends nothing"
             );
-            assert!(append_build_state_released(&path, &real, "bosun", None, 20).is_ok());
+            assert!(append_build_state_released(&path, &real, "bosun", None, None, 20).is_ok());
         }
         assert!(
             append(
@@ -904,7 +991,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("registry.jsonl");
         let (checkout, _) = linked(&dir);
-        let record = append_build_state_released(&path, &checkout, "bosun", None, 20).unwrap();
+        let record =
+            append_build_state_released(&path, &checkout, "bosun", None, None, 20).unwrap();
         let mut value = serde_json::to_value(&record).unwrap();
         value["event"] = serde_json::json!("registered");
         fs::write(&path, format!("{value}\n")).unwrap();

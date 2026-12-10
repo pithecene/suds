@@ -202,6 +202,31 @@ fn a_release_of_the_build_state_binds_the_checkout_and_states_nothing_else() {
 }
 
 #[test]
+fn a_release_of_the_build_state_binds_only_the_expected_entry() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
+    fs::create_dir_all(fixture.root.join("workspace/.git")).unwrap();
+    let meta = fs::symlink_metadata(fixture.root.join("workspace/.git")).unwrap();
+    let entry = format!("{}:{}", meta.dev(), meta.ino());
+    let other = format!("{}:{}", meta.dev(), meta.ino() + 1);
+    for refused in [
+        &["release", "--expect-entry", &entry][..],
+        &["release", "--build-state", "--expect-entry", "1"],
+        &["release", "--build-state", "--expect-entry", &other],
+    ] {
+        assert!(!hold(refused).status.success(), "{refused:?}");
+    }
+    let mismatch = hold(&["release", "--build-state", "--expect-entry", &other]);
+    assert!(text(&mismatch.stderr).contains("another checkout stands there"));
+    let released = hold(&["release", "--build-state", "--expect-entry", &entry]);
+    assert!(released.status.success(), "{}", text(&released.stderr));
+    let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();
+    assert_eq!(record["build_state"]["inode"], meta.ino());
+}
+
+#[test]
 fn prints_the_claim_on_each_candidate() {
     let fixture = Fixture::new();
     fixture.project("named");

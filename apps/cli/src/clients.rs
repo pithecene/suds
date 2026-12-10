@@ -92,9 +92,14 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
             now,
         )?,
         Event::Released => match landed {
-            _ if args.build_state => {
-                registry::append_build_state_released(&path, &checkout, &args.client, attempt, now)?
-            }
+            _ if args.build_state => registry::append_build_state_released(
+                &path,
+                &checkout,
+                &args.client,
+                attempt,
+                args.expect_entry,
+                now,
+            )?,
             _ if args.claim_ended => {
                 registry::append_ended(&path, &checkout, &args.client, attempt, landed, now)?
             }

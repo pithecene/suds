@@ -30,7 +30,7 @@ pub const DEVELOPMENT_SCHEMA: &str = "suds.development/v1";
 
 /// The longest `.git` file that the profile reads. A linked checkout's file
 /// holds one line with a path.
-const POINTER_LIMIT: u64 = 4096;
+pub(crate) const POINTER_LIMIT: u64 = 4096;
 
 /// The program whose layout proves a class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -239,6 +239,51 @@ fn a_release_of_the_build_state_binds_only_the_expected_entry() {
 }
 
 #[test]
+fn a_release_of_a_linked_worktree_binds_only_the_expected_pointer() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
+    fs::create_dir_all(fixture.root.join("workspace")).unwrap();
+    let git = fixture.root.join("workspace/.git");
+    fs::write(&git, "gitdir: /main/.git/worktrees/workspace\n").unwrap();
+    let meta = fs::symlink_metadata(&git).unwrap();
+    let entry = format!(
+        "{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    let pointer = "/main/.git/worktrees/workspace";
+    for refused in [
+        &["release", "--build-state", "--expect-gitdir", pointer][..],
+        &[
+            "release",
+            "--build-state",
+            "--expect-entry",
+            &entry,
+            "--expect-gitdir",
+            "/main/.git/worktrees/another",
+        ],
+    ] {
+        assert!(!hold(refused).status.success(), "{refused:?}");
+    }
+    let released = hold(&[
+        "release",
+        "--build-state",
+        "--expect-entry",
+        &entry,
+        "--expect-gitdir",
+        pointer,
+    ]);
+    assert!(released.status.success(), "{}", text(&released.stderr));
+    let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();
+    assert_eq!(record["build_state"]["inode"], meta.ino());
+}
+
+#[test]
 fn prints_the_claim_on_each_candidate() {
     let fixture = Fixture::new();
     fixture.project("named");

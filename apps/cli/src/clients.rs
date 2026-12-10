@@ -97,7 +97,10 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
                 &checkout,
                 &args.client,
                 attempt,
-                args.expect_entry,
+                args.expect_entry.map(|entry| registry::Expected {
+                    entry,
+                    gitdir: args.expect_gitdir.as_deref(),
+                }),
                 now,
             )?,
             _ if args.claim_ended => {

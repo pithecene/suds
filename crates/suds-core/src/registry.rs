@@ -456,16 +456,25 @@ impl std::str::FromStr for ExpectedEntry {
     }
 }
 
+/// What a client checked of a checkout's `.git` entry before it releases the
+/// build state: the entry's revision and, for a linked worktree, the pointer
+/// that its `.git` file held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected<'a> {
+    pub entry: ExpectedEntry,
+    pub gitdir: Option<&'a str>,
+}
+
 /// Appends a release of the build state beneath `checkout` alone. The claim
 /// stays, and a later record of the same client and attempt protects the build
-/// state again. Suds refuses a release whose `expected` revision differs from
-/// the `.git` entry at the path.
+/// state again. Suds refuses a release whose `expected` revision or pointer
+/// differs from the `.git` entry at the path.
 pub fn append_build_state_released(
     path: &Path,
     checkout: &Path,
     client: &str,
     attempt: Option<&str>,
-    expected: Option<ExpectedEntry>,
+    expected: Option<Expected<'_>>,
     now: i64,
 ) -> Result<Record, String> {
     // A link in the path would bind another checkout than the one that the
@@ -480,22 +489,27 @@ pub fn append_build_state_released(
         ));
     }
     let git = checkout.join(".git");
-    let meta = fs::symlink_metadata(&git)
-        .map_err(|err| format!("could not read {}: {err}", git.display()))?;
-    let revision = EntryRevision::from_metadata(&meta);
-    if let Some(expected) = expected
-        && !expected.matches(&revision)
-    {
-        return Err(format!(
-            "{} holds the revision {}:{}:{}:{}:{}, not the expected {expected}, so the checkout changed after its check",
-            git.display(),
-            revision.device,
-            revision.inode,
-            revision.logical_size,
-            revision.modified_seconds,
-            revision.modified_nanoseconds
-        ));
-    }
+    let revision = match expected {
+        Some(Expected {
+            entry,
+            gitdir: Some(pointer),
+        }) => checked_gitfile(&git, &entry, pointer)?,
+        Some(Expected {
+            entry,
+            gitdir: None,
+        }) => {
+            let meta = fs::symlink_metadata(&git)
+                .map_err(|err| format!("could not read {}: {err}", git.display()))?;
+            let revision = EntryRevision::from_metadata(&meta);
+            refuse_another_revision(&git, &entry, &revision)?;
+            revision
+        }
+        None => {
+            let meta = fs::symlink_metadata(&git)
+                .map_err(|err| format!("could not read {}: {err}", git.display()))?;
+            EntryRevision::from_metadata(&meta)
+        }
+    };
     let record = Record {
         schema: REGISTRY_SCHEMA.to_owned(),
         at: timestamp::format_utc(now),
@@ -509,6 +523,91 @@ pub fn append_build_state_released(
         build_state: Some(revision),
     };
     write(path, record)
+}
+
+fn refuse_another_revision(
+    git: &Path,
+    expected: &ExpectedEntry,
+    revision: &EntryRevision,
+) -> Result<(), String> {
+    if expected.matches(revision) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} holds the revision {}:{}:{}:{}:{}, not the expected {expected}, so the checkout changed after its check",
+        git.display(),
+        revision.device,
+        revision.inode,
+        revision.logical_size,
+        revision.modified_seconds,
+        revision.modified_nanoseconds
+    ))
+}
+
+/// The revision of the `.git` file at `git`, when the file holds `pointer` and
+/// the expected revision before and after Suds reads it. A size and a time
+/// cannot prove which pointer the file holds.
+fn checked_gitfile(
+    git: &Path,
+    expected: &ExpectedEntry,
+    pointer: &str,
+) -> Result<EntryRevision, String> {
+    let unreadable = |err: io::Error| format!("could not read {}: {err}", git.display());
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        .open(git)
+        .map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    let before = EntryRevision::from_metadata(&meta);
+    if !meta.is_file() {
+        return Err(format!("{} is not a linked worktree's file", git.display()));
+    }
+    refuse_another_revision(git, expected, &before)?;
+    let mut content = Vec::new();
+    (&mut file)
+        .take(crate::development::POINTER_LIMIT + 1)
+        .read_to_end(&mut content)
+        .map_err(unreadable)?;
+    let after = EntryRevision::from_metadata(&file.metadata().map_err(unreadable)?);
+    if after != before {
+        return Err(format!(
+            "{} changed while Suds read it, so the checkout changed after its check",
+            git.display()
+        ));
+    }
+    if content.len() as u64 > crate::development::POINTER_LIMIT {
+        return Err(format!(
+            "{} is longer than a linked worktree's file",
+            git.display()
+        ));
+    }
+    match gitfile_pointer(&content) {
+        Some(held) if held == pointer.as_bytes() => Ok(before),
+        Some(_) => Err(format!(
+            "{} names another worktree than the expected {pointer}, so the checkout changed after its check",
+            git.display()
+        )),
+        None => Err(format!(
+            "{} is not one line that starts with `gitdir: `",
+            git.display()
+        )),
+    }
+}
+
+/// The bytes after `gitdir: ` on a `.git` file's only line. Both Suds and its
+/// client compare these bytes, so one final line feed and a carriage return
+/// before it leave, and Suds trims nothing else.
+fn gitfile_pointer(content: &[u8]) -> Option<&[u8]> {
+    let rest = content.strip_prefix(b"gitdir: ")?;
+    let rest = match rest.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => rest,
+    };
+    if rest.contains(&b'\n') {
+        return None;
+    }
+    Some(rest)
 }
 
 fn release(
@@ -887,7 +986,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Event, ExpectedEntry, append, append_build_state_released, append_claim,
+        Event, Expected, ExpectedEntry, append, append_build_state_released, append_claim,
         build_state_released, holder, read, reading, standings,
     };
 
@@ -989,8 +1088,17 @@ mod tests {
         // entries exist simultaneously, so the replacement cannot reuse the inode.
         fs::write(checkout.join(".git.next"), "gitdir: /other\n").unwrap();
         fs::rename(checkout.join(".git.next"), checkout.join(".git")).unwrap();
-        let refused =
-            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        let refused = append_build_state_released(
+            &path,
+            &checkout,
+            "bosun",
+            None,
+            Some(Expected {
+                entry: expected,
+                gitdir: None,
+            }),
+            20,
+        );
         assert!(refused.unwrap_err().contains("changed after its check"));
         assert!(
             read(&path).unwrap().is_empty(),
@@ -1002,7 +1110,10 @@ mod tests {
             &checkout,
             "bosun",
             None,
-            Some(expected_of(&current)),
+            Some(Expected {
+                entry: expected_of(&current),
+                gitdir: None,
+            }),
             30,
         )
         .unwrap();
@@ -1037,7 +1148,10 @@ mod tests {
             &checkout,
             "bosun",
             None,
-            Some(expected_of(&checked)),
+            Some(Expected {
+                entry: expected_of(&checked),
+                gitdir: None,
+            }),
             20,
         );
         assert!(refused.unwrap_err().contains("changed after its check"));
@@ -1057,7 +1171,10 @@ mod tests {
             &checkout,
             "bosun",
             None,
-            Some(expected_of(&checked)),
+            Some(Expected {
+                entry: expected_of(&checked),
+                gitdir: None,
+            }),
             30,
         );
         assert!(refused.unwrap_err().contains("changed after its check"));
@@ -1104,6 +1221,167 @@ mod tests {
         ] {
             assert!(text.parse::<ExpectedEntry>().is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_release_refuses_a_difference_in_any_one_field() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        let checked = expected_of(&revision.unwrap());
+        let variants = [
+            ExpectedEntry {
+                device: checked.device + 1,
+                ..checked
+            },
+            ExpectedEntry {
+                inode: checked.inode + 1,
+                ..checked
+            },
+            ExpectedEntry {
+                logical_size: checked.logical_size + 1,
+                ..checked
+            },
+            ExpectedEntry {
+                modified_seconds: checked.modified_seconds + 1,
+                ..checked
+            },
+            ExpectedEntry {
+                modified_nanoseconds: (checked.modified_nanoseconds + 1) % 1_000_000_000,
+                ..checked
+            },
+        ];
+        for variant in variants {
+            for gitdir in [None, Some("/elsewhere")] {
+                let expected = Expected {
+                    entry: variant,
+                    gitdir,
+                };
+                let refused = append_build_state_released(
+                    &path,
+                    &checkout,
+                    "bosun",
+                    None,
+                    Some(expected),
+                    20,
+                );
+                assert!(
+                    refused.unwrap_err().contains("changed after its check"),
+                    "{variant:?} {gitdir:?}"
+                );
+            }
+        }
+        assert!(
+            read(&path).unwrap().is_empty(),
+            "a refused release appends nothing"
+        );
+    }
+
+    #[test]
+    fn a_release_binds_the_pointer_that_the_client_checked() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        let checked = revision.unwrap();
+        let git = checkout.join(".git");
+        let expected = |gitdir| Expected {
+            entry: expected_of(&checked),
+            gitdir: Some(gitdir),
+        };
+        // A same-length rewrite keeps all five fields once the test sets
+        // its time back, so only the pointer can tell the two worktrees apart.
+        fs::write(&git, "gitdir: /elsewherf\n").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&git).unwrap();
+        let checked_time = std::time::UNIX_EPOCH
+            + std::time::Duration::new(
+                checked.modified_seconds as u64,
+                checked.modified_nanoseconds as u32,
+            );
+        file.set_modified(checked_time).unwrap();
+        assert_eq!(revision_at(&git), checked);
+        let refused = append_build_state_released(
+            &path,
+            &checkout,
+            "bosun",
+            None,
+            Some(expected("/elsewhere")),
+            20,
+        );
+        assert!(refused.unwrap_err().contains("names another worktree"));
+        assert!(read(&path).unwrap().is_empty());
+        let released = append_build_state_released(
+            &path,
+            &checkout,
+            "bosun",
+            None,
+            Some(expected("/elsewherf")),
+            30,
+        )
+        .unwrap();
+        assert_eq!(released.build_state, Some(checked));
+    }
+
+    #[test]
+    fn a_release_refuses_a_directory_where_it_expects_a_pointer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let checkout = fs::canonicalize(dir.path()).unwrap().join("work/main");
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        let expected = Expected {
+            entry: expected_of(&revision_at(&checkout.join(".git"))),
+            gitdir: Some("/elsewhere"),
+        };
+        let refused =
+            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("is not a linked worktree's file")
+        );
+        assert!(read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pointer_is_the_one_line_after_its_prefix() {
+        use super::gitfile_pointer;
+
+        let cases: [(&[u8], Option<&[u8]>); 9] = [
+            (b"gitdir: /a/b\n", Some(b"/a/b")),
+            (b"gitdir: /a/b", Some(b"/a/b")),
+            (b"gitdir: /a/b\r\n", Some(b"/a/b")),
+            (b"gitdir: /a/b \n", Some(b"/a/b ")),
+            (b"gitdir: /a/b\r", Some(b"/a/b\r")),
+            (b"gitdir:  /a/b\n", Some(b" /a/b")),
+            (b"gitdir:/a/b\n", None),
+            (b"gitdir: /a/b\n\n", None),
+            (b"gitdir: /a/b\nmore\n", None),
+        ];
+        for (content, pointer) in cases {
+            assert_eq!(
+                gitfile_pointer(content),
+                pointer,
+                "{}",
+                String::from_utf8_lossy(content)
+            );
+        }
+    }
+
+    #[test]
+    fn a_pointer_file_past_the_limit_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, _) = linked(&dir);
+        let git = checkout.join(".git");
+        let long = "a".repeat(crate::development::POINTER_LIMIT as usize);
+        fs::write(&git, format!("gitdir: /{long}\n")).unwrap();
+        let expected = Expected {
+            entry: expected_of(&revision_at(&git)),
+            gitdir: Some(&format!("/{long}")),
+        };
+        let refused =
+            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        assert!(refused.unwrap_err().contains("is longer than"));
+        assert!(read(&path).unwrap().is_empty());
     }
 
     #[test]

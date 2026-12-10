@@ -167,9 +167,9 @@ The system resolves the directory's path once, when the installer opens
 it, and every later step acts in the directory that it opened, whose
 path the output names. The installer acts only in a directory that the
 person owns, under directories of that person or of the system. No group
-or other account may write any of them, no access control entry may let
-another account add, delete, or rename an entry, and no volume on the way
-may ignore ownership. `~/Applications` passes, and `/Applications`, where
+or other account may write any of them, no access control entry may allow
+adding, deleting, or renaming an entry, and no volume on the way may
+ignore ownership. `~/Applications` passes, and `/Applications`, where
 every administrator may write, does not. No setting, journal, registry, reading, or schedule changes, so the data in
 `~/Library/Application Support/Suds` stays. From a checkout, `task
 macos:bundle` assembles the app in `target/suds-macos/app`, and a second

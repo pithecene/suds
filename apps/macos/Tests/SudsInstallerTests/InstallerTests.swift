@@ -17,6 +17,9 @@ final class Place {
         trashed = root.appendingPathComponent("Trash")
         directory = root.appendingPathComponent("Apps with spaces").path
         try FileManager.default.createDirectory(at: trashed, withIntermediateDirectories: true)
+        // Under a umask such as 002 the root would be open to the group, which the installer
+        // refuses above its destination.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
     }
 
     deinit {
@@ -233,7 +236,8 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         let place = try Place()
         let app = try place.app("archive")
         try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: place.root.path)
-        place.expectNoInstall(of: app, says: "the directory 1 above")
+        place.expectNoInstall(of: app, says: "\(place.root.path) is open to changes by another account")
+        #expect(!FileManager.default.fileExists(atPath: place.directory))
     }
 
     @Test func anAccessControlEntryThatGrantsChangesIsRefused() throws {
@@ -245,7 +249,7 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         try grant.run()
         grant.waitUntilExit()
         try #require(grant.terminationStatus == 0)
-        try place.expectInstalledAppStays(says: "access control list")
+        try place.expectInstalledAppStays(says: "access control entry")
     }
 
     @Test func aStagedCopyWithABrokenSealReplacesNothing() throws {

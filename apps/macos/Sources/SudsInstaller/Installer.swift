@@ -43,11 +43,16 @@ final class Directory {
 
     /// Opens a directory by the path that a person named. The system resolves each link and
     /// each `..` of that path in order, and `path` states the directory that it reached.
-    init(opening named: String) throws {
+    convenience init(opening named: String) throws {
         let opened = open(named, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard opened >= 0 else {
             throw Refusal("cannot open the directory \(named): \(lastReason())")
         }
+        try self.init(adopting: opened, named: named)
+    }
+
+    /// Takes an open directory descriptor, which the directory closes, and states its path.
+    init(adopting opened: Int32, named: String) throws {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(opened, F_GETPATH, &buffer) != -1 else {
             let reason = lastReason()
@@ -114,7 +119,7 @@ final class Directory {
                 throw Refusal("\(shown) is open to changes by another account. \(Self.trustedPathRule)")
             }
             guard try !Self.accessControlGrantsChanges(current, shown: shown) else {
-                throw Refusal("\(shown) grants changes to another account through its access control list. \(Self.trustedPathRule)")
+                throw Refusal("\(shown) holds an access control entry that allows adding, deleting, or renaming entries, or changing its owner or its list. \(Self.trustedPathRule)")
             }
             let parent = openat(current, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard parent >= 0 else {
@@ -176,9 +181,19 @@ final class Directory {
     var currentPath: String {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(descriptor, F_GETPATH, &buffer) != -1 else {
-            return "\(path), its last known path, as the system states no current one: \(lastReason())"
+            return "\(path) (its last known path, as the system states no current one: \(lastReason()))"
         }
         return String(cString: buffer)
+    }
+
+    /// The entry `name` by the directory's path as the system states it now, or by its last
+    /// known path, which the text then names as such.
+    func located(_ name: String) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(descriptor, F_GETPATH, &buffer) != -1 else {
+            return "\(path)/\(name) (its last known path, as the system states no current one: \(lastReason()))"
+        }
+        return "\(String(cString: buffer))/\(name)"
     }
 
     /// The entry `name` by the directory's path as the system states it now, so a call that
@@ -309,11 +324,11 @@ final class Directory {
             found = try identity(of: name)
             expected = try own.ownIdentity()
         } catch {
-            FileHandle.standardError.write(Data("install: \(currentPath)/\(name) stays: \(error)\n".utf8))
+            FileHandle.standardError.write(Data("install: \(located(name)) stays: \(error)\n".utf8))
             return
         }
         guard found == expected else {
-            FileHandle.standardError.write(Data("install: \(currentPath)/\(name) stays: it is no longer the installer's directory\n".utf8))
+            FileHandle.standardError.write(Data("install: \(located(name)) stays: it is no longer the installer's directory\n".utf8))
             return
         }
         if unlinkat(descriptor, name, AT_REMOVEDIR) != 0 {
@@ -418,13 +433,13 @@ public struct Installer {
             displaced = try staging.identity(of: Self.bundleName)
         } catch {
             throw Refusal(
-                "installed Suds \(new.version) at \(place.currentPath)/\(Self.bundleName). The item that it replaced stays in \(staging.currentPath): \(error)")
+                "installed Suds \(new.version) at \(place.located(Self.bundleName)). The item that it replaced stays in \(staging.currentPath): \(error)")
         }
         // A swap back could displace an app that another run installed meanwhile, so the
         // installer makes none, and it names where each item stays.
         guard displaced == existing else {
             throw Refusal(
-                "installed Suds \(new.version) at \(place.currentPath)/\(Self.bundleName). The item that it replaced is not the Suds \(old.version) that the installer read, and it stays in \(staging.currentPath)."
+                "installed Suds \(new.version) at \(place.located(Self.bundleName)). The item that it replaced is not the Suds \(old.version) that the installer read, and it stays in \(staging.currentPath)."
             )
         }
         let replaced: URL
@@ -432,14 +447,14 @@ public struct Installer {
             replaced = try staging.url(Self.bundleName)
         } catch {
             throw Refusal(
-                "installed Suds \(new.version) at \(place.currentPath)/\(Self.bundleName), and Suds \(old.version) stays in \(staging.currentPath): \(error)"
+                "installed Suds \(new.version) at \(place.located(Self.bundleName)), and Suds \(old.version) stays in \(staging.currentPath): \(error)"
             )
         }
         do {
             try trash(replaced)
         } catch {
             throw Refusal(
-                "installed Suds \(new.version) at \(place.currentPath)/\(Self.bundleName), and Suds \(old.version) stays at \(staging.currentPath)/\(Self.bundleName): the Trash refused it: \(error.localizedDescription)"
+                "installed Suds \(new.version) at \(place.located(Self.bundleName)), and Suds \(old.version) stays at \(staging.located(Self.bundleName)): the Trash refused it: \(error.localizedDescription)"
             )
         }
         return "installed Suds \(new.version) at \(target), and Suds \(old.version) went to the Trash"
@@ -473,24 +488,24 @@ public struct Installer {
             held = try staging.identity(of: Self.bundleName)
         } catch {
             try Self.putBack(staging: staging, place: place, because: "\(error)")
-            throw Refusal("cannot read the moved app, which stays at \(place.currentPath)/\(Self.bundleName): \(error)")
+            throw Refusal("cannot read the moved app, which stays at \(place.located(Self.bundleName)): \(error)")
         }
         guard held == found else {
             try Self.putBack(staging: staging, place: place, because: "it changed while the installer read it")
-            throw Refusal("\(target) changed while the installer read it, and it stays at \(place.currentPath)/\(Self.bundleName)")
+            throw Refusal("\(target) changed while the installer read it, and it stays at \(place.located(Self.bundleName))")
         }
         let moved: URL
         do {
             moved = try staging.url(Self.bundleName)
         } catch {
             try Self.putBack(staging: staging, place: place, because: "\(error)")
-            throw Refusal("the app stays at \(place.currentPath)/\(Self.bundleName): \(error)")
+            throw Refusal("the app stays at \(place.located(Self.bundleName)): \(error)")
         }
         do {
             try trash(moved)
         } catch {
             try Self.putBack(staging: staging, place: place, because: "the Trash refused it: \(error.localizedDescription)")
-            throw Refusal("the Trash refused the app, which stays at \(place.currentPath)/\(Self.bundleName): \(error.localizedDescription)")
+            throw Refusal("the Trash refused the app, which stays at \(place.located(Self.bundleName)): \(error.localizedDescription)")
         }
         return "moved Suds \(facts.version) from \(target) to the Trash"
     }
@@ -501,24 +516,36 @@ public struct Installer {
         return parent.isEmpty ? "." : parent
     }
 
-    /// Opens the named directory, and creates it first when nothing holds its path.
+    /// Opens the named directory. Where nothing holds its path, the installer opens and checks
+    /// the directory above it first, and then creates the entry through that directory, so a
+    /// directory that fails the check gains no entry. The umask applies to each new directory.
     static func openOrCreate(_ directory: String) throws -> Directory {
-        var status = stat()
-        if stat(directory, &status) != 0 && errno == ENOENT {
-            do {
-                try FileManager.default.createDirectory(
-                    atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
-            } catch {
-                throw Refusal("cannot create \(directory): \(error.localizedDescription)")
-            }
+        let opened = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if opened >= 0 {
+            return try Directory(adopting: opened, named: directory)
         }
-        return try Directory(opening: directory)
+        let failure = errno
+        let reason = lastReason()
+        let name = (directory as NSString).lastPathComponent
+        guard failure == ENOENT, !name.isEmpty, name != ".", name != "..", name != "/" else {
+            throw Refusal("cannot open the directory \(directory): \(reason)")
+        }
+        let parent = try openOrCreate(Self.parent(of: directory))
+        try parent.requireTrustedPath()
+        guard mkdirat(parent.descriptor, name, 0o755) == 0 || errno == EEXIST else {
+            throw Refusal("cannot create \(parent.path)/\(name): \(lastReason())")
+        }
+        let created = openat(parent.descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard created >= 0 else {
+            throw Refusal("cannot open \(parent.path)/\(name): \(lastReason())")
+        }
+        return try Directory(adopting: created, named: "\(parent.path)/\(name)")
     }
 
     /// A staged copy is whole: Suds's identifier, an executable at the name that the plist
     /// states, and a seal that covers the bundle. The copy is still the one that this run made.
     static func check(_ name: String, in staging: Directory, expecting copy: Identity) throws {
-        let shown = "\(staging.currentPath)/\(name)"
+        let shown = "\(staging.located(name))"
         let facts = try staging.facts(of: name)
         guard facts.bundle == copy, facts.identifier == identifier else {
             throw Refusal("the copy at \(shown) is not Suds")
@@ -563,7 +590,7 @@ public struct Installer {
         do {
             try rename(bundleName, in: staging, to: bundleName, in: place, flags: UInt32(RENAME_EXCL))
         } catch {
-            throw Refusal("\(staging.currentPath)/\(bundleName) stays where the installer moved it, after \(reason): \(error)")
+            throw Refusal("\(staging.located(bundleName)) stays where the installer moved it, after \(reason): \(error)")
         }
     }
 
@@ -576,7 +603,7 @@ public struct Installer {
             }
             try FileManager.default.removeItem(at: staging.url(bundleName))
         } catch {
-            FileHandle.standardError.write(Data("install: cannot remove \(staging.currentPath)/\(bundleName): \(error)\n".utf8))
+            FileHandle.standardError.write(Data("install: cannot remove \(staging.located(bundleName)): \(error)\n".utf8))
         }
     }
 }

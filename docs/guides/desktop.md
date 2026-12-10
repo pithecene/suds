@@ -144,23 +144,28 @@ carries the two buttons, to measure again and to show About. The Tab key
 reaches each button, and Return or Space presses it.
 
 An archive of a release for macOS holds the window as
-`share/suds/macos/Suds.app`, beside the script `install.sh`. The script
+`share/suds/macos/Suds.app`, beside the program `install`. The program
 copies the app into a directory that a person names:
 
 ```sh
-sh "$(mise where github:pithecene/suds)/share/suds/macos/install.sh" ~/Applications
+"$(mise where github:pithecene/suds)/share/suds/macos/install" ~/Applications
 ```
 
-When the directory holds Suds already, the script stops and names that
-app's version. The option `--replace` moves the installed app to the Trash
-and puts the archive's app in its place, and `--remove` moves the installed
-app to the Trash alone. Both run the system's command `/usr/bin/trash`, and
-on a system without it the script stops. It acts only on a bundle with the
-identifier `sh.pithecene.suds`, and it follows no symbolic link. No
+When the directory holds Suds already, the installer stops and names that
+app's version. The option `--replace` puts the archive's app in its place
+and moves the installed app to the Trash, and `--remove` moves the
+installed app to the Trash alone. Foundation's Trash serves both from
+macOS 14 on. The installer finishes and checks each copy under a private
+name first: the copy must hold its executable and a valid seal before it
+takes the app's place. One rename then publishes it, and that rename
+replaces only the bundle that the installer checked. The installer acts
+only on a bundle with the identifier `sh.pithecene.suds`, and it follows
+no symbolic link at the app's own path. It resolves each link in the
+directory's path once and names the resolved path in its output. No
 setting, journal, registry, reading, or schedule changes, so the data in
 `~/Library/Application Support/Suds` stays. From a checkout, `task
 macos:bundle` assembles the app in `target/suds-macos/app`, and a second
-argument names that app to the script.
+argument names that app to the installer.
 
 The app runs on macOS 14 and later, on Apple silicon. It carries an ad-hoc
 signature: no Developer ID signs it, and Apple has not notarized it, so

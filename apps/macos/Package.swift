@@ -19,5 +19,9 @@ let package = Package(
         .target(name: "SudsWindow", dependencies: ["SudsBridge"]),
         .executableTarget(name: "Suds", dependencies: ["SudsWindow"]),
         .testTarget(name: "SudsWindowTests", dependencies: ["SudsWindow"]),
+        // The installer of the release archive. Foundation gives it the Trash on macOS 14.
+        .target(name: "SudsInstaller"),
+        .executableTarget(name: "SudsInstall", dependencies: ["SudsInstaller"]),
+        .testTarget(name: "SudsInstallerTests", dependencies: ["SudsInstaller"]),
     ]
 )

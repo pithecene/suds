@@ -131,6 +131,6 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |-
-          # A Linux archive holds the desktop application too, and a macOS archive holds Suds.app.
-          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set -- app; fi
+          # A Linux archive holds the desktop application too, and a macOS archive holds Suds.app of the checkout's commit.
+          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set -- app "$(git rev-parse HEAD)"; fi
           sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-$VERSION-$PLATFORM.tar.gz" "$VERSION" "$@"

@@ -44,12 +44,12 @@ if [ "$(uname -s)" = Linux ]; then
     cp apps/desktop/install.sh "$root/share/suds/desktop/"
     cp apps/desktop/assets/suds.desktop apps/desktop/assets/suds.svg "$root/share/suds/desktop/assets/"
 fi
-# On macOS the archive holds the window as Suds.app, beside the script that installs it.
+# On macOS the archive holds the window as Suds.app, beside the program that installs it.
 if [ "$(uname -s)" = Darwin ]; then
     task macos:build
     mkdir -p "$root/share/suds/macos"
     sh apps/macos/bundle.sh "$version" apps/macos/.build/release/Suds "$root/share/suds/macos"
-    cp apps/macos/install.sh "$root/share/suds/macos/"
+    cp apps/macos/.build/release/SudsInstall "$root/share/suds/macos/install"
 fi
 
 name="suds-$version-$platform.tar.gz"

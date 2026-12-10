@@ -11,7 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **The macOS archive holds Suds.app**: the release archive for macOS holds the window as `share/suds/macos/Suds.app`, for macOS 14 and later, with an ad-hoc signature. The script `install.sh` beside it installs the app in a directory that a person names, replaces it, or moves it to the Trash, and it keeps every setting and record of Suds. Before this change the macOS window built from source alone.
+- **The macOS archive holds Suds.app**: the release archive for macOS holds the window as `share/suds/macos/Suds.app`, for macOS 14 and later, with an ad-hoc signature. The program `install` beside it installs the app in a directory that a person names, replaces it, or moves it to the Trash. It keeps every setting and record of Suds. Before this change the macOS window built from source alone.
 
 ### Fixed
 

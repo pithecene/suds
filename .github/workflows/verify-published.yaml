@@ -85,7 +85,9 @@ jobs:
             set -- desktop
           fi
           if [ "$RUNNER_OS" = macOS ] && [ "$(printf '%s\n%s\n' v0.1.13 "$TAG" | sort -V | tail -n 1)" != v0.1.13 ]; then
-            set -- app
+            # The tag names the commit that the archive's programs must state.
+            git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            set -- app "$(git rev-parse "${TAG}^{commit}")"
           fi
           sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-${PLATFORM}.tar.gz" "${TAG#v}" "$@"
 

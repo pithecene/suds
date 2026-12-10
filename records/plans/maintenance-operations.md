@@ -36,4 +36,3 @@ no decision, since it changes no pressure policy, and it follows
   - Scope: The workflows under `.github/workflows` and the Bosun pin in `mise.toml`, which those workflows must match, and no code of Suds. Suds' own session carries the task, since it changes Suds' files. The task waits for a release of Bosun that carries **runner-policy**, which pithecene/bosun#1109 plans, and it follows that policy's own mechanism.
   - Acceptance: A run of each workflow shows Bosun reading the stated policy and enforcing `storage.min_free`, and a runner without the policy or Suds refuses governed work immediately, naming the missing policy.
   - Rationale: The owner directed an explicit policy for each runner, never the variable `CI`, since any process can set a variable.
-  - PR: #239

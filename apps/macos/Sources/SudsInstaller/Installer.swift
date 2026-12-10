@@ -317,7 +317,11 @@ public struct Installer {
         var code: SecStaticCode?
         var status = SecStaticCodeCreateWithPath(staging.url(name) as CFURL, [], &code)
         if status == errSecSuccess, let code {
-            status = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), nil)
+            // Parallel validation waits on work for other threads. Where every thread of the
+            // pool is already waiting that way, as under parallel tests on a small machine, none
+            // of that work runs, so the check validates on its own thread.
+            let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSSingleThreaded)
+            status = SecStaticCodeCheckValidity(code, flags, nil)
         }
         guard status == errSecSuccess else {
             let reason = SecCopyErrorMessageString(status, nil) as String? ?? "status \(status)"

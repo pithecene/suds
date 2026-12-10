@@ -17,27 +17,31 @@ struct PressureCard: View {
         storage.notices.count == 1 ? "1 notice" : "\(storage.notices.count) notices"
     }
 
+    /// The card's width inside its padding.
+    @State private var width: CGFloat = 0
+    /// The width that the header needs with its heading and its time.
+    @State private var widthWithTime: CGFloat = 0
+    /// The width that the header needs with its heading alone.
+    @State private var widthWithHeading: CGFloat = 0
+
     var body: some View {
+        // A narrow card shortens the heading, then moves the time to a line of its own, then
+        // leaves out the heading. It compares widths that change only with the window or the
+        // text: a view that fitted its children at each layout cost 80 ms a key at 100,000 rows.
+        let fullHeader = width == 0 || width >= widthWithTime
+        let withHeading = fullHeader || width >= widthWithHeading
         Card {
-            VStack(alignment: .leading, spacing: 6) {
-                // The level, the notices, and the buttons keep their whole labels at every
-                // width. A narrower card first shortens the heading, then leaves out the time
-                // of the measurement, then the heading.
-                ViewThatFits(in: .horizontal) {
-                    header(heading: true, time: true)
-                    header(heading: true, time: false)
-                    header(heading: false, time: false)
+            content(heading: withHeading, timeInHeader: fullHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { measured in
+                    width = measured
                 }
-                .frame(height: 24)
-                HStack(alignment: .lastTextBaseline, spacing: 8) {
-                    Text(storage.usage).font(.system(size: 24, weight: .semibold))
-                    Text("of \(storage.ceiling)").foregroundStyle(.secondary)
+                .background(alignment: .topLeading) {
+                    measures
                 }
-                Meter(share: storage.pressureShare, fill: tint, height: 8)
-                Caption(storage.pressureFacts)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(
@@ -45,10 +49,54 @@ struct PressureCard: View {
         )
     }
 
-    /// The least width of the heading, which the fitting of the header measures against.
+    /// Two headers that nobody sees, each at its ideal width, which tell the card the widths
+    /// that its header needs.
+    private var measures: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header(heading: true, time: true, live: false)
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { measured in
+                    widthWithTime = measured
+                }
+            header(heading: true, time: false, live: false)
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { measured in
+                    widthWithHeading = measured
+                }
+        }
+        .hidden()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func content(heading: Bool, timeInHeader: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // The header asks for no width of its own, so the form that the card chooses
+            // never widens the card that the choice measures.
+            header(heading: heading, time: timeInHeader)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .frame(height: 24)
+            HStack(alignment: .lastTextBaseline, spacing: 8) {
+                Text(storage.usage).font(.system(size: 24, weight: .semibold))
+                Text("of \(storage.ceiling)").foregroundStyle(.secondary)
+            }
+            Meter(share: storage.pressureShare, fill: tint, height: 8)
+            Caption(storage.pressureFacts)
+            if !timeInHeader && !storage.caption.isEmpty {
+                Caption(storage.caption)
+            }
+        }
+    }
+
+    /// The least width of the heading, which the header's measure counts.
     private static let leastHeading: CGFloat = 96
 
-    private func header(heading: Bool, time: Bool) -> some View {
+    /// The header. A header that only measures, `live` false, presents no notices.
+    private func header(heading: Bool, time: Bool, live: Bool = true) -> some View {
         HStack(spacing: 8) {
             if heading {
                 Heading("DEVELOPMENT STORAGE")
@@ -66,7 +114,7 @@ struct PressureCard: View {
                 .fixedSize()
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(noticeCount). Return shows them.")
-                .popover(isPresented: $showingNotices, arrowEdge: .bottom) {
+                .popover(isPresented: live ? $showingNotices : .constant(false), arrowEdge: .bottom) {
                     NoticeList(notices: storage.notices)
                 }
             }

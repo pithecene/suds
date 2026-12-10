@@ -55,7 +55,7 @@ struct HistoryPage: View {
         } else {
             ScrollViewReader { proxy in
                 List {
-                    ForEach(Array(state.journalRows.enumerated()), id: \.offset) { position, row in
+                    ForEach(state.journalRows, id: \.id) { row in
                         let picked = journal.selected == row.id
                         RunRow(row: row, selected: picked)
                             .listRowInsets(EdgeInsets())
@@ -69,7 +69,7 @@ struct HistoryPage: View {
                             .accessibilityAction {
                                 state.historyPick(row.id)
                             }
-                            .id(position)
+                            .id(row.id)
                     }
                 }
                 .listStyle(.plain)
@@ -79,7 +79,10 @@ struct HistoryPage: View {
                 )
                 .onChange(of: state.revealRequests) {
                     if case .history(let row) = state.reveal {
-                        proxy.scrollTo(Int(row))
+                        // The model reveals a row by its position, and the list names each row by its id.
+                        if Int(row) < state.journalRows.count {
+                            proxy.scrollTo(state.journalRows[Int(row)].id)
+                        }
                     }
                 }
             }

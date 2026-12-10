@@ -238,13 +238,14 @@ struct OutlineRow: View {
     private var spoken: String {
         let kind = item.project ? "Project" : "Checkout"
         let standing = item.state.isEmpty ? "" : ", \(item.state)"
-        return "\(kind) \(item.name), \(item.caption), \(item.total), \(item.build)\(standing)"
+        let modified = item.modified.isEmpty ? "" : ", last change \(item.modified)"
+        return "\(kind) \(item.name), \(item.caption), \(item.total), \(item.build)\(standing)\(modified)"
     }
 
     var body: some View {
-        // A row that cannot hold every column keeps its name readable and leaves out the
-        // least needed column first: the last change, then the state, then the bar. The
-        // spoken label still states each of them.
+        // A narrow row leaves out the last change, then the state, then the bar, which the
+        // spoken label still states. Every row fits against the same least name, so all the
+        // rows at one width show the same columns.
         ViewThatFits(in: .horizontal) {
             line(modified: true, state: true, bar: true)
             line(modified: false, state: true, bar: true)

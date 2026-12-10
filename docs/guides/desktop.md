@@ -355,8 +355,9 @@ command line.
   It selects a row or answers a key in under a second. A filter that
   leaves a hundred rows draws in under half a second. A new order takes
   up to three seconds, and so does a filter cleared to show every row.
-  The model arranges the rows again in about 1.2 seconds, and Swift lays
-  them out in the rest.
+  Of that time, about 1.2 seconds pass before the new rows reach Swift:
+  the model arranges them, and the bridge copies them. The window's
+  update of its table and its drawing take the rest.
 - The registry's records have no view yet. The window shows a store trim
   in the history and starts none.
 - The history reverses no move. An undo still needs the command line.

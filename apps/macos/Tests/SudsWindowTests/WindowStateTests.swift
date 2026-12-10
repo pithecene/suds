@@ -158,6 +158,40 @@ private final class Recorder: NSObject, NSWindowDelegate {
         #expect(table.numberOfRows == 0)
     }
 
+    @Test func theOutlinesTableReportsTheModelsSelection() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 {
+            root.deleteLastPathComponent()
+        }
+        let reading = root.appendingPathComponent("docs/assets/reading.json").path
+        let restore = override("SUDS_SHOW_READING", with: reading)
+        defer { restore() }
+
+        let state = WindowState()
+        state.open()
+        try #require(state.outline.rows.count > 1)
+        let hosting = NSHostingView(rootView: WindowView().environment(state))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1280, height: 820)
+        hosting.layoutSubtreeIfNeeded()
+        let table = try #require(Self.table(in: hosting))
+        #expect(table.selectedRow == -1)
+
+        // An assistive application reads the selected row from the table, so the table holds
+        // the model's selection after each move and lets it go after a clear.
+        state.move(to: 1)
+        hosting.layoutSubtreeIfNeeded()
+        #expect(state.selection.row == 1)
+        #expect(table.selectedRow == 1)
+        #expect(table.accessibilitySelectedRows()?.count == 1)
+        state.move(to: 0)
+        hosting.layoutSubtreeIfNeeded()
+        #expect(table.selectedRow == 0)
+        state.clear()
+        hosting.layoutSubtreeIfNeeded()
+        #expect(state.selection.row == nil)
+        #expect(table.selectedRow == -1)
+    }
+
     /// The first table beneath `view`.
     private static func table(in view: NSView) -> NSTableView? {
         if let table = view as? NSTableView {

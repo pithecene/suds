@@ -205,7 +205,7 @@ private struct PlanList: View {
     private var rows: some View {
         ScrollViewReader { proxy in
             List {
-                ForEach(Array(state.planRows.enumerated()), id: \.offset) { position, row in
+                ForEach(state.planRows, id: \.id) { row in
                     let picked = plan.selected == row.id
                     PlanRow(row: row, selected: picked) {
                         state.planToggle(row.id)
@@ -218,7 +218,7 @@ private struct PlanList: View {
                         state.planPick(row.id)
                     }
                     .accessibilityAddTraits(picked ? .isSelected : [])
-                    .id(position)
+                    .id(row.id)
                 }
             }
             .listStyle(.plain)
@@ -228,7 +228,10 @@ private struct PlanList: View {
             )
             .onChange(of: state.revealRequests) {
                 if case .plan(let row) = state.reveal {
-                    proxy.scrollTo(Int(row))
+                    // The model reveals a row by its position, and the list names each row by its id.
+                    if Int(row) < state.planRows.count {
+                        proxy.scrollTo(state.planRows[Int(row)].id)
+                    }
                 }
             }
         }

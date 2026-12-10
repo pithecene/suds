@@ -52,6 +52,13 @@ struct OutlineTable: NSViewRepresentable {
         return scroll
     }
 
+    /// The table takes the size that its card proposes. A view that fits the window's other
+    /// cards asks each view for its ideal size, and AppKit would answer that question for a
+    /// table by laying out every row.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
         coordinator.activate = activate
@@ -62,21 +69,39 @@ struct OutlineTable: NSViewRepresentable {
             coordinator.rows = rows
             coordinator.selected = selected
             table.reloadData()
-        } else if coordinator.selected != selected {
-            var changed = IndexSet()
-            for row in [coordinator.selected, selected] {
-                if let row, Int(row) < rows.count {
-                    changed.insert(Int(row))
+            mirror(selected, in: table)
+        } else {
+            // The equal rows replace the held ones, so that the next comparison meets one
+            // buffer and returns without reading each row.
+            coordinator.rows = rows
+            if coordinator.selected != selected {
+                var changed = IndexSet()
+                for row in [coordinator.selected, selected] {
+                    if let row, Int(row) < rows.count {
+                        changed.insert(Int(row))
+                    }
                 }
+                coordinator.selected = selected
+                table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
+                mirror(selected, in: table)
             }
-            coordinator.selected = selected
-            table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
         }
         if coordinator.revealRequests != revealRequests {
             coordinator.revealRequests = revealRequests
             if let reveal, reveal < rows.count {
                 table.scrollRowToVisible(reveal)
             }
+        }
+    }
+
+    /// Copies the model's selection into the table, so that an assistive application reads the
+    /// selected row from the table itself. The table draws no highlight of its own, and it refuses
+    /// a person's selection, so the model stays the selection's one authority.
+    private func mirror(_ selected: Int32?, in table: NSTableView) {
+        if let selected, Int(selected) < table.numberOfRows {
+            table.selectRowIndexes(IndexSet(integer: Int(selected)), byExtendingSelection: false)
+        } else {
+            table.deselectAll(nil)
         }
     }
 

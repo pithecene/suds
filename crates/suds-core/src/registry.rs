@@ -462,7 +462,7 @@ impl std::str::FromStr for ExpectedEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Expected<'a> {
     pub entry: ExpectedEntry,
-    pub gitdir: Option<&'a str>,
+    pub gitdir: Option<&'a [u8]>,
 }
 
 /// Appends a release of the build state beneath `checkout` alone. The claim
@@ -550,12 +550,13 @@ fn refuse_another_revision(
 fn checked_gitfile(
     git: &Path,
     expected: &ExpectedEntry,
-    pointer: &str,
+    pointer: &[u8],
 ) -> Result<EntryRevision, String> {
     let unreadable = |err: io::Error| format!("could not read {}: {err}", git.display());
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        // A FIFO in the checkout's place must not hold the release open.
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
         .open(git)
         .map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
@@ -583,10 +584,11 @@ fn checked_gitfile(
         ));
     }
     match gitfile_pointer(&content) {
-        Some(held) if held == pointer.as_bytes() => Ok(before),
+        Some(held) if held == pointer => Ok(before),
         Some(_) => Err(format!(
-            "{} names another worktree than the expected {pointer}, so the checkout changed after its check",
-            git.display()
+            "{} names another worktree than the expected {}, so the checkout changed after its check",
+            git.display(),
+            String::from_utf8_lossy(pointer)
         )),
         None => Err(format!(
             "{} is not one line that starts with `gitdir: `",
@@ -1252,7 +1254,7 @@ mod tests {
             },
         ];
         for variant in variants {
-            for gitdir in [None, Some("/elsewhere")] {
+            for gitdir in [None, Some("/elsewhere".as_bytes())] {
                 let expected = Expected {
                     entry: variant,
                     gitdir,
@@ -1284,9 +1286,9 @@ mod tests {
         let (checkout, revision) = linked(&dir);
         let checked = revision.unwrap();
         let git = checkout.join(".git");
-        let expected = |gitdir| Expected {
+        let expected = |gitdir: &'static str| Expected {
             entry: expected_of(&checked),
-            gitdir: Some(gitdir),
+            gitdir: Some(gitdir.as_bytes()),
         };
         // A same-length rewrite keeps all five fields once the test sets
         // its time back, so only the pointer can tell the two worktrees apart.
@@ -1329,7 +1331,7 @@ mod tests {
         fs::create_dir_all(checkout.join(".git")).unwrap();
         let expected = Expected {
             entry: expected_of(&revision_at(&checkout.join(".git"))),
-            gitdir: Some("/elsewhere"),
+            gitdir: Some("/elsewhere".as_bytes()),
         };
         let refused =
             append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
@@ -1374,13 +1376,41 @@ mod tests {
         let git = checkout.join(".git");
         let long = "a".repeat(crate::development::POINTER_LIMIT as usize);
         fs::write(&git, format!("gitdir: /{long}\n")).unwrap();
+        let pointer = format!("/{long}");
         let expected = Expected {
             entry: expected_of(&revision_at(&git)),
-            gitdir: Some(&format!("/{long}")),
+            gitdir: Some(pointer.as_bytes()),
         };
         let refused =
             append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
         assert!(refused.unwrap_err().contains("is longer than"));
+        assert!(read(&path).unwrap().is_empty());
+    }
+
+    // The Linux checks alone run this test: rustix offers `mknodat` there
+    // only, and the workspace writes no unsafe call to `mkfifo`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_in_place_of_the_gitfile_is_refused_without_waiting() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        let git = checkout.join(".git");
+        fs::remove_file(&git).unwrap();
+        mknodat(CWD, &git, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        let expected = Expected {
+            entry: expected_of(&revision.unwrap()),
+            gitdir: Some("/elsewhere".as_bytes()),
+        };
+        let refused =
+            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("is not a linked worktree's file")
+        );
         assert!(read(&path).unwrap().is_empty());
     }
 

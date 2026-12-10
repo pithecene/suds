@@ -3,6 +3,7 @@
 
 use std::env;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 
 use suds_core::arena::{self, Arena};
@@ -99,7 +100,7 @@ fn hold(args: &HoldArgs, event: Event) -> Result<ExitCode, String> {
                 attempt,
                 args.expect_entry.map(|entry| registry::Expected {
                     entry,
-                    gitdir: args.expect_gitdir.as_deref(),
+                    gitdir: args.expect_gitdir.as_deref().map(OsStrExt::as_bytes),
                 }),
                 now,
             )?,

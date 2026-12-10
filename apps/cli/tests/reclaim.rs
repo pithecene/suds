@@ -284,6 +284,50 @@ fn a_release_of_a_linked_worktree_binds_only_the_expected_pointer() {
 }
 
 #[test]
+fn a_pointer_may_lead_with_a_hyphen_or_hold_any_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.join("workspace")).unwrap();
+    let git = fixture.root.join("workspace/.git");
+    let pointers: [&[u8]; 2] = [b"-repo/.git/worktrees/w", b"/main/\xff/.git/worktrees/w"];
+    for pointer in pointers {
+        let mut content = b"gitdir: ".to_vec();
+        content.extend_from_slice(pointer);
+        content.push(b'\n');
+        fs::write(&git, &content).unwrap();
+        let meta = fs::symlink_metadata(&git).unwrap();
+        let entry = format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        );
+        let released = Command::new(env!("CARGO_BIN_EXE_suds"))
+            .args(["release", "--build-state", "--expect-entry", &entry])
+            .arg("--expect-gitdir")
+            .arg(OsStr::from_bytes(pointer))
+            .args(["--checkout", "workspace", "--client", "session"])
+            .current_dir(&fixture.root)
+            .env("HOME", fixture.root.join("home"))
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            released.status.success(),
+            "{}: {}",
+            String::from_utf8_lossy(pointer),
+            text(&released.stderr)
+        );
+    }
+}
+
+#[test]
 fn prints_the_claim_on_each_candidate() {
     let fixture = Fixture::new();
     fixture.project("named");

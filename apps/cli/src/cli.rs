@@ -136,8 +136,13 @@ pub struct HoldArgs {
     /// With `--expect-entry`, the bytes after `gitdir: ` that the client read
     /// from the open `.git` file. Suds refuses the release when the file holds
     /// another pointer.
-    #[arg(long, value_name = "POINTER", requires = "expect_entry")]
-    pub expect_gitdir: Option<String>,
+    #[arg(
+        long,
+        value_name = "POINTER",
+        requires = "expect_entry",
+        allow_hyphen_values = true
+    )]
+    pub expect_gitdir: Option<OsString>,
 }
 
 #[derive(Debug, Args)]

@@ -2,6 +2,7 @@
 // Trash. The installer acts on a bundle of Suds alone, and it changes no setting, journal,
 // registry, reading, or schedule.
 
+import Darwin
 import Foundation
 import Security
 
@@ -11,6 +12,147 @@ public struct Refusal: Error, CustomStringConvertible {
 
     init(_ description: String) {
         self.description = description
+    }
+}
+
+/// A file's device and inode, which a rename keeps.
+struct Identity: Equatable {
+    let device: Int32
+    let inode: UInt64
+}
+
+/// What a bundle's Info.plist states, with the identity of the bundle that holds that plist.
+struct Facts {
+    let bundle: Identity
+    let identifier: String
+    let version: String
+    let executable: String
+}
+
+/// The reason of the last failed system call.
+func lastReason() -> String {
+    String(cString: strerror(errno))
+}
+
+/// An open directory. Each step of a run names its entries through the descriptor, so a
+/// rename of the directory, or a new link in its path, moves no step elsewhere.
+final class Directory {
+    let descriptor: Int32
+    /// The directory's path when the installer opened it, which every message names.
+    let path: String
+
+    /// Opens a directory by the path that a person named. The system resolves each link and
+    /// each `..` of that path in order, and `path` states the directory that it reached.
+    init(opening named: String) throws {
+        let opened = open(named, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard opened >= 0 else {
+            throw Refusal("cannot open the directory \(named): \(lastReason())")
+        }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(opened, F_GETPATH, &buffer) != -1 else {
+            let reason = lastReason()
+            close(opened)
+            throw Refusal("cannot read the path of \(named): \(reason)")
+        }
+        descriptor = opened
+        path = String(cString: buffer)
+    }
+
+    /// Creates and opens a directory of this run inside `parent`, following no link.
+    init(creating name: String, in parent: Directory) throws {
+        guard mkdirat(parent.descriptor, name, 0o700) == 0 else {
+            throw Refusal("cannot create \(parent.path)/\(name): \(lastReason())")
+        }
+        let opened = openat(parent.descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard opened >= 0 else {
+            throw Refusal("cannot open \(parent.path)/\(name): \(lastReason())")
+        }
+        descriptor = opened
+        path = "\(parent.path)/\(name)"
+    }
+
+    deinit {
+        close(descriptor)
+    }
+
+    func url(_ name: String) -> URL {
+        URL(fileURLWithPath: "\(path)/\(name)")
+    }
+
+    /// The entry's identity, or nothing for a name that holds nothing. A link refuses, because
+    /// the installer follows none.
+    func identity(of name: String) throws -> Identity? {
+        var status = stat()
+        guard fstatat(descriptor, name, &status, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT {
+                return nil
+            }
+            throw Refusal("cannot read \(path)/\(name): \(lastReason())")
+        }
+        if status.st_mode & S_IFMT == S_IFLNK {
+            throw Refusal("\(path)/\(name) is a symbolic link, and the installer follows none")
+        }
+        return Identity(device: status.st_dev, inode: status.st_ino)
+    }
+
+    /// The facts of the bundle `name`, read through its own `Contents` and `Info.plist` with no
+    /// link followed, so another bundle's metadata never speaks for this one.
+    func facts(of name: String) throws -> Facts {
+        let shown = "\(path)/\(name)/Contents/Info.plist"
+        let bundle = openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard bundle >= 0 else {
+            throw Refusal("cannot read \(shown): \(lastReason())")
+        }
+        defer {
+            close(bundle)
+        }
+        var status = stat()
+        guard fstat(bundle, &status) == 0 else {
+            throw Refusal("cannot read \(path)/\(name): \(lastReason())")
+        }
+        let contents = openat(bundle, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard contents >= 0 else {
+            throw Refusal("cannot read \(shown): \(lastReason())")
+        }
+        defer {
+            close(contents)
+        }
+        let plist = openat(contents, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard plist >= 0 else {
+            throw Refusal("cannot read \(shown): \(lastReason())")
+        }
+        let dictionary: [String: Any]
+        do {
+            let data = try FileHandle(fileDescriptor: plist, closeOnDealloc: true).readToEnd() ?? Data()
+            let object = try PropertyListSerialization.propertyList(from: data, format: nil)
+            guard let read = object as? [String: Any] else {
+                throw Refusal("\(shown) holds no dictionary")
+            }
+            dictionary = read
+        } catch let refusal as Refusal {
+            throw refusal
+        } catch {
+            throw Refusal("cannot read \(shown): \(error.localizedDescription)")
+        }
+        return Facts(
+            bundle: Identity(device: status.st_dev, inode: status.st_ino),
+            identifier: dictionary["CFBundleIdentifier"] as? String ?? "",
+            version: dictionary["CFBundleShortVersionString"] as? String ?? "",
+            executable: dictionary["CFBundleExecutable"] as? String ?? "")
+    }
+
+    /// Removes the entry `name` when it is an empty directory, and reports what stays.
+    func removeIfEmpty(_ name: String) {
+        if unlinkat(descriptor, name, AT_REMOVEDIR) != 0 {
+            FileHandle.standardError.write(Data("install: \(path)/\(name) stays: \(lastReason())\n".utf8))
+        }
+    }
+}
+
+/// Moves one entry to another in a single step of the file system.
+func rename(_ name: String, in from: Directory, to other: String, in to: Directory, flags: UInt32) throws {
+    if renameatx_np(from.descriptor, name, to.descriptor, other, flags) != 0 {
+        throw Refusal("cannot move \(from.path)/\(name) to \(to.path)/\(other): \(lastReason())")
     }
 }
 
@@ -30,237 +172,192 @@ public struct Installer {
         try FileManager.default.trashItem(at: item, resultingItemURL: nil)
     }
 
-    /// Copies `source` into `directory`. An installed Suds stays unless `replacing` holds, and
-    /// then it goes to the Trash. The copy completes and passes its checks under a private
-    /// name first, so a failed copy leaves the installed app whole.
-    public func install(_ source: URL, into directory: URL, replacing: Bool) throws -> String {
-        guard try Self.identity(of: source) != nil else {
-            throw Refusal("\(source.path) holds no app. Name the app to install.")
+    /// Copies the app at `source` into the directory that `directory` names. An installed Suds
+    /// stays unless `replacing` holds, and then it goes to the Trash. The copy completes and
+    /// passes its checks under a private name first, so a failed copy changes no installed app.
+    public func install(_ source: String, into directory: String, replacing: Bool) throws -> String {
+        guard !source.isEmpty, !directory.isEmpty else {
+            throw Refusal("name the directory, and the app if one is given, by a path that is not empty")
         }
-        let new = try Self.facts(of: source)
-        guard new.identifier == Self.identifier else {
-            throw Refusal("\(source.path) is not Suds. Name the app to install.")
+        let sourceName = (source as NSString).lastPathComponent
+        let sourceParent = try Directory(opening: Self.parent(of: source))
+        guard let sourceIdentity = try sourceParent.identity(of: sourceName) else {
+            throw Refusal("\(sourceParent.path)/\(sourceName) holds no app. Name the app to install.")
         }
-        let place = Self.resolved(directory)
-        let target = place.appendingPathComponent(Self.bundleName)
-        let existing = try Self.identity(of: target)
+        let new = try sourceParent.facts(of: sourceName)
+        guard new.bundle == sourceIdentity, new.identifier == Self.identifier else {
+            throw Refusal("\(sourceParent.path)/\(sourceName) is not Suds. Name the app to install.")
+        }
+
+        let place = try Self.openOrCreate(directory)
+        let target = "\(place.path)/\(Self.bundleName)"
+        let existing = try place.identity(of: Self.bundleName)
         var old: Facts?
-        if existing != nil {
-            let facts = try Self.facts(of: target)
-            guard facts.identifier == Self.identifier else {
-                throw Refusal("\(target.path) is not Suds, and the installer leaves it")
+        if let existing {
+            let facts = try place.facts(of: Self.bundleName)
+            guard facts.bundle == existing, facts.identifier == Self.identifier else {
+                throw Refusal("\(target) is not Suds, and the installer leaves it")
             }
             guard replacing else {
                 throw Refusal(
-                    "\(target.path) holds Suds \(facts.version). Pass --replace to move it to the Trash and install \(new.version)."
+                    "\(target) holds Suds \(facts.version). Pass --replace to move it to the Trash and install \(new.version)."
                 )
             }
             old = facts
         }
 
-        let staging = try Self.makeStaging(in: place, purpose: "install")
-        let staged = staging.appendingPathComponent(Self.bundleName)
-        // Until the swap, the staged path holds this run's copy alone, which the cleanup
-        // may delete. After the swap it holds the replaced app, which only the Trash takes.
-        var holdsReplaced = false
+        let stagingName = ".Suds-install-\(UUID().uuidString)"
+        let staging = try Directory(creating: stagingName, in: place)
+        // The cleanup deletes the staged entry only while it is this run's own copy, so no
+        // other app that a failure leaves there is ever lost.
+        var ownCopy: Identity?
         defer {
-            Self.cleanUp(staging, deletingCopy: !holdsReplaced)
+            Self.cleanUp(staging, ownCopy: ownCopy)
+            place.removeIfEmpty(stagingName)
         }
         do {
-            try FileManager.default.copyItem(at: source, to: staged)
+            try FileManager.default.copyItem(
+                at: sourceParent.url(sourceName), to: staging.url(Self.bundleName))
         } catch {
-            throw Refusal("cannot copy \(source.path) into \(place.path): \(error.localizedDescription)")
+            throw Refusal("cannot copy \(sourceParent.path)/\(sourceName) into \(staging.path): \(error.localizedDescription)")
         }
-        try Self.check(staged)
+        guard let copied = try staging.identity(of: Self.bundleName) else {
+            throw Refusal("the copy did not reach \(staging.path)")
+        }
+        ownCopy = copied
+        try Self.check(Self.bundleName, in: staging, expecting: copied)
 
         guard let existing, let old else {
-            try Self.rename(staged, to: target, flags: UInt32(RENAME_EXCL))
-            return "installed Suds \(new.version) at \(target.path)"
+            try rename(Self.bundleName, in: staging, to: Self.bundleName, in: place, flags: UInt32(RENAME_EXCL))
+            return "installed Suds \(new.version) at \(target)"
         }
-        try Self.rename(staged, to: target, flags: UInt32(RENAME_SWAP))
-        holdsReplaced = true
-        if try Self.identity(of: staged) != existing {
-            try Self.rename(staged, to: target, flags: UInt32(RENAME_SWAP))
-            holdsReplaced = false
-            throw Refusal("\(target.path) changed while the installer copied, and it stays")
+        try rename(Self.bundleName, in: staging, to: Self.bundleName, in: place, flags: UInt32(RENAME_SWAP))
+        let displaced = try? staging.identity(of: Self.bundleName)
+        guard displaced == existing else {
+            try Self.restore(after: place, staging: staging, ownCopy: copied)
+            throw Refusal("\(target) changed while the installer copied, and it stays")
         }
         do {
-            try trash(staged)
+            try trash(staging.url(Self.bundleName))
         } catch {
             throw Refusal(
-                "installed Suds \(new.version) at \(target.path), and Suds \(old.version) stays at \(staged.path): the Trash refused it: \(error.localizedDescription)"
+                "installed Suds \(new.version) at \(target), and Suds \(old.version) stays at \(staging.path)/\(Self.bundleName): the Trash refused it: \(error.localizedDescription)"
             )
         }
-        holdsReplaced = false
-        return "installed Suds \(new.version) at \(target.path), and Suds \(old.version) went to the Trash"
+        return "installed Suds \(new.version) at \(target), and Suds \(old.version) went to the Trash"
     }
 
-    /// Moves the Suds in `directory` to the Trash.
-    public func remove(from directory: URL) throws -> String {
-        let place = Self.resolved(directory)
-        let target = place.appendingPathComponent(Self.bundleName)
-        guard let found = try Self.identity(of: target) else {
+    /// Moves the Suds in the directory that `directory` names to the Trash.
+    public func remove(from directory: String) throws -> String {
+        guard !directory.isEmpty else {
+            throw Refusal("name the directory by a path that is not empty")
+        }
+        let place = try Directory(opening: directory)
+        let target = "\(place.path)/\(Self.bundleName)"
+        guard let found = try place.identity(of: Self.bundleName) else {
             throw Refusal("\(place.path) holds no \(Self.bundleName)")
         }
-        let facts = try Self.facts(of: target)
-        guard facts.identifier == Self.identifier else {
-            throw Refusal("\(target.path) is not Suds, and the installer leaves it")
+        let facts = try place.facts(of: Self.bundleName)
+        guard facts.bundle == found, facts.identifier == Self.identifier else {
+            throw Refusal("\(target) is not Suds, and the installer leaves it")
         }
-        let staging = try Self.makeStaging(in: place, purpose: "remove")
-        let held = staging.appendingPathComponent(Self.bundleName)
+        let stagingName = ".Suds-remove-\(UUID().uuidString)"
+        let staging = try Directory(creating: stagingName, in: place)
         defer {
-            Self.cleanUp(staging, deletingCopy: false)
+            place.removeIfEmpty(stagingName)
         }
         // The app leaves its place in one step, so the installer trashes the bundle that it
         // checked and no other.
-        try Self.rename(target, to: held, flags: UInt32(RENAME_EXCL))
-        if try Self.identity(of: held) != found {
-            try Self.rename(held, to: target, flags: UInt32(RENAME_EXCL))
-            throw Refusal("\(target.path) changed while the installer read it, and it stays")
+        try rename(Self.bundleName, in: place, to: Self.bundleName, in: staging, flags: UInt32(RENAME_EXCL))
+        let held = try? staging.identity(of: Self.bundleName)
+        guard held == found else {
+            try Self.putBack(staging: staging, place: place)
+            throw Refusal("\(target) changed while the installer read it, and it stays")
         }
         do {
-            try trash(held)
+            try trash(staging.url(Self.bundleName))
         } catch {
-            try Self.rename(held, to: target, flags: UInt32(RENAME_EXCL))
-            throw Refusal("the Trash refused \(target.path), which stays: \(error.localizedDescription)")
+            try Self.putBack(staging: staging, place: place)
+            throw Refusal("the Trash refused \(target), which stays: \(error.localizedDescription)")
         }
-        return "moved Suds \(facts.version) from \(target.path) to the Trash"
+        return "moved Suds \(facts.version) from \(target) to the Trash"
     }
 
-    struct Facts {
-        let identifier: String
-        let version: String
-        let executable: String
+    /// The path that holds the last entry of `path`, which the system then resolves.
+    static func parent(of path: String) -> String {
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "." : parent
     }
 
-    /// The facts that a bundle's Info.plist states. A plist that cannot be read refuses with
-    /// its reason, so an unreadable bundle never passes for another application.
-    static func facts(of app: URL) throws -> Facts {
-        let plist = app.appendingPathComponent("Contents/Info.plist")
-        let dictionary: [String: Any]
-        do {
-            let data = try Data(contentsOf: plist)
-            let object = try PropertyListSerialization.propertyList(from: data, format: nil)
-            guard let read = object as? [String: Any] else {
-                throw Refusal("\(plist.path) holds no dictionary")
+    /// Opens the named directory, and creates it first when nothing holds its path.
+    static func openOrCreate(_ directory: String) throws -> Directory {
+        var status = stat()
+        if stat(directory, &status) != 0 && errno == ENOENT {
+            do {
+                try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+            } catch {
+                throw Refusal("cannot create \(directory): \(error.localizedDescription)")
             }
-            dictionary = read
-        } catch let refusal as Refusal {
-            throw refusal
-        } catch {
-            throw Refusal("cannot read \(plist.path): \(error.localizedDescription)")
         }
-        return Facts(
-            identifier: dictionary["CFBundleIdentifier"] as? String ?? "",
-            version: dictionary["CFBundleShortVersionString"] as? String ?? "",
-            executable: dictionary["CFBundleExecutable"] as? String ?? "")
-    }
-
-    /// The file's device and inode, or nothing for a path that holds nothing. The installer
-    /// follows no symbolic link, so a link refuses.
-    struct Identity: Equatable {
-        let device: Int
-        let inode: Int
-    }
-
-    static func identity(of path: URL) throws -> Identity? {
-        let attributes: [FileAttributeKey: Any]
-        do {
-            attributes = try FileManager.default.attributesOfItem(atPath: path.path)
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
-        } catch {
-            throw Refusal("cannot read \(path.path): \(error.localizedDescription)")
-        }
-        if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
-            throw Refusal("\(path.path) is a symbolic link, and the installer follows none")
-        }
-        guard let device = attributes[.systemNumber] as? Int,
-            let inode = attributes[.systemFileNumber] as? Int
-        else {
-            throw Refusal("\(path.path) states no device and inode")
-        }
-        return Identity(device: device, inode: inode)
-    }
-
-    /// The directory with each symbolic link of its path resolved, which every message names.
-    /// The system resolves the part that exists, and the installer creates the rest. Foundation's
-    /// own resolution would name `/tmp` for `/private/tmp`, which is the link itself.
-    static func resolved(_ directory: URL) -> URL {
-        var existing = directory.standardizedFileURL
-        var missing: [String] = []
-        while !FileManager.default.fileExists(atPath: existing.path) && existing.path != "/" {
-            missing.insert(existing.lastPathComponent, at: 0)
-            existing.deleteLastPathComponent()
-        }
-        guard let real = realpath(existing.path, nil) else {
-            return directory.standardizedFileURL
-        }
-        defer {
-            free(real)
-        }
-        var resolved = URL(fileURLWithPath: String(cString: real))
-        for component in missing {
-            resolved.appendPathComponent(component)
-        }
-        return resolved
+        return try Directory(opening: directory)
     }
 
     /// A staged copy is whole: Suds's identifier, an executable at the name that the plist
-    /// states, and a seal that covers the bundle.
-    static func check(_ app: URL) throws {
-        let facts = try facts(of: app)
-        guard facts.identifier == identifier else {
-            throw Refusal("the copy at \(app.path) is not Suds")
+    /// states, and a seal that covers the bundle. The copy is still the one that this run made.
+    static func check(_ name: String, in staging: Directory, expecting copy: Identity) throws {
+        let shown = "\(staging.path)/\(name)"
+        let facts = try staging.facts(of: name)
+        guard facts.bundle == copy, facts.identifier == identifier else {
+            throw Refusal("the copy at \(shown) is not Suds")
         }
-        let executable = app.appendingPathComponent("Contents/MacOS").appendingPathComponent(facts.executable)
+        let executable = staging.url(name).appendingPathComponent("Contents/MacOS").appendingPathComponent(facts.executable)
         guard !facts.executable.isEmpty, FileManager.default.isExecutableFile(atPath: executable.path) else {
-            throw Refusal("the copy at \(app.path) holds no executable at Contents/MacOS/\(facts.executable)")
+            throw Refusal("the copy at \(shown) holds no executable at Contents/MacOS/\(facts.executable)")
         }
         var code: SecStaticCode?
-        var status = SecStaticCodeCreateWithPath(app as CFURL, [], &code)
+        var status = SecStaticCodeCreateWithPath(staging.url(name) as CFURL, [], &code)
         if status == errSecSuccess, let code {
             status = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), nil)
         }
         guard status == errSecSuccess else {
             let reason = SecCopyErrorMessageString(status, nil) as String? ?? "status \(status)"
-            throw Refusal("the copy at \(app.path) has no valid seal: \(reason)")
+            throw Refusal("the copy at \(shown) has no valid seal: \(reason)")
+        }
+        guard try staging.identity(of: name) == copy else {
+            throw Refusal("the copy at \(shown) changed while the installer checked it")
         }
     }
 
-    /// A directory of this run alone, beside the target, so each rename stays on one volume.
-    static func makeStaging(in place: URL, purpose: String) throws -> URL {
-        let staging = place.appendingPathComponent(".Suds-\(purpose)-\(UUID().uuidString)")
+    /// Swaps back after a replacement that met an unexpected item, but only while the target
+    /// still holds this run's copy. Otherwise both items stay where they are, and the refusal
+    /// names them.
+    static func restore(after place: Directory, staging: Directory, ownCopy: Identity) throws {
+        guard (try? place.identity(of: bundleName)) == ownCopy else {
+            throw Refusal(
+                "\(place.path)/\(bundleName) changed while the installer replaced it. Both items stay: the one in \(staging.path) is not this run's copy."
+            )
+        }
+        try rename(bundleName, in: staging, to: bundleName, in: place, flags: UInt32(RENAME_SWAP))
+    }
+
+    /// Returns a removed app to its place, or names where it stays.
+    static func putBack(staging: Directory, place: Directory) throws {
         do {
-            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            try rename(bundleName, in: staging, to: bundleName, in: place, flags: UInt32(RENAME_EXCL))
         } catch {
-            throw Refusal("cannot prepare \(staging.path): \(error.localizedDescription)")
+            throw Refusal("\(staging.path)/\(bundleName) stays where the installer moved it: \(error)")
         }
-        return staging
     }
 
-    /// Removes this run's directory. It deletes the staged path only while that path holds
-    /// this run's copy, and it reports what it cannot remove.
-    static func cleanUp(_ staging: URL, deletingCopy: Bool) {
-        let staged = staging.appendingPathComponent(bundleName)
+    /// Deletes the staged entry when it is this run's own copy, and reports what it cannot.
+    static func cleanUp(_ staging: Directory, ownCopy: Identity?) {
+        guard let ownCopy, (try? staging.identity(of: bundleName)) == ownCopy else {
+            return
+        }
         do {
-            if deletingCopy, try identity(of: staged) != nil {
-                try FileManager.default.removeItem(at: staged)
-            }
+            try FileManager.default.removeItem(at: staging.url(bundleName))
         } catch {
-            FileHandle.standardError.write(Data("install: cannot remove \(staged.path): \(error)\n".utf8))
-        }
-        if rmdir(staging.path) != 0 {
-            let reason = String(cString: strerror(errno))
-            FileHandle.standardError.write(Data("install: \(staging.path) stays: \(reason)\n".utf8))
-        }
-    }
-
-    static func rename(_ from: URL, to: URL, flags: UInt32) throws {
-        if renamex_np(from.path, to.path, flags) != 0 {
-            let reason = String(cString: strerror(errno))
-            throw Refusal("cannot move \(from.path) to \(to.path): \(reason)")
+            FileHandle.standardError.write(Data("install: cannot remove \(staging.path)/\(bundleName): \(error)\n".utf8))
         }
     }
 }

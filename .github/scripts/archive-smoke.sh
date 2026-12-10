@@ -101,14 +101,16 @@ if [ "$part" = app ]; then
     done
     # The command and the window state the commit that the caller names, which the archive cannot vouch for itself.
     commit="$(env -i HOME="$home" PATH=/usr/bin:/bin "$unpacked/bin/suds" --version | sed -n 's/^Commit \([^,]*\).*/\1/p')"
+    # The build states 12 characters of its commit, and a shorter text could match by chance.
     case "$expected" in
-    "$commit"?*) ;;
-    *)
-        echo "archive-smoke.sh: the archive's program states the commit '$commit', and the release names $expected" >&2
-        exit 1
-        ;;
+    "$commit"*) ;;
+    *) commit="" ;;
     esac
-    if [ -z "$commit" ] || ! grep -q -a -F "$commit" "$app/Contents/MacOS/Suds"; then
+    if [ "${#commit}" -lt 12 ]; then
+        echo "archive-smoke.sh: the archive's program states no commit of 12 or more characters that begins $expected" >&2
+        exit 1
+    fi
+    if ! grep -q -a -F "$commit" "$app/Contents/MacOS/Suds"; then
         echo "archive-smoke.sh: Suds.app does not state the commit '$commit'" >&2
         exit 1
     fi

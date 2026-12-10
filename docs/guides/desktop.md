@@ -160,8 +160,10 @@ name first: the copy must hold its executable and a valid seal before it
 takes the app's place. One rename then publishes it, and that rename
 replaces only the bundle that the installer checked. The installer acts
 only on a bundle with the identifier `sh.pithecene.suds`, and it follows
-no symbolic link at the app's own path. It resolves each link in the
-directory's path once and names the resolved path in its output. No
+no symbolic link inside the directory, the bundle's `Info.plist` included.
+The system resolves the directory's path once, when the installer opens
+it, and every later step acts in the directory that it opened, whose
+path the output names. No
 setting, journal, registry, reading, or schedule changes, so the data in
 `~/Library/Application Support/Suds` stays. From a checkout, `task
 macos:bundle` assembles the app in `target/suds-macos/app`, and a second

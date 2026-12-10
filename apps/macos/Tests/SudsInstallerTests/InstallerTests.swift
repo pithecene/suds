@@ -10,12 +10,12 @@ import Testing
 final class Place {
     let root: URL
     let trashed: URL
-    let directory: URL
+    let directory: String
 
     init() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("suds install \(UUID().uuidString)")
         trashed = root.appendingPathComponent("Trash")
-        directory = root.appendingPathComponent("Apps with spaces")
+        directory = root.appendingPathComponent("Apps with spaces").path
         try FileManager.default.createDirectory(at: trashed, withIntermediateDirectories: true)
     }
 
@@ -31,33 +31,46 @@ final class Place {
         }
     }
 
-    var target: URL { directory.appendingPathComponent("Suds.app") }
+    var target: String { "\(directory)/Suds.app" }
+
+    func version(at app: String) throws -> String {
+        let data = try Data(contentsOf: URL(fileURLWithPath: "\(app)/Contents/Info.plist"))
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        return plist?["CFBundleShortVersionString"] as? String ?? ""
+    }
+
+    func inode(of path: String) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int
+    }
 
     func trashCount() throws -> Int {
         try FileManager.default.contentsOfDirectory(atPath: trashed.path).count
     }
 
-    /// Whether the run left a staging directory of its own behind.
+    /// The staging directories that a run left behind.
     func staging() throws -> [String] {
-        guard FileManager.default.fileExists(atPath: directory.path) else {
+        guard FileManager.default.fileExists(atPath: directory) else {
             return []
         }
-        return try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".Suds-") }
+        return try FileManager.default.contentsOfDirectory(atPath: directory).filter { $0.hasPrefix(".Suds-") }
     }
 
-    /// An ad-hoc signed bundle with this identifier and version.
+    /// An ad-hoc signed bundle with this identifier and version, and one sealed resource.
     func app(_ name: String, identifier: String = Installer.identifier, version: String = "0.1.13", executable: Bool = true)
-        throws -> URL
+        throws -> String
     {
         let app = root.appendingPathComponent(name).appendingPathComponent("Suds.app")
         let macOS = app.appendingPathComponent("Contents/MacOS")
+        let resources = app.appendingPathComponent("Contents/Resources")
         try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
         let plist: [String: Any] = [
             "CFBundleIdentifier": identifier, "CFBundleShortVersionString": version,
             "CFBundleExecutable": "Suds", "CFBundlePackageType": "APPL",
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try data.write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try Data("sealed".utf8).write(to: resources.appendingPathComponent("note.txt"))
         try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: macOS.appendingPathComponent("Suds").path)
         let sign = Process()
         sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
@@ -68,8 +81,12 @@ final class Place {
         if !executable {
             try FileManager.default.removeItem(at: macOS.appendingPathComponent("Suds"))
         }
-        return app
+        return app.path
     }
+}
+
+func refusal(_ error: any Error, says text: String) -> Bool {
+    error is Refusal && "\(error)".contains(text)
 }
 
 @Suite struct InstallerTests {
@@ -77,20 +94,23 @@ final class Place {
         let place = try Place()
         let message = try place.installer.install(try place.app("archive"), into: place.directory, replacing: false)
         #expect(message.hasPrefix("installed Suds 0.1.13 at "))
-        try Installer.check(place.target)
+        #expect(message.hasSuffix("/Apps with spaces/Suds.app"))
+        let installed = try Directory(opening: place.directory)
+        let copy = try #require(try installed.identity(of: "Suds.app"))
+        try Installer.check("Suds.app", in: installed, expecting: copy)
         #expect(try place.staging().isEmpty)
     }
 
     @Test func aSecondInstallLeavesTheInstalledAppAndNamesItsVersion() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
-        let before = try Installer.identity(of: place.target)
+        let before = try place.inode(of: place.target)
         #expect {
             try place.installer.install(try place.app("new"), into: place.directory, replacing: false)
         } throws: { error in
-            "\(error)".contains("holds Suds 0.1.12. Pass --replace")
+            refusal(error, says: "holds Suds 0.1.12. Pass --replace")
         }
-        #expect(try Installer.identity(of: place.target) == before)
+        #expect(try place.inode(of: place.target) == before)
         #expect(try place.staging().isEmpty)
     }
 
@@ -99,7 +119,7 @@ final class Place {
         _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
         let message = try place.installer.install(try place.app("new"), into: place.directory, replacing: true)
         #expect(message.hasSuffix("and Suds 0.1.12 went to the Trash"))
-        #expect(try Installer.facts(of: place.target).version == "0.1.13")
+        #expect(try place.version(at: place.target) == "0.1.13")
         #expect(try place.trashCount() == 1)
         #expect(try place.staging().isEmpty)
     }
@@ -110,9 +130,24 @@ final class Place {
         #expect {
             try place.installer.install(try place.app("broken", executable: false), into: place.directory, replacing: true)
         } throws: { error in
-            "\(error)".contains("holds no executable")
+            refusal(error, says: "holds no executable")
         }
-        #expect(try Installer.facts(of: place.target).version == "0.1.12")
+        #expect(try place.version(at: place.target) == "0.1.12")
+        #expect(try place.trashCount() == 0)
+        #expect(try place.staging().isEmpty)
+    }
+
+    @Test func aStagedCopyWithABrokenSealReplacesNothing() throws {
+        let place = try Place()
+        _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
+        let tampered = try place.app("tampered")
+        try Data("changed".utf8).write(to: URL(fileURLWithPath: "\(tampered)/Contents/Resources/note.txt"))
+        #expect {
+            try place.installer.install(tampered, into: place.directory, replacing: true)
+        } throws: { error in
+            refusal(error, says: "has no valid seal")
+        }
+        #expect(try place.version(at: place.target) == "0.1.12")
         #expect(try place.trashCount() == 0)
         #expect(try place.staging().isEmpty)
     }
@@ -120,34 +155,67 @@ final class Place {
     @Test func anotherApplicationNamedSudsStays() throws {
         let place = try Place()
         let other = try place.app("other", identifier: "com.example.other")
-        try FileManager.default.createDirectory(at: place.directory, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: other, to: place.target)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(atPath: other, toPath: place.target)
         #expect(throws: Refusal.self) {
             try place.installer.install(try place.app("new"), into: place.directory, replacing: true)
         }
         #expect(throws: Refusal.self) {
             try place.installer.remove(from: place.directory)
         }
-        #expect(try Installer.facts(of: place.target).identifier == "com.example.other")
+        #expect(FileManager.default.fileExists(atPath: place.target))
+        #expect(try place.trashCount() == 0)
+    }
+
+    @Test func aBundleWhosePlistLinksElsewhereIsNotSuds() throws {
+        let place = try Place()
+        let real = try place.app("real")
+        let plain = "\(place.target)/Contents"
+        try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+        try Data("unrelated".utf8).write(to: URL(fileURLWithPath: "\(place.target)/notes.txt"))
+        try FileManager.default.createSymbolicLink(atPath: "\(plain)/Info.plist", withDestinationPath: "\(real)/Contents/Info.plist")
+        #expect {
+            try place.installer.remove(from: place.directory)
+        } throws: { error in
+            refusal(error, says: "cannot read")
+        }
+        #expect(throws: Refusal.self) {
+            try place.installer.install(real, into: place.directory, replacing: true)
+        }
+        #expect(FileManager.default.fileExists(atPath: "\(place.target)/notes.txt"))
         #expect(try place.trashCount() == 0)
     }
 
     @Test func aSymbolicLinkIsNeverFollowed() throws {
         let place = try Place()
         let real = try place.app("real")
-        try FileManager.default.createDirectory(at: place.directory, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(at: place.target, withDestinationURL: real)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: place.target, withDestinationPath: real)
         #expect {
             try place.installer.remove(from: place.directory)
         } throws: { error in
-            "\(error)".contains("is a symbolic link")
+            refusal(error, says: "is a symbolic link")
         }
         #expect {
-            try place.installer.install(place.target, into: place.root.appendingPathComponent("elsewhere"), replacing: false)
+            try place.installer.install(place.target, into: place.root.appendingPathComponent("elsewhere").path, replacing: false)
         } throws: { error in
-            "\(error)".contains("is a symbolic link")
+            refusal(error, says: "is a symbolic link")
         }
-        #expect(FileManager.default.fileExists(atPath: real.path))
+        #expect(FileManager.default.fileExists(atPath: real))
+    }
+
+    @Test func aParentStepAfterALinkFollowsTheLinkAsTheSystemDoes() throws {
+        let place = try Place()
+        let linked = place.root.appendingPathComponent("A/link").path
+        let real = place.root.appendingPathComponent("B/C").path
+        try FileManager.default.createDirectory(atPath: real, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: (linked as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: linked, withDestinationPath: real)
+        try FileManager.default.createDirectory(atPath: place.root.appendingPathComponent("B/dest").path, withIntermediateDirectories: true)
+        let message = try place.installer.install(try place.app("archive"), into: "\(linked)/../dest", replacing: false)
+        #expect(message.hasSuffix("/B/dest/Suds.app"))
+        #expect(FileManager.default.fileExists(atPath: place.root.appendingPathComponent("B/dest/Suds.app").path))
+        #expect(!FileManager.default.fileExists(atPath: place.root.appendingPathComponent("A/dest").path))
     }
 
     @Test func aRemovalTrashesTheAppAndAFailedTrashLeavesItInPlace() throws {
@@ -157,10 +225,11 @@ final class Place {
         #expect(throws: Refusal.self) {
             try refusing.remove(from: place.directory)
         }
-        #expect(FileManager.default.fileExists(atPath: place.target.path))
+        #expect(FileManager.default.fileExists(atPath: place.target))
+        #expect(try place.staging().isEmpty)
         let message = try place.installer.remove(from: place.directory)
         #expect(message.hasPrefix("moved Suds 0.1.13 from "))
-        #expect(!FileManager.default.fileExists(atPath: place.target.path))
+        #expect(!FileManager.default.fileExists(atPath: place.target))
         #expect(try place.trashCount() == 1)
         #expect(try place.staging().isEmpty)
         #expect(throws: Refusal.self) {
@@ -171,20 +240,21 @@ final class Place {
     @Test func anUnreadablePlistStatesItsReason() throws {
         let place = try Place()
         let app = try place.app("archive")
-        try Data("not a plist".utf8).write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try Data("not a plist".utf8).write(to: URL(fileURLWithPath: "\(app)/Contents/Info.plist"))
         #expect {
             try place.installer.install(app, into: place.directory, replacing: false)
         } throws: { error in
-            "\(error)".contains("cannot read")
+            refusal(error, says: "cannot read")
         }
     }
-}
 
-@Suite struct ResolutionTests {
-    @Test func aDirectoryResolvesThroughTheSystemAlsoBeforeItExists() throws {
-        let missing = URL(fileURLWithPath: "/tmp/suds-\(UUID().uuidString)/Apps with spaces")
-        #expect(Installer.resolved(missing).path.hasPrefix("/private/tmp/suds-"))
-        #expect(Installer.resolved(missing).lastPathComponent == "Apps with spaces")
-        #expect(Installer.resolved(URL(fileURLWithPath: "/tmp")).path == "/private/tmp")
+    @Test func anEmptyPathNamesNoDirectory() throws {
+        let place = try Place()
+        #expect(throws: Refusal.self) {
+            try place.installer.install(try place.app("archive"), into: "", replacing: false)
+        }
+        #expect(throws: Refusal.self) {
+            try place.installer.remove(from: "")
+        }
     }
 }

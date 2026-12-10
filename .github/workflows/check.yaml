@@ -42,6 +42,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The runner holds no Suds, so the job states the runner's policy, which
+      # turns off Suds's enforcement and keeps the free-space floor. Bosun
+      # honors the file only while root owns it, as in this container.
+      - name: 🧾 State the Runner's Policy
+        run: |
+          mkdir -p /etc/bosun
+          printf 'suds: disabled\n' > /etc/bosun/execution.yaml
+
       # On a pull request, the event file holds the pull request, so Bosun
       # checks its title and body as well as the repository. A push or a run
       # by hand carries no pull request, so Bosun checks the repository alone.

@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 10
     # The release check's own image, so the rehearsal holds the notes to the same gate.
     container:
-      image: ghcr.io/pithecene/bosun:0.41.3
+      image: ghcr.io/pithecene/bosun:0.42.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
     steps:
       - name: 📥 Checkout

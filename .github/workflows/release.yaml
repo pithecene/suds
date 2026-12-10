@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 10
     # Use the same Bosun version as mise.toml, whose image holds the release gate.
     container:
-      image: ghcr.io/pithecene/bosun:0.41.3
+      image: ghcr.io/pithecene/bosun:0.42.0
       credentials: {username: bosun, password: "${{ secrets.BOSUN_REGISTRY_TOKEN }}"}
     # Every job checks out the run's commit, which this job matches with the
     # tag, and the release job refuses a tag that names another object when it

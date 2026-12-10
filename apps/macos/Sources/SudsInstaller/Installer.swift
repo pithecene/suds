@@ -527,10 +527,19 @@ public struct Installer {
         let failure = errno
         let reason = lastReason()
         let name = (directory as NSString).lastPathComponent
-        guard failure == ENOENT, !name.isEmpty, name != ".", name != "..", name != "/" else {
+        guard failure == ENOENT, !name.isEmpty, name != "/" else {
             throw Refusal("cannot open the directory \(directory): \(reason)")
         }
         let parent = try openOrCreate(Self.parent(of: directory))
+        // A dot step names no entry to create: it moves from the directory that the steps
+        // before it reached, as the system moves when that directory exists.
+        if name == "." || name == ".." {
+            let stepped = openat(parent.descriptor, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard stepped >= 0 else {
+                throw Refusal("cannot open \(parent.path)/\(name): \(lastReason())")
+            }
+            return try Directory(adopting: stepped, named: "\(parent.path)/\(name)")
+        }
         try parent.requireTrustedPath()
         guard mkdirat(parent.descriptor, name, 0o755) == 0 || errno == EEXIST else {
             throw Refusal("cannot create \(parent.path)/\(name): \(lastReason())")

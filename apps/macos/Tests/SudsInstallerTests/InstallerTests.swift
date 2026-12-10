@@ -114,6 +114,9 @@ final class Place {
     }
 }
 
+/// The mode of a directory that the installer accepts, set where the umask could open it to the group.
+var trusted: [FileAttributeKey: Any] { [.posixPermissions: 0o755] }
+
 func refusal(_ error: any Error, says text: String) -> Bool {
     error is Refusal && "\(error)".contains(text)
 }
@@ -236,7 +239,7 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         let place = try Place()
         let app = try place.app("archive")
         try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: place.root.path)
-        place.expectNoInstall(of: app, says: "\(place.root.path) is open to changes by another account")
+        place.expectNoInstall(of: app, says: "/\(place.root.lastPathComponent) is open to changes by another account")
         #expect(!FileManager.default.fileExists(atPath: place.directory))
     }
 
@@ -270,7 +273,7 @@ func refusal(_ error: any Error, says text: String) -> Bool {
     @Test func anotherApplicationNamedSudsStays() throws {
         let place = try Place()
         let other = try place.app("other", identifier: "com.example.other")
-        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: true, attributes: trusted)
         try FileManager.default.copyItem(atPath: other, toPath: place.target)
         #expect(throws: Refusal.self) {
             try place.installer.install(try place.app("new"), into: place.directory, replacing: true)
@@ -286,7 +289,7 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         let place = try Place()
         let real = try place.app("real")
         let plain = "\(place.target)/Contents"
-        try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true, attributes: trusted)
         try Data("unrelated".utf8).write(to: URL(fileURLWithPath: "\(place.target)/notes.txt"))
         try FileManager.default.createSymbolicLink(atPath: "\(plain)/Info.plist", withDestinationPath: "\(real)/Contents/Info.plist")
         #expect {
@@ -304,7 +307,7 @@ func refusal(_ error: any Error, says text: String) -> Bool {
     @Test func aSymbolicLinkIsNeverFollowed() throws {
         let place = try Place()
         let real = try place.app("real")
-        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: true, attributes: trusted)
         try FileManager.default.createSymbolicLink(atPath: place.target, withDestinationPath: real)
         #expect {
             try place.installer.remove(from: place.directory)
@@ -323,14 +326,24 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         let place = try Place()
         let linked = place.root.appendingPathComponent("A/link").path
         let real = place.root.appendingPathComponent("B/C").path
-        try FileManager.default.createDirectory(atPath: real, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(atPath: (linked as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: real, withIntermediateDirectories: true, attributes: trusted)
+        try FileManager.default.createDirectory(atPath: (linked as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: trusted)
         try FileManager.default.createSymbolicLink(atPath: linked, withDestinationPath: real)
-        try FileManager.default.createDirectory(atPath: place.root.appendingPathComponent("B/dest").path, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: place.root.appendingPathComponent("B/dest").path, withIntermediateDirectories: true, attributes: trusted)
         let message = try place.installer.install(try place.app("archive"), into: "\(linked)/../dest", replacing: false)
         #expect(message.hasSuffix("/B/dest/Suds.app"))
         #expect(FileManager.default.fileExists(atPath: place.root.appendingPathComponent("B/dest/Suds.app").path))
         #expect(!FileManager.default.fileExists(atPath: place.root.appendingPathComponent("A/dest").path))
+    }
+
+    @Test(arguments: ["new/./Apps", "new/../Apps"])
+    func aDotStepPastAMissingDirectoryMovesAsTheSystemDoes(steps: String) throws {
+        let place = try Place()
+        let message = try place.installer.install(
+            try place.app("archive"), into: place.root.appendingPathComponent(steps).path, replacing: false)
+        let landed = steps == "new/./Apps" ? "new/Apps" : "Apps"
+        #expect(message.hasSuffix("/\(place.root.lastPathComponent)/\(landed)/Suds.app"))
+        #expect(FileManager.default.fileExists(atPath: place.root.appendingPathComponent("\(landed)/Suds.app").path))
     }
 
     @Test func aRemovalTrashesTheAppAndAFailedTrashLeavesItInPlace() throws {

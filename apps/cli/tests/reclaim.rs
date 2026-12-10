@@ -209,17 +209,29 @@ fn a_release_of_the_build_state_binds_only_the_expected_entry() {
     let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
     fs::create_dir_all(fixture.root.join("workspace/.git")).unwrap();
     let meta = fs::symlink_metadata(fixture.root.join("workspace/.git")).unwrap();
-    let entry = format!("{}:{}", meta.dev(), meta.ino());
-    let other = format!("{}:{}", meta.dev(), meta.ino() + 1);
+    let revision = |inode: u64| {
+        format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            inode,
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        )
+    };
+    let entry = revision(meta.ino());
+    let other = revision(meta.ino() + 1);
+    let two_fields = format!("{}:{}", meta.dev(), meta.ino());
     for refused in [
         &["release", "--expect-entry", &entry][..],
         &["release", "--build-state", "--expect-entry", "1"],
+        &["release", "--build-state", "--expect-entry", &two_fields],
         &["release", "--build-state", "--expect-entry", &other],
     ] {
         assert!(!hold(refused).status.success(), "{refused:?}");
     }
     let mismatch = hold(&["release", "--build-state", "--expect-entry", &other]);
-    assert!(text(&mismatch.stderr).contains("another checkout stands there"));
+    assert!(text(&mismatch.stderr).contains("changed after its check"));
     let released = hold(&["release", "--build-state", "--expect-entry", &entry]);
     assert!(released.status.success(), "{}", text(&released.stderr));
     let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();

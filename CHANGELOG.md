@@ -11,7 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **A build-state release binds only the checkout that its client verified**: `suds release --build-state --expect-entry DEVICE:INODE` names the device and the inode of the `.git` entry that the client verified. The client holds that entry open until the release returns. Suds refuses the release and records nothing when another entry stands at the path. Without the option, a release binds the checkout that stands at the path, as before.
+- **A build-state release binds only the checkout that its client verified**: `suds release --build-state --expect-entry DEVICE:INODE:SIZE:SECONDS:NANOSECONDS` names the revision of the `.git` entry that the client verified. The client holds that entry open until the release returns. Suds refuses the release and records nothing when the entry at the path differs in any field, as after a replacement or a rewrite of the `.git` file. Without the option, a release binds the checkout that stands at the path, as before.
 
 ## [0.1.14] - 2026-12-10
 

@@ -367,27 +367,94 @@ pub fn append_ended(
     release(path, checkout, client, attempt, landed, ended, now)
 }
 
-/// The device and the inode of the `.git` entry of the checkout that a client
-/// verified, written `DEVICE:INODE`. The client holds the entry open until
-/// the release returns, so no later entry can reuse the inode, and a release
-/// that states the pair binds that checkout or none.
+/// The revision of the `.git` entry of the checkout that a client verified,
+/// written `DEVICE:INODE:SIZE:SECONDS:NANOSECONDS`. The client holds the entry
+/// open until the release returns, so no later entry can reuse the inode. A
+/// linked worktree's `.git` file can be rewritten in place to name another
+/// worktree, so the size and the modification time stand beside the device
+/// and the inode, and a release that states them binds the checked revision
+/// or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedEntry {
     pub device: u64,
     pub inode: u64,
+    pub logical_size: u64,
+    pub modified_seconds: i64,
+    pub modified_nanoseconds: i64,
+}
+
+impl ExpectedEntry {
+    fn matches(&self, revision: &EntryRevision) -> bool {
+        self.device == revision.device
+            && self.inode == revision.inode
+            && self.logical_size == revision.logical_size
+            && self.modified_seconds == revision.modified_seconds
+            && self.modified_nanoseconds == revision.modified_nanoseconds
+    }
+}
+
+impl std::fmt::Display for ExpectedEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}:{}:{}:{}:{}",
+            self.device,
+            self.inode,
+            self.logical_size,
+            self.modified_seconds,
+            self.modified_nanoseconds
+        )
+    }
 }
 
 impl std::str::FromStr for ExpectedEntry {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let parse = |part: &str| part.parse::<u64>().ok();
-        match text.split_once(':') {
-            Some((device, inode)) => match (parse(device), parse(inode)) {
-                (Some(device), Some(inode)) => Ok(ExpectedEntry { device, inode }),
-                _ => Err(format!("{text} is not DEVICE:INODE in decimal digits")),
-            },
-            None => Err(format!("{text} is not DEVICE:INODE in decimal digits")),
+        let refusal = || format!("{text} is not DEVICE:INODE:SIZE:SECONDS:NANOSECONDS in decimal");
+        let parts: Vec<&str> = text.split(':').collect();
+        let [device, inode, size, seconds, nanoseconds] = parts[..] else {
+            return Err(refusal());
+        };
+        // `u64::from_str` and `i64::from_str` accept a leading `+`, which no
+        // client writes, so each field must be digits with at most a minus.
+        let unsigned = |part: &str| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
+        let signed = |part: &str| {
+            let digits = part.strip_prefix('-').unwrap_or(part);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<i64>().ok()
+        };
+        let nanoseconds = unsigned(nanoseconds)
+            .filter(|value| *value <= 999_999_999)
+            .map(|value| value as i64);
+        match (
+            unsigned(device),
+            unsigned(inode),
+            unsigned(size),
+            signed(seconds),
+            nanoseconds,
+        ) {
+            (
+                Some(device),
+                Some(inode),
+                Some(logical_size),
+                Some(modified_seconds),
+                Some(modified_nanoseconds),
+            ) => Ok(ExpectedEntry {
+                device,
+                inode,
+                logical_size,
+                modified_seconds,
+                modified_nanoseconds,
+            }),
+            _ => Err(refusal()),
         }
     }
 }
@@ -395,7 +462,8 @@ impl std::str::FromStr for ExpectedEntry {
 /// Appends a release of the build state beneath `checkout` alone. The claim
 /// on the checkout stays, and a later record of the same client and attempt
 /// on the checkout protects the build state again. With `expected`, Suds
-/// refuses the release when another `.git` entry stands at the path.
+/// refuses the release when the `.git` entry at the path is not the revision
+/// that the client checked.
 pub fn append_build_state_released(
     path: &Path,
     checkout: &Path,
@@ -420,15 +488,16 @@ pub fn append_build_state_released(
         .map_err(|err| format!("could not read {}: {err}", git.display()))?;
     let revision = EntryRevision::from_metadata(&meta);
     if let Some(expected) = expected
-        && (revision.device, revision.inode) != (expected.device, expected.inode)
+        && !expected.matches(&revision)
     {
         return Err(format!(
-            "{} holds the entry {}:{}, not the expected {}:{}, so another checkout stands there",
+            "{} holds the revision {}:{}:{}:{}:{}, not the expected {expected}, so the checkout changed after its check",
             git.display(),
             revision.device,
             revision.inode,
-            expected.device,
-            expected.inode
+            revision.logical_size,
+            revision.modified_seconds,
+            revision.modified_nanoseconds
         ));
     }
     let record = Record {
@@ -900,51 +969,143 @@ mod tests {
         ));
     }
 
+    fn expected_of(revision: &super::EntryRevision) -> ExpectedEntry {
+        ExpectedEntry {
+            device: revision.device,
+            inode: revision.inode,
+            logical_size: revision.logical_size,
+            modified_seconds: revision.modified_seconds,
+            modified_nanoseconds: revision.modified_nanoseconds,
+        }
+    }
+
+    fn revision_at(path: &std::path::Path) -> super::EntryRevision {
+        super::EntryRevision::from_metadata(&fs::symlink_metadata(path).unwrap())
+    }
+
     #[test]
     fn a_release_that_expects_another_entry_binds_nothing() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("registry.jsonl");
         let (checkout, revision) = linked(&dir);
-        let verified = revision.unwrap();
-        let expected = ExpectedEntry {
-            device: verified.device,
-            inode: verified.inode,
-        };
+        let expected = expected_of(&revision.unwrap());
         // Another checkout replaces the verified one at the same path. Both
         // entries exist simultaneously, so the replacement cannot reuse the inode.
         fs::write(checkout.join(".git.next"), "gitdir: /other\n").unwrap();
         fs::rename(checkout.join(".git.next"), checkout.join(".git")).unwrap();
         let refused =
             append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
-        assert!(
-            refused
-                .unwrap_err()
-                .contains("another checkout stands there")
-        );
+        assert!(refused.unwrap_err().contains("changed after its check"));
         assert!(
             read(&path).unwrap().is_empty(),
             "a refused release appends nothing"
         );
-        let meta = fs::symlink_metadata(checkout.join(".git")).unwrap();
-        let current = super::EntryRevision::from_metadata(&meta);
-        let matching = ExpectedEntry {
-            device: current.device,
-            inode: current.inode,
-        };
-        append_build_state_released(&path, &checkout, "bosun", None, Some(matching), 30).unwrap();
+        let current = revision_at(&checkout.join(".git"));
+        let released = append_build_state_released(
+            &path,
+            &checkout,
+            "bosun",
+            None,
+            Some(expected_of(&current)),
+            30,
+        )
+        .unwrap();
+        assert_eq!(released.build_state, Some(current));
         assert_eq!(read(&path).unwrap().len(), 1);
     }
 
     #[test]
-    fn an_expected_entry_is_device_and_inode_in_decimal() {
+    fn a_gitfile_rewritten_in_place_binds_nothing() {
+        use std::io::Write;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let (checkout, revision) = linked(&dir);
+        let checked = revision.unwrap();
+        let git = checkout.join(".git");
+        // A rewrite through the open file keeps the device and the inode while
+        // the pointer comes to name another worktree.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&git)
+            .unwrap();
+        file.write_all(b"gitdir: /another/worktree\n").unwrap();
+        let longer = revision_at(&git);
         assert_eq!(
-            "16777232:12345".parse::<ExpectedEntry>(),
+            (longer.device, longer.inode),
+            (checked.device, checked.inode)
+        );
+        let refused = append_build_state_released(
+            &path,
+            &checkout,
+            "bosun",
+            None,
+            Some(expected_of(&checked)),
+            20,
+        );
+        assert!(refused.unwrap_err().contains("changed after its check"));
+        // A pointer of the same length differs in its modification time alone.
+        // The test sets that time, because a coarse filesystem clock can give
+        // two quick writes the same one.
+        fs::write(&git, "gitdir: /elsewhere\n").unwrap();
+        let same_length = fs::OpenOptions::new().write(true).open(&git).unwrap();
+        same_length
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        let rewritten = revision_at(&git);
+        assert_eq!(rewritten.logical_size, checked.logical_size);
+        assert_ne!(rewritten.modified_seconds, checked.modified_seconds);
+        let refused = append_build_state_released(
+            &path,
+            &checkout,
+            "bosun",
+            None,
+            Some(expected_of(&checked)),
+            30,
+        );
+        assert!(refused.unwrap_err().contains("changed after its check"));
+        assert!(
+            read(&path).unwrap().is_empty(),
+            "a refused release appends nothing"
+        );
+    }
+
+    #[test]
+    fn an_expected_entry_is_five_decimal_fields() {
+        assert_eq!(
+            "16777232:12345:19:-5:999999999".parse::<ExpectedEntry>(),
             Ok(ExpectedEntry {
                 device: 16777232,
-                inode: 12345
+                inode: 12345,
+                logical_size: 19,
+                modified_seconds: -5,
+                modified_nanoseconds: 999_999_999,
             })
         );
-        for text in ["", "1", "1:", ":2", "a:2", "1:2:3", "-1:2"] {
+        let written = "1:2:3:1765400000:42";
+        assert_eq!(
+            written.parse::<ExpectedEntry>().unwrap().to_string(),
+            written
+        );
+        for text in [
+            "",
+            "1",
+            "1:2",
+            "1:2:3:4",
+            "1:2:3:4:5:6",
+            "1:2:3:4:",
+            ":2:3:4:5",
+            "a:2:3:4:5",
+            "-1:2:3:4:5",
+            "1:-2:3:4:5",
+            "1:2:-3:4:5",
+            "1:2:3:4:-5",
+            "1:2:3:4:1000000000",
+            "+1:2:3:4:5",
+            "1:2:3:+4:5",
+            "1:2:3:-:5",
+        ] {
             assert!(text.parse::<ExpectedEntry>().is_err(), "{text}");
         }
     }

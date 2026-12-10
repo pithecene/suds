@@ -348,6 +348,19 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(access("\(named)/Suds.app", F_OK) == 0)
     }
 
+    @Test func aPathThatTheSystemCannotResolveAsAWholeIsRefused() throws {
+        let place = try Place()
+        try FileManager.default.createSymbolicLink(atPath: place.root.appendingPathComponent("here").path, withDestinationPath: ".")
+        let named = "\(place.root.path)/new/../" + String(repeating: "here/", count: 40) + "Apps"
+        let app = try place.app("archive")
+        #expect {
+            try place.installer.install(app, into: named, replacing: false)
+        } throws: { error in
+            refusal(error, says: "as named")
+        }
+        #expect(!FileManager.default.fileExists(atPath: place.root.appendingPathComponent("Apps/Suds.app").path))
+    }
+
     @Test func aLinkReachedAfterADotStepPastAMissingDirectoryIsFollowed() throws {
         let place = try Place()
         let real = place.root.appendingPathComponent("Real Apps").path

@@ -378,6 +378,7 @@ public struct Installer {
         }
 
         let place = try Self.openOrCreate(directory)
+        try Self.requireReachable(directory, holds: place)
         try place.requireTrustedPath()
         let target = "\(place.path)/\(Self.bundleName)"
         let existing = try place.identity(of: Self.bundleName)
@@ -516,6 +517,26 @@ public struct Installer {
         return parent.isEmpty ? "." : parent
     }
 
+    /// Refuses a run whose directory the named path does not reach as a whole. Creation opens
+    /// one step at a time, and a path that the system cannot resolve in one lookup, such as
+    /// one past its limit of links, would leave an app that the person cannot reach.
+    static func requireReachable(_ directory: String, holds place: Directory) throws {
+        let whole = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard whole >= 0 else {
+            throw Refusal("cannot open \(directory) as named: \(lastReason())")
+        }
+        defer {
+            close(whole)
+        }
+        var status = stat()
+        guard fstat(whole, &status) == 0 else {
+            throw Refusal("cannot read \(directory) as named: \(lastReason())")
+        }
+        guard Identity(device: status.st_dev, inode: status.st_ino) == (try place.ownIdentity()) else {
+            throw Refusal("\(directory) as named no longer reaches \(place.currentPath)")
+        }
+    }
+
     /// Opens the named directory. Where nothing holds its path, the installer opens and checks
     /// the directory above it first, and then creates the entry through that directory, so a
     /// directory that fails the check gains no entry. The umask applies to each new directory.
@@ -550,7 +571,9 @@ public struct Installer {
             throw Refusal("cannot open \(parent.path)/\(name): \(lastReason())")
         }
         try parent.requireTrustedPath()
-        guard mkdirat(parent.descriptor, name, 0o755) == 0 else {
+        // Another run can create the same directory meanwhile, and the open below then
+        // accepts it while it is a directory and no link.
+        guard mkdirat(parent.descriptor, name, 0o755) == 0 || errno == EEXIST else {
             throw Refusal("cannot create \(parent.path)/\(name): \(lastReason())")
         }
         let created = openat(parent.descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)

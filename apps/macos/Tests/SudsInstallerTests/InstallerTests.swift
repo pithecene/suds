@@ -420,14 +420,14 @@ func refusal(_ error: any Error, says text: String) -> Bool {
     func eachDirectoryThatTheInstallerCreatesTakesTheUmask(mask: String, mode: Int) throws {
         let place = try Place()
         let app = try place.app("archive")
-        let built = Bundle(for: Place.self).bundleURL.deletingLastPathComponent().appendingPathComponent("SudsInstall")
+        let products = Bundle(for: Place.self).bundleURL.deletingLastPathComponent()
         let intermediate = place.root.appendingPathComponent("new")
         let destination = intermediate.appendingPathComponent("Apps")
-        // The umask belongs to the whole process, so the installer runs in a child of its own.
-        // The script is fixed, and the mask and the installer's arguments reach it as arguments.
+        // The umask belongs to the whole process, so the installer runs in a child of its own,
+        // which the helper starts under the mask.
         let run = Process()
-        run.executableURL = URL(fileURLWithPath: "/bin/sh")
-        run.arguments = ["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", mask, built.path, destination.path, app]
+        run.executableURL = products.appendingPathComponent("RunUnderUmask")
+        run.arguments = [mask, products.appendingPathComponent("SudsInstall").path, destination.path, app]
         let errors = Pipe()
         run.standardOutput = FileHandle.nullDevice
         run.standardError = errors

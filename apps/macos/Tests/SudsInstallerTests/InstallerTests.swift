@@ -169,6 +169,37 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(try place.staging().isEmpty)
     }
 
+    @Test func anExecutableThatOnlyOthersMayRunIsNoExecutable() throws {
+        let place = try Place()
+        _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
+        let app = try place.app("others only")
+        try FileManager.default.setAttributes([.posixPermissions: 0o641], ofItemAtPath: "\(app)/Contents/MacOS/Suds")
+        #expect {
+            try place.installer.install(app, into: place.directory, replacing: true)
+        } throws: { error in
+            refusal(error, says: "holds no executable")
+        }
+        #expect(try place.version(at: place.target) == "0.1.12")
+        #expect(try place.trashCount() == 0)
+    }
+
+    @Test(arguments: ["Su\u{0}ds", "Suds/\u{301}x", ".."])
+    func anExecutableNameThatIsNoSingleEntryIsNoExecutable(name: String) throws {
+        let place = try Place()
+        let app = try place.app("named \(UUID().uuidString)")
+        let plistPath = "\(app)/Contents/Info.plist"
+        let data = try Data(contentsOf: URL(fileURLWithPath: plistPath))
+        var plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        plist["CFBundleExecutable"] = name
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0).write(to: URL(fileURLWithPath: plistPath))
+        #expect {
+            try place.installer.install(app, into: place.directory, replacing: false)
+        } throws: { error in
+            refusal(error, says: "holds no executable")
+        }
+        #expect(!FileManager.default.fileExists(atPath: place.target))
+    }
+
     @Test func aStagedCopyWithABrokenSealReplacesNothing() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)

@@ -911,7 +911,7 @@ mod tests {
             inode: verified.inode,
         };
         // Another checkout replaces the verified one at the same path. Both
-        // entries exist at once, so the replacement cannot reuse the inode.
+        // entries exist simultaneously, so the replacement cannot reuse the inode.
         fs::write(checkout.join(".git.next"), "gitdir: /other\n").unwrap();
         fs::rename(checkout.join(".git.next"), checkout.join(".git")).unwrap();
         let refused =

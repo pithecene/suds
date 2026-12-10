@@ -84,6 +84,22 @@ final class Directory {
         return Identity(device: status.st_dev, inode: status.st_ino)
     }
 
+    /// Refuses a directory that another account may change. There, another account could
+    /// replace an entry between a check and the step that the check guards, so the installer
+    /// acts only in a directory that its user owns and that no group or other account may
+    /// write.
+    func requireOwnedByUserAlone() throws {
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else {
+            throw Refusal("cannot read \(path): \(lastReason())")
+        }
+        guard status.st_uid == geteuid(), status.st_mode & (S_IWGRP | S_IWOTH) == 0 else {
+            throw Refusal(
+                "\(path) is open to changes by another account. The installer acts only in a directory that its user owns and that no other account may write, such as ~/Applications."
+            )
+        }
+    }
+
     /// The directory's path as the system states it now, or the path that it had when the
     /// installer opened it where the system states none.
     var currentPath: String {
@@ -276,6 +292,7 @@ public struct Installer {
         }
 
         let place = try Self.openOrCreate(directory)
+        try place.requireOwnedByUserAlone()
         let target = "\(place.path)/\(Self.bundleName)"
         let existing = try place.identity(of: Self.bundleName)
         var old: Facts?
@@ -363,6 +380,7 @@ public struct Installer {
             throw Refusal("name the directory by a path that is not empty")
         }
         let place = try Directory(opening: directory)
+        try place.requireOwnedByUserAlone()
         let target = "\(place.path)/\(Self.bundleName)"
         guard let found = try place.identity(of: Self.bundleName) else {
             throw Refusal("\(place.path) holds no \(Self.bundleName)")

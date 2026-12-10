@@ -200,6 +200,25 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(!FileManager.default.fileExists(atPath: place.target))
     }
 
+    @Test func aDirectoryThatAGroupMayWriteIsRefused() throws {
+        let place = try Place()
+        _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: place.directory)
+        #expect {
+            try place.installer.install(try place.app("new"), into: place.directory, replacing: true)
+        } throws: { error in
+            refusal(error, says: "open to changes by another account")
+        }
+        #expect {
+            try place.installer.remove(from: place.directory)
+        } throws: { error in
+            refusal(error, says: "open to changes by another account")
+        }
+        #expect(try place.version(at: place.target) == "0.1.12")
+        #expect(try place.trashCount() == 0)
+        #expect(try place.staging().isEmpty)
+    }
+
     @Test func aStagedCopyWithABrokenSealReplacesNothing() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)

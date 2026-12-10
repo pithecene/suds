@@ -165,7 +165,10 @@ only on a bundle with the identifier `sh.pithecene.suds`, and it follows
 no symbolic link inside the directory, the bundle's `Info.plist` included.
 The system resolves the directory's path once, when the installer opens
 it, and every later step acts in the directory that it opened, whose
-path the output names. No setting, journal, registry, reading, or schedule changes, so the data in
+path the output names. The installer acts only in a directory that the
+person owns and that no group or other account may write, such as
+`~/Applications`, and it refuses `/Applications`, where every
+administrator may write. No setting, journal, registry, reading, or schedule changes, so the data in
 `~/Library/Application Support/Suds` stays. From a checkout, `task
 macos:bundle` assembles the app in `target/suds-macos/app`, and a second
 argument names that app to the installer.

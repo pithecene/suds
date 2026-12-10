@@ -183,6 +183,16 @@ private final class Recorder: NSObject, NSWindowDelegate {
         #expect(state.selection.row == 1)
         #expect(table.selectedRow == 1)
         #expect(table.accessibilitySelectedRows()?.count == 1)
+
+        // An assistive application that clears the table's selection leaves the model's, and
+        // the table takes the model's selection back.
+        table.setAccessibilitySelectedRows([])
+        hosting.layoutSubtreeIfNeeded()
+        #expect(state.selection.row == 1)
+        #expect(table.selectedRow == 1)
+        table.deselectAll(nil)
+        #expect(table.selectedRow == 1)
+
         state.move(to: 0)
         hosting.layoutSubtreeIfNeeded()
         #expect(table.selectedRow == 0)

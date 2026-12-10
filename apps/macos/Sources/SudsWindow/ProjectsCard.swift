@@ -238,21 +238,20 @@ struct OutlineRow: View {
     private var spoken: String {
         let kind = item.project ? "Project" : "Checkout"
         let standing = item.state.isEmpty ? "" : ", \(item.state)"
-        let modified = item.modified.isEmpty ? "" : ", last change \(item.modified)"
-        return "\(kind) \(item.name), \(item.caption), \(item.total), \(item.build)\(standing)\(modified)"
+        return "\(kind) \(item.name), \(item.caption), \(item.total), \(item.build)\(standing)"
     }
 
     var body: some View {
-        // A narrow row leaves out the last change, then the state, then the bar, which the
-        // spoken label still states. Every row fits against the same least name, so all the
-        // rows at one width show the same columns.
+        // A narrow row leaves out the last change, then the state, then the bar. Every row
+        // fits against the same name area, with a checkout's indent inside it, so all the rows
+        // at one width show the same columns. The detail states a hidden last change.
         ViewThatFits(in: .horizontal) {
             line(modified: true, state: true, bar: true)
             line(modified: false, state: true, bar: true)
             line(modified: false, state: false, bar: true)
             line(modified: false, state: false, bar: false)
         }
-        .padding(.leading, item.project ? 12 : 34)
+        .padding(.leading, 12)
         .padding(.trailing, 16)
         .frame(height: 38)
         .accessibilityElement(children: .ignore)
@@ -260,8 +259,12 @@ struct OutlineRow: View {
         .accessibilityValue(item.project ? (item.open ? "expanded" : "collapsed") : "")
     }
 
-    /// The least width of the name's column, which the fitting of a row measures against.
-    static let leastName: CGFloat = 140
+    /// The least width of the name's area, which the fitting of a row measures against. It holds
+    /// a checkout's indent, so a project and its checkouts fit at the same width.
+    static let leastName: CGFloat = 162
+
+    /// How far a checkout's name stands in from its project's.
+    static let checkoutIndent: CGFloat = 22
 
     private func line(modified: Bool, state: Bool, bar: Bool) -> some View {
         HStack(spacing: 10) {
@@ -278,6 +281,7 @@ struct OutlineRow: View {
                     .truncationMode(.middle)
                 Caption(item.caption)
             }
+            .padding(.leading, item.project ? 0 : Self.checkoutIndent)
             .frame(minWidth: Self.leastName, idealWidth: Self.leastName, maxWidth: .infinity, alignment: .leading)
             if state {
                 Text(item.state)

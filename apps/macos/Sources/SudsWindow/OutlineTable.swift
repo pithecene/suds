@@ -69,7 +69,7 @@ struct OutlineTable: NSViewRepresentable {
             coordinator.rows = rows
             coordinator.selected = selected
             table.reloadData()
-            mirror(selected, in: table)
+            coordinator.mirror(in: table)
         } else {
             // The equal rows replace the held ones, so that the next comparison meets one
             // buffer and returns without reading each row.
@@ -83,7 +83,7 @@ struct OutlineTable: NSViewRepresentable {
                 }
                 coordinator.selected = selected
                 table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
-                mirror(selected, in: table)
+                coordinator.mirror(in: table)
             }
         }
         if coordinator.revealRequests != revealRequests {
@@ -91,17 +91,6 @@ struct OutlineTable: NSViewRepresentable {
             if let reveal, reveal < rows.count {
                 table.scrollRowToVisible(reveal)
             }
-        }
-    }
-
-    /// Copies the model's selection into the table, so that an assistive application reads the
-    /// selected row from the table itself. The table draws no highlight of its own, and it refuses
-    /// a person's selection, so the model stays the selection's one authority.
-    private func mirror(_ selected: Int32?, in table: NSTableView) {
-        if let selected, Int(selected) < table.numberOfRows {
-            table.selectRowIndexes(IndexSet(integer: Int(selected)), byExtendingSelection: false)
-        } else {
-            table.deselectAll(nil)
         }
     }
 
@@ -113,7 +102,35 @@ struct OutlineTable: NSViewRepresentable {
         var revealRequests = 0
         var activate: (Int) -> Void = { _ in }
 
+        /// Whether the coordinator itself is changing the table's selection.
+        private var mirroring = false
+
         private static let cellIdentifier = NSUserInterfaceItemIdentifier("outline-row")
+
+        /// Copies the model's selection into the table, so that an assistive application reads the
+        /// selected row from the table itself. The table draws no highlight of its own, and it
+        /// refuses a person's selection, so the model stays the selection's one authority.
+        func mirror(in table: NSTableView) {
+            var wanted = IndexSet()
+            if let selected, Int(selected) < table.numberOfRows {
+                wanted.insert(Int(selected))
+            }
+            if table.selectedRowIndexes == wanted {
+                return
+            }
+            mirroring = true
+            table.selectRowIndexes(wanted, byExtendingSelection: false)
+            mirroring = false
+        }
+
+        /// A selection that the table changed on its own, as an assistive application may, goes
+        /// back to the model's.
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !mirroring, let table = notification.object as? NSTableView else {
+                return
+            }
+            mirror(in: table)
+        }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
             rows.count

@@ -372,6 +372,75 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(access("\(named)/Suds.app", F_OK) == 0)
     }
 
+    @Test func aDirectoryThatAnotherRunCreatedFirstIsTakenAndALinkThereIsNot() throws {
+        let place = try Place()
+        let parent = try Directory(opening: place.root.path)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: false, attributes: trusted)
+        let taken = try Installer.createAndOpen("Apps with spaces", in: parent)
+        #expect(try taken.ownIdentity() == (try parent.identity(of: "Apps with spaces")))
+        try FileManager.default.createSymbolicLink(
+            atPath: place.root.appendingPathComponent("Linked").path, withDestinationPath: place.directory)
+        #expect {
+            try Installer.createAndOpen("Linked", in: parent)
+        } throws: { error in
+            refusal(error, says: "cannot open")
+        }
+    }
+
+    @Test func aNameThatNowReachesAnotherDirectoryIsRefused() throws {
+        let place = try Place()
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: false, attributes: trusted)
+        let held = try Directory(opening: place.directory)
+        try FileManager.default.moveItem(atPath: place.directory, toPath: place.root.appendingPathComponent("Moved").path)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: false, attributes: trusted)
+        #expect {
+            try Installer.requireReachable(place.directory, holds: held)
+        } throws: { error in
+            refusal(error, says: "no longer reaches")
+        }
+    }
+
+    @Test func aDirectoryRenamedDuringAReplacementIsNamedByItsNewPath() throws {
+        let place = try Place()
+        _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
+        let moved = place.root.appendingPathComponent("Moved").path
+        let trashed = place.trashed
+        // The Trash runs after the new app is in place, so a rename here comes after every lookup.
+        let renaming = Installer { item in
+            try FileManager.default.moveItem(at: item, to: trashed.appendingPathComponent(UUID().uuidString))
+            try FileManager.default.moveItem(atPath: place.directory, toPath: moved)
+        }
+        let message = try renaming.install(try place.app("new"), into: place.directory, replacing: true)
+        #expect(message.hasPrefix("installed Suds 0.1.13 at "))
+        #expect(message.contains("/Moved/Suds.app, and Suds 0.1.12 went to the Trash"))
+        #expect(try place.version(at: "\(moved)/Suds.app") == "0.1.13")
+    }
+
+    @Test(arguments: [("077", 0o700), ("002", 0o755)])
+    func eachDirectoryThatTheInstallerCreatesTakesTheUmask(mask: String, mode: Int) throws {
+        let place = try Place()
+        let app = try place.app("archive")
+        let products = Bundle(for: Place.self).bundleURL.deletingLastPathComponent()
+        let intermediate = place.root.appendingPathComponent("new")
+        let destination = intermediate.appendingPathComponent("Apps")
+        // The umask belongs to the whole process, so the installer runs in a child of its own,
+        // which the helper starts under the mask.
+        let run = Process()
+        run.executableURL = products.appendingPathComponent("RunUnderUmask")
+        run.arguments = [mask, products.appendingPathComponent("SudsInstall").path, destination.path, app]
+        let errors = Pipe()
+        run.standardOutput = FileHandle.nullDevice
+        run.standardError = errors
+        try run.run()
+        run.waitUntilExit()
+        let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(run.terminationStatus == 0, "\(said)")
+        for directory in [intermediate, destination] {
+            let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+            #expect(attributes[.posixPermissions] as? Int == mode, "\(directory.lastPathComponent)")
+        }
+    }
+
     @Test func aRemovalTrashesTheAppAndAFailedTrashLeavesItInPlace() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("archive"), into: place.directory, replacing: false)

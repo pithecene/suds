@@ -22,6 +22,8 @@ let package = Package(
         // The installer of the release archive. Foundation gives it the Trash on macOS 14.
         .target(name: "SudsInstaller"),
         .executableTarget(name: "SudsInstall", dependencies: ["SudsInstaller"]),
+        // Runs a program under a given umask for the installer's tests; the archive omits it.
+        .executableTarget(name: "RunUnderUmask"),
         .testTarget(name: "SudsInstallerTests", dependencies: ["SudsInstaller"]),
     ]
 )

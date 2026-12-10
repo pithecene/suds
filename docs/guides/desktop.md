@@ -165,7 +165,9 @@ only on a bundle with the identifier `sh.pithecene.suds`, and it follows
 no symbolic link inside the directory, the bundle's `Info.plist` included.
 The system resolves the directory's path once, when the installer opens
 it, and every later step acts in the directory that it opened, whose
-path the output names. The installer acts only in a directory that the
+path the output names. A directory that does not exist yet the installer
+creates one step at a time, and the path as named must then reach that
+directory. The installer acts only in a directory that the
 person owns, under directories of that person or of the system. No group
 or other account may write any of them, and no volume on the way may
 ignore ownership. Their access control entries may allow neither adding,

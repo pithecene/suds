@@ -378,7 +378,6 @@ public struct Installer {
         }
 
         let place = try Self.openOrCreate(directory)
-        try Self.requireReachable(directory, holds: place)
         try place.requireTrustedPath()
         let target = "\(place.path)/\(Self.bundleName)"
         let existing = try place.identity(of: Self.bundleName)
@@ -424,7 +423,7 @@ public struct Installer {
             try rename(Self.bundleName, in: staging, to: Self.bundleName, in: place, flags: UInt32(RENAME_EXCL))
             handedOn = true
             try Self.confirm(target, holds: copied, in: place)
-            return "installed Suds \(new.version) at \(target)"
+            return "installed Suds \(new.version) at \(place.located(Self.bundleName))"
         }
         try rename(Self.bundleName, in: staging, to: Self.bundleName, in: place, flags: UInt32(RENAME_SWAP))
         handedOn = true
@@ -458,7 +457,7 @@ public struct Installer {
                 "installed Suds \(new.version) at \(place.located(Self.bundleName)), and Suds \(old.version) stays at \(staging.located(Self.bundleName)): the Trash refused it: \(error.localizedDescription)"
             )
         }
-        return "installed Suds \(new.version) at \(target), and Suds \(old.version) went to the Trash"
+        return "installed Suds \(new.version) at \(place.located(Self.bundleName)), and Suds \(old.version) went to the Trash"
     }
 
     /// Moves the Suds in the directory that `directory` names to the Trash.
@@ -537,10 +536,21 @@ public struct Installer {
         }
     }
 
-    /// Opens the named directory. Where nothing holds its path, the installer opens and checks
-    /// the directory above it first, and then creates the entry through that directory, so a
-    /// directory that fails the check gains no entry. The umask applies to each new directory.
+    /// Opens the named directory, creating it where nothing holds its path. An existing
+    /// directory opens in one lookup, and every later step acts in it. A directory that the
+    /// installer creates step by step must then be reachable by the named path as a whole.
     static func openOrCreate(_ directory: String) throws -> Directory {
+        if let whole = try openWhole(directory) {
+            return whole
+        }
+        let created = try createSteps(directory)
+        try requireReachable(directory, holds: created)
+        return created
+    }
+
+    /// Opens the named directory in one lookup, as the system resolves the person's path.
+    /// Nothing at the path gives nil, so the caller can create it; any other failure refuses.
+    static func openWhole(_ directory: String) throws -> Directory? {
         let opened = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         if opened >= 0 {
             return try Directory(adopting: opened, named: directory)
@@ -551,7 +561,21 @@ public struct Installer {
         guard failure == ENOENT, !name.isEmpty, name != "/" else {
             throw Refusal("cannot open the directory \(directory): \(reason)")
         }
-        let parent = try openOrCreate(Self.parent(of: directory))
+        return nil
+    }
+
+    /// Creates the named directory through the directory above it, which the installer opens
+    /// and checks first, so a directory that fails the check gains no entry. The umask applies
+    /// to each new directory.
+    static func createSteps(_ directory: String) throws -> Directory {
+        let above = Self.parent(of: directory)
+        let name = (directory as NSString).lastPathComponent
+        let parent: Directory
+        if let opened = try openWhole(above) {
+            parent = opened
+        } else {
+            parent = try createSteps(above)
+        }
         // A dot step names no entry to create: it moves from the directory that the steps
         // before it reached, as the system moves when that directory exists.
         if name == "." || name == ".." {
@@ -571,8 +595,12 @@ public struct Installer {
             throw Refusal("cannot open \(parent.path)/\(name): \(lastReason())")
         }
         try parent.requireTrustedPath()
-        // Another run can create the same directory meanwhile, and the open below then
-        // accepts it while it is a directory and no link.
+        return try createAndOpen(name, in: parent)
+    }
+
+    /// Creates `name` in `parent` and opens it. Another run can create the same directory
+    /// meanwhile, and the open then accepts it while it is a directory and no link.
+    static func createAndOpen(_ name: String, in parent: Directory) throws -> Directory {
         guard mkdirat(parent.descriptor, name, 0o755) == 0 || errno == EEXIST else {
             throw Refusal("cannot create \(parent.path)/\(name): \(lastReason())")
         }

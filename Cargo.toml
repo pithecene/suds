@@ -42,7 +42,7 @@ libc = "=0.2.191"
 nix = { version = "=0.32.0", features = ["resource"] }
 # Safe SIGINT/SIGTERM handling without unsafe code so CLI shutdown coordinates
 # with separate helper process groups and preserves removal lock exclusion.
-ctrlc = { version = "=3.5.3", features = ["termination"] }
+ctrlc = { version = "=3.5.4", features = ["termination"] }
 tempfile = "=3.27.0"
 jiff = "=1.1.0"
 # The Swift bindings of the macOS window (decision 0005).

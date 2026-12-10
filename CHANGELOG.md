@@ -13,12 +13,16 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **The macOS archive holds Suds.app**: the release archive for macOS holds the window as `share/suds/macos/Suds.app`, for macOS 14 and later, with an ad-hoc signature. The program `install` beside it installs the app in a directory that a person names, replaces it, or moves it to the Trash. It keeps every setting and record of Suds. It acts only in a directory that its user owns, under directories where no other account may write, so `~/Applications` passes and `/Applications` does not. Before this change the macOS window built from source alone.
+- **The macOS archive holds Suds.app**: the macOS archive holds the window as `share/suds/macos/Suds.app`, for macOS 14 and later on Apple silicon, with an ad-hoc signature. The program `install` beside it installs, replaces, or trashes the app, and keeps every setting and record of Suds. It acts only where no other account may write or change entries, as the desktop guide states: a usual `~/Applications` passes, and `/Applications` does not. Its output names the present path of the directory that it opened. Before this change the window built from source alone.
+
+### Changed
+
+- **A build from a checkout keeps no incremental cache**: the development and test profile builds without incremental compilation, so each worktree's build directory stays smaller and a rebuild after a small change takes longer. On one macOS workstation a test build and one rebuild left 2.93 GiB in place of 4.33 GiB, and the rebuild after a one-line change in `suds-core` took 40 seconds in place of 14. The release archives build as before.
 
 ### Fixed
 
 - **The macOS window survives a list that shrinks**: each row of the macOS window's lists receives its own value, so a filter that hides the selected checkout redraws the detail. Before this change such a filter ended the application with an index out of range.
-- **A large macOS outline answers a key quickly**: the outline draws only its visible rows, and at 100,000 rows it answers a key in under a second. A filter that narrows the outline draws as fast. Before this change each key took about seven seconds, and a filter ended the application.
+- **A large macOS outline answers a key quickly**: the outline draws only its visible rows. With 100,000 rows on a 10-core Apple silicon Mac, a key took less than a second, and a filter that leaves a hundred rows took less than half a second. Before this change each key took about seven seconds, and a filter ended the application.
 - **The macOS window keeps its labels at its least width**: at 880 points the pressure card keeps its level, its notices, and its buttons whole. An outline row leaves out its last change and its bar before its name. A selected row raises its secondary text, which stays legible in light appearance. Before this change those labels truncated to a few letters.
 
 ## [0.1.13] - 2026-12-06

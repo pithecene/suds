@@ -586,9 +586,9 @@ fn checked_gitfile(
     match gitfile_pointer(&content) {
         Some(held) if held == pointer => Ok(before),
         Some(_) => Err(format!(
-            "{} names another worktree than the expected {}, so the checkout changed after its check",
+            "{} names another worktree than the expected \"{}\", so the checkout changed after its check",
             git.display(),
-            String::from_utf8_lossy(pointer)
+            pointer.escape_ascii()
         )),
         None => Err(format!(
             "{} is not one line that starts with `gitdir: `",
@@ -1333,8 +1333,24 @@ mod tests {
             entry: expected_of(&revision_at(&checkout.join(".git"))),
             gitdir: Some("/elsewhere".as_bytes()),
         };
-        let refused =
-            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        // A blocking open would wait for a writer that never comes, so the
+        // release runs on a thread and the test fails at a deadline.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (registry, worktree) = (path.clone(), checkout.clone());
+        std::thread::spawn(move || {
+            let refused = append_build_state_released(
+                &registry,
+                &worktree,
+                "bosun",
+                None,
+                Some(expected),
+                20,
+            );
+            sender.send(refused).unwrap();
+        });
+        let refused = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the release waited on the FIFO");
         assert!(
             refused
                 .unwrap_err()

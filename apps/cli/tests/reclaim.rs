@@ -307,17 +307,36 @@ fn a_pointer_may_lead_with_a_hyphen_or_hold_any_bytes() {
             meta.mtime(),
             meta.mtime_nsec()
         );
-        let released = Command::new(env!("CARGO_BIN_EXE_suds"))
-            .args(["release", "--build-state", "--expect-entry", &entry])
-            .arg("--expect-gitdir")
-            .arg(OsStr::from_bytes(pointer))
-            .args(["--checkout", "workspace", "--client", "session"])
-            .current_dir(&fixture.root)
-            .env("HOME", fixture.root.join("home"))
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .output()
-            .unwrap();
+        let release = |pointer: &[u8]| {
+            Command::new(env!("CARGO_BIN_EXE_suds"))
+                .args(["release", "--build-state", "--expect-entry", &entry])
+                .arg("--expect-gitdir")
+                .arg(OsStr::from_bytes(pointer))
+                .args(["--checkout", "workspace", "--client", "session"])
+                .current_dir(&fixture.root)
+                .env("HOME", fixture.root.join("home"))
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap()
+        };
+        if pointer.contains(&0xff) {
+            // The bytes 0xfe and 0xff read alike once converted lossily, yet
+            // name different native paths, so the comparison must keep the bytes.
+            let other: Vec<u8> = pointer
+                .iter()
+                .map(|&byte| if byte == 0xff { 0xfe } else { byte })
+                .collect();
+            let refused = release(&other);
+            assert!(!refused.status.success());
+            let message = text(&refused.stderr);
+            assert!(
+                message.contains("\"/main/\\xfe/.git/worktrees/w\""),
+                "{message}"
+            );
+            assert!(refused.stdout.is_empty());
+        }
+        let released = release(pointer);
         assert!(
             released.status.success(),
             "{}: {}",

@@ -372,6 +372,59 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(access("\(named)/Suds.app", F_OK) == 0)
     }
 
+    @Test func aDirectoryThatAnotherRunCreatedFirstIsTakenAndALinkThereIsNot() throws {
+        let place = try Place()
+        let parent = try Directory(opening: place.root.path)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: false, attributes: trusted)
+        let taken = try Installer.createAndOpen("Apps with spaces", in: parent)
+        #expect(try taken.ownIdentity() == (try parent.identity(of: "Apps with spaces")))
+        try FileManager.default.createSymbolicLink(
+            atPath: place.root.appendingPathComponent("Linked").path, withDestinationPath: place.directory)
+        #expect {
+            try Installer.createAndOpen("Linked", in: parent)
+        } throws: { error in
+            refusal(error, says: "cannot open")
+        }
+    }
+
+    @Test func aNameThatNowReachesAnotherDirectoryIsRefused() throws {
+        let place = try Place()
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: false, attributes: trusted)
+        let held = try Directory(opening: place.directory)
+        try FileManager.default.moveItem(atPath: place.directory, toPath: place.root.appendingPathComponent("Moved").path)
+        try FileManager.default.createDirectory(atPath: place.directory, withIntermediateDirectories: false, attributes: trusted)
+        #expect {
+            try Installer.requireReachable(place.directory, holds: held)
+        } throws: { error in
+            refusal(error, says: "no longer reaches")
+        }
+    }
+
+    @Test(arguments: [("077", 0o700), ("002", 0o755)])
+    func eachDirectoryThatTheInstallerCreatesTakesTheUmask(mask: String, mode: Int) throws {
+        let place = try Place()
+        let app = try place.app("archive")
+        let built = Bundle(for: Place.self).bundleURL.deletingLastPathComponent().appendingPathComponent("SudsInstall")
+        let intermediate = place.root.appendingPathComponent("new")
+        let destination = intermediate.appendingPathComponent("Apps")
+        // The umask belongs to the whole process, so the installer runs in a child of its own.
+        // The script is fixed, and the mask and the installer's arguments reach it as arguments.
+        let run = Process()
+        run.executableURL = URL(fileURLWithPath: "/bin/sh")
+        run.arguments = ["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", mask, built.path, destination.path, app]
+        let errors = Pipe()
+        run.standardOutput = FileHandle.nullDevice
+        run.standardError = errors
+        try run.run()
+        run.waitUntilExit()
+        let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(run.terminationStatus == 0, "\(said)")
+        for directory in [intermediate, destination] {
+            let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+            #expect(attributes[.posixPermissions] as? Int == mode, "\(directory.lastPathComponent)")
+        }
+    }
+
     @Test func aRemovalTrashesTheAppAndAFailedTrashLeavesItInPlace() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("archive"), into: place.directory, replacing: false)

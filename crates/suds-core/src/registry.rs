@@ -1333,24 +1333,8 @@ mod tests {
             entry: expected_of(&revision_at(&checkout.join(".git"))),
             gitdir: Some("/elsewhere".as_bytes()),
         };
-        // A blocking open would wait for a writer that never comes, so the
-        // release runs on a thread and the test fails at a deadline.
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let (registry, worktree) = (path.clone(), checkout.clone());
-        std::thread::spawn(move || {
-            let refused = append_build_state_released(
-                &registry,
-                &worktree,
-                "bosun",
-                None,
-                Some(expected),
-                20,
-            );
-            sender.send(refused).unwrap();
-        });
-        let refused = receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the release waited on the FIFO");
+        let refused =
+            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
         assert!(
             refused
                 .unwrap_err()
@@ -1420,8 +1404,24 @@ mod tests {
             entry: expected_of(&revision.unwrap()),
             gitdir: Some("/elsewhere".as_bytes()),
         };
-        let refused =
-            append_build_state_released(&path, &checkout, "bosun", None, Some(expected), 20);
+        // A blocking open would wait for a writer that never comes, so the
+        // release runs on a thread and the test fails at a deadline.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (registry, worktree) = (path.clone(), checkout.clone());
+        std::thread::spawn(move || {
+            let refused = append_build_state_released(
+                &registry,
+                &worktree,
+                "bosun",
+                None,
+                Some(expected),
+                20,
+            );
+            sender.send(refused).unwrap();
+        });
+        let refused = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the release waited on the FIFO");
         assert!(
             refused
                 .unwrap_err()

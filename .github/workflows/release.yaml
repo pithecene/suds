@@ -137,7 +137,7 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-latest
+            os: macos-26
           - platform: linux-x64
             os: ubuntu-latest
           - platform: linux-arm64
@@ -157,6 +157,11 @@ jobs:
         with:
           cache: false
 
+      # The macOS archive builds Suds.app with the compiler and the SDK that CI tests.
+      - name: 🍎 Select Xcode 26.6
+        if: runner.os == 'macOS'
+        run: sh .github/scripts/xcode.sh compiler
+
       # The desktop application links the system's fontconfig, whose development files a runner may lack.
       - name: 🧱 Install the Desktop Application's Libraries
         if: runner.os == 'Linux'
@@ -172,8 +177,8 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |-
-          # A Linux archive holds the desktop application too.
-          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set --; fi
+          # A Linux archive holds the desktop application too, and a macOS archive holds Suds.app of the checkout's commit.
+          if [ "$RUNNER_OS" = Linux ]; then set -- desktop; else set -- app "$(git rev-parse HEAD)"; fi
           sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-$PLATFORM.tar.gz" "${TAG#v}" "$@"
 
       - name: 📤 Upload the Archive

@@ -120,6 +120,15 @@ tasks:
       # The shell expands the checkout's path, so no character of the path reaches it as source.
       - swift build --package-path apps/macos -c release -Xlinker "-L$PWD/target/release"
 
+  macos:bundle:
+    desc: Build the macOS window and assemble Suds.app in target/suds-macos/app
+    cmds:
+      - task: macos:build
+      # The script replaces no bundle, so each assembly starts from an empty directory.
+      - rm -rf target/suds-macos/app
+      - mkdir -p target/suds-macos/app
+      - sh apps/macos/bundle.sh "$(cargo pkgid --locked -p suds-macos | sed 's/.*@//')" apps/macos/.build/release/Suds target/suds-macos/app
+
   macos:test:
     desc: Run the tests of the macOS window, which open no window
     cmds:

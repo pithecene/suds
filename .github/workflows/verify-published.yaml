@@ -74,7 +74,8 @@ jobs:
           fi
 
       # Each Linux archive holds the desktop application as bin/suds-desktop (docs/guides/desktop.md), from v0.1.5 on.
-      # The releases v0.1.0 to v0.1.4 packed the command-line program alone.
+      # The releases v0.1.0 to v0.1.4 packed the command-line program alone. Each macOS archive after v0.1.13 holds
+      # Suds.app, and the earlier ones packed the command-line program alone.
       - name: 🧪 Run the Archive's Command
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -82,6 +83,11 @@ jobs:
           set --
           if [ "$RUNNER_OS" = Linux ] && [ "$(printf '%s\n%s\n' v0.1.4 "$TAG" | sort -V | tail -n 1)" != v0.1.4 ]; then
             set -- desktop
+          fi
+          if [ "$RUNNER_OS" = macOS ] && [ "$(printf '%s\n%s\n' v0.1.13 "$TAG" | sort -V | tail -n 1)" != v0.1.13 ]; then
+            # The tag names the commit that the archive's programs must state.
+            git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            set -- app "$(git rev-parse "${TAG}^{commit}")"
           fi
           sh .github/scripts/archive-smoke.sh "$RUNNER_TEMP/archives/suds-${TAG#v}-${PLATFORM}.tar.gz" "${TAG#v}" "$@"
 

@@ -31,9 +31,11 @@ one command installs the newest release:
 mise use -g github:pithecene/suds
 ```
 
-An archive for Linux holds the desktop application too.
-[The desktop guide](docs/guides/desktop.md) describes how its script adds
-the application to the desktop's menu.
+An archive for Linux holds the desktop application too, and an archive for
+macOS holds the application `Suds.app`.
+[The desktop guide](docs/guides/desktop.md) describes how the Linux script
+adds the application to the desktop's menu, and how the macOS installer
+copies `Suds.app` into a directory.
 
 ---
 
@@ -153,8 +155,8 @@ file format.
   and arm64.
 - The desktop application runs on Linux. Decision
   [0005](docs/decisions/0005-macos-window.md) proposes a native window for
-  macOS. That window builds from source with `task macos:build`, and no
-  release holds it.
+  macOS. Each release after 0.1.13 holds that window as `Suds.app`, with
+  an ad-hoc signature and no notarization.
 
 ---
 

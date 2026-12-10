@@ -143,6 +143,43 @@ identifier `suds`. The window draws no menu bar on Linux. Its first card
 carries the two buttons, to measure again and to show About. The Tab key
 reaches each button, and Return or Space presses it.
 
+An archive of a release for macOS holds the window as
+`share/suds/macos/Suds.app`, beside the program `install`. The program
+copies the app into a directory that a person names:
+
+```sh
+"$(mise where github:pithecene/suds)/share/suds/macos/install" ~/Applications
+```
+
+When the directory holds Suds already, the installer stops and names that
+app's version. The option `--replace` puts the archive's app in its place
+and moves the installed app to the Trash, and `--remove` moves the
+installed app to the Trash alone. Foundation's Trash serves both from
+macOS 14 on. The installer finishes and checks each copy under a private
+name first: the copy must hold its executable and a valid seal before it
+takes the app's place. One rename then publishes it. When another item
+took the installed app's place meanwhile, the rename moves that item into
+the private directory, where it stays, and the output names it. A copy
+that fails partway leaves nothing behind. The installer acts
+only on a bundle with the identifier `sh.pithecene.suds`, and it follows
+no symbolic link inside the directory, the bundle's `Info.plist` included.
+The system resolves the directory's path once, when the installer opens
+it, and every later step acts in the directory that it opened, whose
+path the output names. The installer acts only in a directory that the
+person owns, under directories of that person or of the system. No group
+or other account may write any of them, and no volume on the way may
+ignore ownership. Their access control entries may allow neither adding,
+deleting, or renaming an entry, nor changing the directory's owner or its
+list. `~/Applications` passes, and `/Applications`, where
+every administrator may write, does not. No setting, journal, registry, reading, or schedule changes, so the data in
+`~/Library/Application Support/Suds` stays. From a checkout, `task
+macos:bundle` assembles the app in `target/suds-macos/app`, and a second
+argument names that app to the installer.
+
+The app runs on macOS 14 and later, on Apple silicon. It carries an ad-hoc
+signature: no Developer ID signs it, and Apple has not notarized it, so
+Gatekeeper's assessment rejects it.
+
 About states the version, the commit of the build with its date, the
 copyright of Pithecene LLC, the licence, and the toolkit's attribution.
 The crate `suds-build` holds that text, and `suds --version` prints the
@@ -368,5 +405,5 @@ command line.
 - The window shows no inspection of a root and plans no move of a
   Downloads entry. The web-view application of decision 0001 held both
   and left the repository, and the command line serves both.
-- The macOS window builds from source alone. No release holds it, and it
-  has no application bundle, no icon, and no installer.
+- The archive's check reads the macOS app's bundle without opening it.
+  No evidence shows the app opening from the Finder.

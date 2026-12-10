@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **The macOS archive holds Suds.app**: the release archive for macOS holds the window as `share/suds/macos/Suds.app`, for macOS 14 and later, with an ad-hoc signature. The program `install` beside it installs the app in a directory that a person names, replaces it, or moves it to the Trash. It keeps every setting and record of Suds. Before this change the macOS window built from source alone.
+
 ### Fixed
 
 - **The macOS window survives a list that shrinks**: each row of the macOS window's lists receives its own value, so a filter that hides the selected checkout redraws the detail. Before this change such a filter ended the application with an index out of range.

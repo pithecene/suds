@@ -84,20 +84,91 @@ final class Directory {
         return Identity(device: status.st_dev, inode: status.st_ino)
     }
 
-    /// Refuses a directory that another account may change. There, another account could
-    /// replace an entry between a check and the step that the check guards, so the installer
-    /// acts only in a directory that its user owns and that no group or other account may
-    /// write.
-    func requireOwnedByUserAlone() throws {
-        var status = stat()
-        guard fstat(descriptor, &status) == 0 else {
+    /// Refuses a directory whose path another account may change, because that account could
+    /// replace or redirect an entry between a check and the step that the check guards.
+    /// `trustedPathRule` states what the directory and each one above it must satisfy.
+    func requireTrustedPath() throws {
+        var current = dup(descriptor)
+        guard current >= 0 else {
             throw Refusal("cannot read \(path): \(lastReason())")
         }
-        guard status.st_uid == geteuid(), status.st_mode & (S_IWGRP | S_IWOTH) == 0 else {
-            throw Refusal(
-                "\(path) is open to changes by another account. The installer acts only in a directory that its user owns and that no other account may write, such as ~/Applications."
-            )
+        defer {
+            close(current)
         }
+        var level = 0
+        while true {
+            var status = stat()
+            guard fstat(current, &status) == 0 else {
+                throw Refusal("cannot read \(path) or a directory above it: \(lastReason())")
+            }
+            let shown = level == 0 ? path : "the directory \(level) above \(path)"
+            var volume = statfs()
+            guard fstatfs(current, &volume) == 0 else {
+                throw Refusal("cannot read the volume of \(shown): \(lastReason())")
+            }
+            guard volume.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0 else {
+                throw Refusal("\(shown) lies on a volume that ignores ownership. \(Self.trustedPathRule)")
+            }
+            let owners: [uid_t] = level == 0 ? [geteuid()] : [geteuid(), 0]
+            guard owners.contains(status.st_uid), status.st_mode & (S_IWGRP | S_IWOTH) == 0 else {
+                throw Refusal("\(shown) is open to changes by another account. \(Self.trustedPathRule)")
+            }
+            guard try !Self.accessControlGrantsChanges(current, shown: shown) else {
+                throw Refusal("\(shown) grants changes to another account through its access control list. \(Self.trustedPathRule)")
+            }
+            let parent = openat(current, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard parent >= 0 else {
+                throw Refusal("cannot open the directory above \(shown): \(lastReason())")
+            }
+            var above = stat()
+            guard fstat(parent, &above) == 0 else {
+                let reason = lastReason()
+                close(parent)
+                throw Refusal("cannot read the directory above \(shown): \(reason)")
+            }
+            if above.st_dev == status.st_dev && above.st_ino == status.st_ino {
+                close(parent)
+                return
+            }
+            close(current)
+            current = parent
+            level += 1
+        }
+    }
+
+    static let trustedPathRule =
+        "The installer acts only in a directory that its user owns, under directories of that user or of the system, where no other account may write, such as ~/Applications."
+
+    /// Whether an allowing entry of the directory's access control list lets an account add,
+    /// delete, or rename entries, or change the list or the owner.
+    static func accessControlGrantsChanges(_ directory: Int32, shown: String) throws -> Bool {
+        guard let list = acl_get_fd_np(directory, ACL_TYPE_EXTENDED) else {
+            if errno == ENOENT {
+                return false
+            }
+            throw Refusal("cannot read the access control list of \(shown): \(lastReason())")
+        }
+        defer {
+            acl_free(UnsafeMutableRawPointer(list))
+        }
+        let changes: [acl_perm_t] = [
+            ACL_ADD_FILE, ACL_ADD_SUBDIRECTORY, ACL_DELETE_CHILD, ACL_DELETE, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER,
+        ]
+        var entry: acl_entry_t?
+        var which = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(list, which, &entry) == 0 {
+            which = ACL_NEXT_ENTRY.rawValue
+            var tag = acl_tag_t(0)
+            var permissions: acl_permset_t?
+            guard let entry, acl_get_tag_type(entry, &tag) == 0, acl_get_permset(entry, &permissions) == 0, let permissions
+            else {
+                throw Refusal("cannot read an entry of the access control list of \(shown): \(lastReason())")
+            }
+            if tag == ACL_EXTENDED_ALLOW, changes.contains(where: { acl_get_perm_np(permissions, $0) == 1 }) {
+                return true
+            }
+        }
+        return false
     }
 
     /// The directory's path as the system states it now, or the path that it had when the
@@ -105,7 +176,7 @@ final class Directory {
     var currentPath: String {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(descriptor, F_GETPATH, &buffer) != -1 else {
-            return path
+            return "\(path), its last known path, as the system states no current one: \(lastReason())"
         }
         return String(cString: buffer)
     }
@@ -292,7 +363,7 @@ public struct Installer {
         }
 
         let place = try Self.openOrCreate(directory)
-        try place.requireOwnedByUserAlone()
+        try place.requireTrustedPath()
         let target = "\(place.path)/\(Self.bundleName)"
         let existing = try place.identity(of: Self.bundleName)
         var old: Facts?
@@ -380,7 +451,7 @@ public struct Installer {
             throw Refusal("name the directory by a path that is not empty")
         }
         let place = try Directory(opening: directory)
-        try place.requireOwnedByUserAlone()
+        try place.requireTrustedPath()
         let target = "\(place.path)/\(Self.bundleName)"
         guard let found = try place.identity(of: Self.bundleName) else {
             throw Refusal("\(place.path) holds no \(Self.bundleName)")
@@ -402,24 +473,24 @@ public struct Installer {
             held = try staging.identity(of: Self.bundleName)
         } catch {
             try Self.putBack(staging: staging, place: place, because: "\(error)")
-            throw Refusal("cannot read the moved \(target), which stays: \(error)")
+            throw Refusal("cannot read the moved app, which stays at \(place.currentPath)/\(Self.bundleName): \(error)")
         }
         guard held == found else {
             try Self.putBack(staging: staging, place: place, because: "it changed while the installer read it")
-            throw Refusal("\(target) changed while the installer read it, and it stays")
+            throw Refusal("\(target) changed while the installer read it, and it stays at \(place.currentPath)/\(Self.bundleName)")
         }
         let moved: URL
         do {
             moved = try staging.url(Self.bundleName)
         } catch {
             try Self.putBack(staging: staging, place: place, because: "\(error)")
-            throw Refusal("\(target) stays: \(error)")
+            throw Refusal("the app stays at \(place.currentPath)/\(Self.bundleName): \(error)")
         }
         do {
             try trash(moved)
         } catch {
             try Self.putBack(staging: staging, place: place, because: "the Trash refused it: \(error.localizedDescription)")
-            throw Refusal("the Trash refused \(target), which stays: \(error.localizedDescription)")
+            throw Refusal("the Trash refused the app, which stays at \(place.currentPath)/\(Self.bundleName): \(error.localizedDescription)")
         }
         return "moved Suds \(facts.version) from \(target) to the Trash"
     }
@@ -435,7 +506,8 @@ public struct Installer {
         var status = stat()
         if stat(directory, &status) != 0 && errno == ENOENT {
             do {
-                try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(
+                    atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
             } catch {
                 throw Refusal("cannot create \(directory): \(error.localizedDescription)")
             }

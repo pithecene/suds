@@ -47,6 +47,32 @@ final class Place {
         try FileManager.default.contentsOfDirectory(atPath: trashed.path).count
     }
 
+    /// Expects the installer to refuse `app`, and the directory to hold no app afterwards.
+    func expectNoInstall(of app: String, says text: String) {
+        #expect {
+            try installer.install(app, into: directory, replacing: false)
+        } throws: { error in
+            refusal(error, says: text)
+        }
+        #expect(!FileManager.default.fileExists(atPath: target))
+    }
+
+    /// Expects a replacement and a removal to refuse, and the installed Suds 0.1.12 to stay.
+    func expectInstalledAppStays(says text: String) throws {
+        #expect {
+            try installer.install(try app("new"), into: directory, replacing: true)
+        } throws: { error in
+            refusal(error, says: text)
+        }
+        #expect {
+            try installer.remove(from: directory)
+        } throws: { error in
+            refusal(error, says: text)
+        }
+        #expect(try version(at: target) == "0.1.12")
+        #expect(try trashCount() == 0)
+    }
+
     /// The staging directories that a run left behind.
     func staging() throws -> [String] {
         guard FileManager.default.fileExists(atPath: directory) else {
@@ -183,7 +209,7 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         #expect(try place.trashCount() == 0)
     }
 
-    @Test(arguments: ["Su\u{0}ds", "Suds/\u{301}x", ".."])
+    @Test(arguments: ["Suds\u{0}suffix", "Suds/\u{301}x", ".."])
     func anExecutableNameThatIsNoSingleEntryIsNoExecutable(name: String) throws {
         let place = try Place()
         let app = try place.app("named \(UUID().uuidString)")
@@ -192,31 +218,34 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         var plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         plist["CFBundleExecutable"] = name
         try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0).write(to: URL(fileURLWithPath: plistPath))
-        #expect {
-            try place.installer.install(app, into: place.directory, replacing: false)
-        } throws: { error in
-            refusal(error, says: "holds no executable")
-        }
-        #expect(!FileManager.default.fileExists(atPath: place.target))
+        place.expectNoInstall(of: app, says: "holds no executable")
     }
 
     @Test func aDirectoryThatAGroupMayWriteIsRefused() throws {
         let place = try Place()
         _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
         try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: place.directory)
-        #expect {
-            try place.installer.install(try place.app("new"), into: place.directory, replacing: true)
-        } throws: { error in
-            refusal(error, says: "open to changes by another account")
-        }
-        #expect {
-            try place.installer.remove(from: place.directory)
-        } throws: { error in
-            refusal(error, says: "open to changes by another account")
-        }
-        #expect(try place.version(at: place.target) == "0.1.12")
-        #expect(try place.trashCount() == 0)
+        try place.expectInstalledAppStays(says: "open to changes by another account")
         #expect(try place.staging().isEmpty)
+    }
+
+    @Test func aDirectoryAboveThatAGroupMayWriteIsRefused() throws {
+        let place = try Place()
+        let app = try place.app("archive")
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: place.root.path)
+        place.expectNoInstall(of: app, says: "the directory 1 above")
+    }
+
+    @Test func anAccessControlEntryThatGrantsChangesIsRefused() throws {
+        let place = try Place()
+        _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
+        let grant = Process()
+        grant.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        grant.arguments = ["+a", "group:everyone allow add_file,delete_child", place.directory]
+        try grant.run()
+        grant.waitUntilExit()
+        try #require(grant.terminationStatus == 0)
+        try place.expectInstalledAppStays(says: "access control list")
     }
 
     @Test func aStagedCopyWithABrokenSealReplacesNothing() throws {

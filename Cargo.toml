@@ -53,3 +53,9 @@ i-slint-backend-testing = "=1.19.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+# Each worktree keeps its own build directory. On one macOS workstation the incremental
+# cache held 1.75 of the 4.33 GiB that a test build and one rebuild left there, and without
+# it a rebuild after a one-line change in suds-core took 40 seconds in place of 14.
+[profile.dev]
+incremental = false

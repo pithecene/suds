@@ -400,6 +400,22 @@ func refusal(_ error: any Error, says text: String) -> Bool {
         }
     }
 
+    @Test func aDirectoryRenamedDuringAReplacementIsNamedByItsNewPath() throws {
+        let place = try Place()
+        _ = try place.installer.install(try place.app("old", version: "0.1.12"), into: place.directory, replacing: false)
+        let moved = place.root.appendingPathComponent("Moved").path
+        let trashed = place.trashed
+        // The Trash runs after the new app is in place, so a rename here comes after every lookup.
+        let renaming = Installer { item in
+            try FileManager.default.moveItem(at: item, to: trashed.appendingPathComponent(UUID().uuidString))
+            try FileManager.default.moveItem(atPath: place.directory, toPath: moved)
+        }
+        let message = try renaming.install(try place.app("new"), into: place.directory, replacing: true)
+        #expect(message.hasPrefix("installed Suds 0.1.13 at "))
+        #expect(message.contains("/Moved/Suds.app, and Suds 0.1.12 went to the Trash"))
+        #expect(try place.version(at: "\(moved)/Suds.app") == "0.1.13")
+    }
+
     @Test(arguments: [("077", 0o700), ("002", 0o755)])
     func eachDirectoryThatTheInstallerCreatesTakesTheUmask(mask: String, mode: Int) throws {
         let place = try Place()

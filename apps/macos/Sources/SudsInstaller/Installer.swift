@@ -423,7 +423,7 @@ public struct Installer {
             try rename(Self.bundleName, in: staging, to: Self.bundleName, in: place, flags: UInt32(RENAME_EXCL))
             handedOn = true
             try Self.confirm(target, holds: copied, in: place)
-            return "installed Suds \(new.version) at \(target)"
+            return "installed Suds \(new.version) at \(place.located(Self.bundleName))"
         }
         try rename(Self.bundleName, in: staging, to: Self.bundleName, in: place, flags: UInt32(RENAME_SWAP))
         handedOn = true
@@ -457,7 +457,7 @@ public struct Installer {
                 "installed Suds \(new.version) at \(place.located(Self.bundleName)), and Suds \(old.version) stays at \(staging.located(Self.bundleName)): the Trash refused it: \(error.localizedDescription)"
             )
         }
-        return "installed Suds \(new.version) at \(target), and Suds \(old.version) went to the Trash"
+        return "installed Suds \(new.version) at \(place.located(Self.bundleName)), and Suds \(old.version) went to the Trash"
     }
 
     /// Moves the Suds in the directory that `directory` names to the Trash.

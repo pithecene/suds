@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{Budget, BudgetTracker};
+use crate::coordination::Mutation;
 use crate::development::{self, DevelopmentScan, Environment, Store, StoreClass, StoreStatus};
 use crate::go_cache::{Eviction, USE_PRECISION_SECONDS, inside_checkout};
 use crate::helper::{HelperPolicy, HelperRunner, HelperSpec};
@@ -563,7 +564,11 @@ impl Trim {
             .any(|line| line.trim_end().ends_with(&refusal))
     }
 
-    fn run(&self, tracker: &Arc<BudgetTracker>) -> Result<(), TrimFailure> {
+    fn run(
+        &self,
+        tracker: &Arc<BudgetTracker>,
+        before_start: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
         if let Some(reason) = self.refusal() {
@@ -597,7 +602,18 @@ impl Trim {
                 "the plan bound no program to the trim, so the run starts none".to_owned(),
             ));
         };
+        // Every check passed, so the trim will start its program. Only now may a pass in progress take the mark, which
+        // a trim that Suds refused would spend for nothing.
+        before_start().map_err(TrimFailure::Refused)?;
+        // The gate read and wrote the cursors, and a stop during it holds the trim before its program starts.
+        if tracker.is_stopped() {
+            return Err(TrimFailure::Stopped(
+                "the run's budget stopped before the trim started".to_owned(),
+            ));
+        }
         let program = PathBuf::from(command.get_program());
+        // The program shares the process group of Suds, so a terminal's interrupt reaches it and its workers, and
+        // the hold on the maintenance lock ends with them.
         let output = command.output().map_err(|err| {
             TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
         })?;
@@ -858,6 +874,14 @@ pub struct EngineUsage {
 /// Asks the container engine for its disk usage. The engine reports each
 /// size as a decimal figure with a unit.
 pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
+    // An interrupt that comes after a trim's program exits reaches no program, so the query after the trim starts
+    // only while no interrupt stands.
+    if crate::helper::is_globally_cancelled() {
+        return Err(format!(
+            "a termination signal came before {} system df started",
+            docker.display()
+        ));
+    }
     let output = Command::new(docker)
         .args(["system", "df", "--verbose", "--format", "{{json .}}"])
         .output()
@@ -2378,17 +2402,32 @@ pub struct TrimOutcome {
     pub failure: Option<String>,
 }
 
-/// Runs each trim of `plan` and measures each store again. The `measure`
-/// function returns a store's size after its trim. One failure leaves the
-/// other trims to proceed, and a journal failure stops the run.
+/// Runs each trim of `plan` and measures each store again through `measure`. Each trim first asks `mutation`, which
+/// refuses it where a pass that counted the store cannot take its mark. One failure leaves the other trims to
+/// proceed, and a journal failure stops the run.
 pub fn apply(
     journal: &mut Journal,
     plan: &StoresPlan,
     authority: Authority,
+    mutation: &mut Mutation,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
-    apply_with_tracker(journal, plan, authority, &tracker, true, measure)
+    apply_gated(
+        journal,
+        plan,
+        authority,
+        &tracker,
+        true,
+        measure,
+        &mut |entry| {
+            mutation.before_store_removal(
+                &entry.id,
+                entry.path.as_ref().map(|path| path.as_path()),
+                entry.identity,
+            )
+        },
+    )
 }
 
 /// Like [`apply`], checking `tracker` before each entry and optionally
@@ -2413,8 +2452,9 @@ pub fn apply_with_tracker(
     )
 }
 
-/// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal. A
-/// failure of that call refuses the eviction, which then removes nothing.
+/// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal, and
+/// for a trim through another program immediately before the program starts. A failure of that call refuses the
+/// trim, which then removes nothing.
 pub fn apply_gated(
     journal: &mut Journal,
     plan: &StoresPlan,
@@ -2533,7 +2573,7 @@ fn run_trim(
                 crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
                 crate::go_cache::EvictionFailure::Stopped(reason) => TrimFailure::Stopped(reason),
             }),
-        Decision::Trim { trim } => trim.run(tracker),
+        Decision::Trim { trim } => trim.run(tracker, &mut || before_removal(entry)),
         _ => Ok(()),
     };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.

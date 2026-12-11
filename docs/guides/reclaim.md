@@ -110,3 +110,19 @@ plan, the authority for the run, and each removal or refusal. When Suds
 finds a local remote-tracking reference that contains the released head at
 removal, the journal records it. The `suds journal` command lists the run
 with its removals. A removal has no undo.
+
+The run takes the maintenance lock before it opens the journal, as
+maintenance does, and holds the lock to its end. It waits while a
+maintenance run holds the lock, and no maintenance run measures while it
+removes. Immediately before each removal, it marks each maintenance pass in
+progress that counted what the removal changes, in either mode, and syncs
+the state directory. A pass counted the removal when it completed the
+candidate's checkout or, for a linked checkout, its main checkout. It also
+counted the removal when a root that it walks lies inside the checkout and
+overlaps the removal, since it then counted that root's contents as
+workspace bytes. A pass walks only the roots that lie beneath no other of
+its roots. The removal counts as well when it overlaps a store whose size
+the pass recorded. The run refuses
+the candidate when it cannot read a pass, write its mark, or sync the
+directory, and an interrupt during the mark holds the removal. The desktop
+application's reclaim follows the same rule.

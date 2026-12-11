@@ -7,14 +7,16 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use suds_core::budget::{Budget, BudgetTracker};
+use suds_core::coordination::Mutation;
 use suds_core::development::{DevelopmentScan, Ecosystem, Store, StoreClass, StoreStatus};
 use suds_core::model::Measure;
 use suds_core::organize::journal::{Journal, JournalState, RunKind, RunStatus, read};
 use suds_core::reclaim::execute::Authority;
+use suds_core::state::Directories;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
     DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, ProgramSelection, Programs, StoreOutcome,
-    StoresPlan, StoresReport, TrimState, apply, apply_with_tracker, bind_programs,
+    StoresPlan, StoresReport, TrimState, apply, apply_gated, apply_with_tracker, bind_programs,
     builder_budget_option, measure_after, plan_stores,
 };
 use tempfile::TempDir;
@@ -420,9 +422,13 @@ fn reports_the_volumes_in_use_and_trims_none() {
 
     let journal_dir = stubs.dir.path().join("journal");
     let mut journal = Journal::open(&journal_dir).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        Ok(entry.budget_bytes.unwrap_or(0))
-    })
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
+    )
     .unwrap();
     assert!(
         report
@@ -490,9 +496,13 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
     let plan = plan(&every_store(&stubs), &stubs.programs(), NOW);
     let journal_dir = stubs.dir.path().join("journal");
     let mut journal = Journal::open(&journal_dir).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        Ok(entry.budget_bytes.unwrap_or(0))
-    })
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
+    )
     .unwrap();
     drop(journal);
 
@@ -669,7 +679,14 @@ fn a_command_receives_the_bytes_of_a_path_that_is_not_utf8() {
     let plan = plan(&scanned, &programs, NOW);
     assert_eq!(plan.entries[0].path.as_ref().unwrap().as_path(), store_path);
     let mut journal = Journal::open(&root.join("journal")).unwrap();
-    apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
     assert_eq!(fs::read_to_string(&log).unwrap(), "found\n");
 }
 
@@ -866,7 +883,14 @@ fn a_pip_trim_refuses_a_link_that_appears_after_the_plan() {
     fs::remove_dir(store_path.join("http-v2")).unwrap();
     std::os::unix::fs::symlink(root.join("outside"), store_path.join("http-v2")).unwrap();
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
 
     // The run checks again before the program starts, so pip never runs,
     // while the engine's own trims proceed.
@@ -894,7 +918,14 @@ fn a_pip_trim_refuses_a_store_that_became_a_link_after_the_plan() {
     fs::remove_dir_all(&store_path).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &store_path).unwrap();
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
 
     let failure = pip_failure(&stubs, &report);
     assert!(failure.contains("symbolic link"), "{failure}");
@@ -924,13 +955,19 @@ fn reports_each_stores_state_apart() {
     let plan = plan(&every_store(&stubs), &programs, NOW);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
     // The store of uv keeps its size after its trim, and every other trimmed store meets its budget.
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        if entry.id == "uv.cache" {
-            Ok(entry.measured_bytes.unwrap())
-        } else {
-            Ok(entry.budget_bytes.unwrap_or(0))
-        }
-    })
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |entry| {
+            if entry.id == "uv.cache" {
+                Ok(entry.measured_bytes.unwrap())
+            } else {
+                Ok(entry.budget_bytes.unwrap_or(0))
+            }
+        },
+    )
     .unwrap();
 
     assert_eq!(report.stores.len(), plan.entries.len());
@@ -978,7 +1015,14 @@ fn a_failed_check_of_an_eviction_reads_as_blocked() {
     absent.stores[0].path = PathBuf::from("/stores/absent");
     let plan = plan(&absent, &stubs.programs(), NOW);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
     let go = outcome(&report, "go.build-cache");
     assert_eq!(go.state, TrimState::Blocked);
     assert_eq!(go.deficit_bytes, Some(82 * GIB - go.budget_bytes.unwrap()));
@@ -1024,7 +1068,14 @@ fn an_unreadable_store_reads_as_not_measured() {
         NOW,
     );
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
     let uv = outcome(&report, "uv.cache");
     assert_eq!(uv.state, TrimState::NotMeasured);
     assert_eq!(uv.measured_bytes, None);
@@ -1048,9 +1099,13 @@ fn trim_through_shim(stubs: &Stubs, program_named: &str) -> StoresReport {
     let conan_store = store("conan.cache", Ecosystem::Conan, 25, StoreStatus::Present);
     let plan = plan(&scan(vec![conan_store]), &programs, NOW);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        Ok(entry.budget_bytes.unwrap_or(0))
-    })
+    apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
+    )
     .unwrap()
 }
 
@@ -1268,7 +1323,14 @@ impl FakeMise {
     /// Applies `plan` with a journal of its own, and returns the outcome of the pnpm store.
     fn apply(&self, stubs: &Stubs, plan: &StoresPlan, journal: &str) -> StoreOutcome {
         let mut journal = Journal::open(&stubs.dir.path().join(journal)).unwrap();
-        let report = apply(&mut journal, plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+        let report = apply(
+            &mut journal,
+            plan,
+            Authority::Person,
+            &mut coordinated().mutation,
+            &mut |_| Ok(0),
+        )
+        .unwrap();
         outcome(&report, "pnpm.store").clone()
     }
 
@@ -1987,7 +2049,14 @@ fn npm_runs_its_entry_point_under_its_installations_node() {
     assert_eq!(trim.bound[0].lookup.as_path(), node.join("bin/node"));
     assert_eq!(trim.entry.as_ref().unwrap().as_path(), cli);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
     let ran = mise.log();
     assert!(ran.contains("npm-cli cache clean --force"), "{ran}");
     assert!(!ran.contains("launcher ran"), "{ran}");
@@ -2328,7 +2397,14 @@ fn a_distribution_launcher_removed_after_the_plan_refuses_the_trim() {
     assert_eq!(trim_of_plan(&plan, "npm.cache").bound.len(), 3);
     fs::remove_file(node.join("bin/npm")).unwrap();
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
-    let report = apply(&mut journal, &plan, Authority::Person, &mut |_| Ok(0)).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
     assert_eq!(outcome(&report, "npm.cache").state, TrimState::Blocked);
 }
 
@@ -2735,4 +2811,237 @@ fn a_run_cancelled_at_the_first_removal_stops_its_eviction() {
     assert_eq!(outcome.state, TrimState::Stopped, "{outcome:?}");
     assert!(entries.iter().all(|path| path.exists()));
     assert_eq!(tracker.entries_visited(), 0);
+}
+
+/// A run of removals whose state directory holds no pass, so a removal marks nothing.
+struct Coordinated {
+    mutation: Mutation,
+    _state: TempDir,
+}
+
+fn coordinated() -> Coordinated {
+    let state = TempDir::new().unwrap();
+    let directories = Directories {
+        state: state.path().to_path_buf(),
+        config: state.path().to_path_buf(),
+    };
+    Coordinated {
+        mutation: Mutation::begin(&directories).unwrap(),
+        _state: state,
+    }
+}
+
+/// A store of ccache at its own directory, and the ccache whose trim copies the observation's pass to `copied` as
+/// the trim starts.
+fn ccache_trim_copying(root: &Path, observation: &Path, copied: &Path) -> StoresPlan {
+    let body = format!(
+        "/bin/cat \"{}\" > \"{}\"",
+        observation.display(),
+        copied.display()
+    );
+    ccache_trim(root, &body)
+}
+
+/// A store of ccache at its own directory, and the ccache whose trim runs the shell commands `body`.
+fn ccache_trim(root: &Path, body: &str) -> StoresPlan {
+    let store_path = root.join("ccache-store");
+    fs::create_dir_all(&store_path).unwrap();
+    let ccache = root.join("ccache");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\n{body}\n"
+    );
+    program(&ccache, &script, "755");
+    let mut scanned = scan(vec![store(
+        "ccache.cache",
+        Ecosystem::Ccache,
+        12,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path.clone_from(&store_path);
+    let programs = Programs {
+        ccache,
+        ..Stubs::new().programs()
+    };
+    plan(&scanned, &programs, NOW)
+}
+
+/// The resolved root of `dir`, and the state directories beneath it.
+fn root_and_state(dir: &TempDir) -> (PathBuf, Directories) {
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let state = Directories {
+        state: root.join("state"),
+        config: root.join("state"),
+    };
+    fs::create_dir_all(&state.state).unwrap();
+    (root, state)
+}
+
+/// A person's trim of the store of ccache, coordinated through `state`, whose program copies the observation's pass
+/// to `copied`.
+fn trim_ccache_under(root: &Path, state: &Directories, copied: &Path) -> StoresReport {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let plan = ccache_trim_copying(root, &state.maintain_cursor(Observe), copied);
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut Mutation::begin(state).unwrap(),
+        &mut |_| Ok(0),
+    )
+    .unwrap()
+}
+
+/// A pass in progress in `mode` that completed the store of ccache.
+fn pass_through_ccache(
+    mode: suds_core::state::MaintainCursorMode,
+) -> suds_core::state::MaintainCursor {
+    suds_core::state::MaintainCursor {
+        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+        mode,
+        roots: Vec::new(),
+        completed_checkouts: Vec::new(),
+        pending_checkouts: Vec::new(),
+        completed_stores: vec!["ccache.cache".to_owned()],
+        discovered_machine_paths: Vec::new(),
+        accumulated_usage_bytes: 1,
+        workspaces_counted: false,
+        had_errors: false,
+        measurement_invalidated: false,
+        dedup: suds_core::state::CursorDedup::default(),
+        updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures: Vec::new(),
+    }
+}
+
+/// A person's trim through another program changes what each pass in progress counted, so both passes take the
+/// stale mark, and the mark reaches the disk before the program starts.
+#[test]
+fn a_persons_trim_marks_each_pass_that_counted_its_store_before_the_program_starts() {
+    use suds_core::state::MaintainCursorMode::{Observe, Reclaim};
+    let dir = TempDir::new().unwrap();
+    let (root, state) = root_and_state(&dir);
+    for mode in [Observe, Reclaim] {
+        suds_core::state::write_maintain_cursor(
+            &state.maintain_cursor(mode),
+            &pass_through_ccache(mode),
+        )
+        .unwrap();
+    }
+    let copied = root.join("copied");
+    let report = trim_ccache_under(&root, &state, &copied);
+    assert_eq!(outcome(&report, "ccache.cache").state, TrimState::Freed);
+    let seen = fs::read_to_string(&copied).unwrap();
+    assert!(seen.contains("\"measurement_invalidated\": true"), "{seen}");
+    for mode in [Observe, Reclaim] {
+        let pass = suds_core::state::read_maintain_cursor(&state.maintain_cursor(mode)).unwrap();
+        assert!(pass.measurement_invalidated, "{mode:?}");
+    }
+}
+
+/// An observation that Suds cannot read may hold a pass that counted the store, so a person's trim refuses the store
+/// and starts no program.
+#[test]
+fn a_persons_trim_refuses_its_store_while_the_observation_cannot_be_read() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let dir = TempDir::new().unwrap();
+    let (root, state) = root_and_state(&dir);
+    std::os::unix::fs::symlink(root.join("elsewhere.json"), state.maintain_cursor(Observe))
+        .unwrap();
+    let copied = root.join("copied");
+    let report = trim_ccache_under(&root, &state, &copied);
+    let ccache = outcome(&report, "ccache.cache");
+    assert!(ccache.reason.is_some(), "{ccache:?}");
+    assert_ne!(ccache.state, TrimState::Freed);
+    assert!(!copied.exists());
+}
+
+/// A trim that its own checks refuse changes nothing, so it leaves the pass that counted its store unmarked.
+#[test]
+fn a_trim_that_its_checks_refuse_leaves_the_pass_unmarked() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let dir = TempDir::new().unwrap();
+    let (root, state) = root_and_state(&dir);
+    suds_core::state::write_maintain_cursor(
+        &state.maintain_cursor(Observe),
+        &pass_through_ccache(Observe),
+    )
+    .unwrap();
+    let copied = root.join("copied");
+    let plan = ccache_trim_copying(&root, &state.maintain_cursor(Observe), &copied);
+    // Another file takes the place of the program that the plan bound.
+    fs::remove_file(root.join("ccache")).unwrap();
+    program(&root.join("ccache"), "#!/bin/sh\nexit 0\n", "755");
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut Mutation::begin(&state).unwrap(),
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    assert_ne!(outcome(&report, "ccache.cache").state, TrimState::Freed);
+    let pass = suds_core::state::read_maintain_cursor(&state.maintain_cursor(Observe)).unwrap();
+    assert!(!pass.measurement_invalidated);
+}
+
+/// A stop while the gate marks the passes holds the trim before its program starts.
+#[test]
+fn a_stop_during_the_gate_holds_the_trims_program() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ran = root.join("ran");
+    let plan = ccache_trim(&root, ": > \"${0%/*}/ran\"");
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply_gated(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+        &mut |_| {
+            tracker.cancel();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let ccache = outcome(&report, "ccache.cache");
+    assert_eq!(ccache.state, TrimState::Stopped, "{ccache:?}");
+    assert!(!ran.exists());
+}
+
+/// An interrupt that comes after a Docker trim's program exits reaches no program, so the query of Docker's usage
+/// after the trim does not start. The interrupt's flag is process-wide, so the scenario runs alone in a process of its
+/// own.
+#[test]
+fn an_interrupt_holds_the_query_of_dockers_usage() {
+    support::run_alone("an_interrupt_holds_the_query_of_dockers_usage_alone");
+}
+
+#[test]
+#[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
+fn an_interrupt_holds_the_query_of_dockers_usage_alone() {
+    if std::env::var_os(support::ALONE).is_none() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let docker = root.join("docker");
+    program(
+        &docker,
+        "#!/bin/sh\n: > \"${0%/*}/asked\"\necho '{}'\n",
+        "755",
+    );
+    suds_core::helper::request_global_cancel();
+    let usage = suds_core::stores::engine_usage(&docker);
+    assert!(
+        usage
+            .as_ref()
+            .is_err_and(|failure| failure.contains("termination signal")),
+        "{usage:?}"
+    );
+    assert!(!root.join("asked").exists());
 }

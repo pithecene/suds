@@ -106,6 +106,25 @@ files no longer exists or another file stands in its place, and no other
 program stands in. A file replaced between the apply's last check and the
 program's start escapes that check, since Suds starts a program by its path.
 
+The apply holds the maintenance lock from its first trim to its end. It
+waits while a maintenance run holds the lock, and no maintenance run
+measures while it trims. Immediately before each program starts, and before
+the first entry of Go's build cache goes, it marks each maintenance pass in
+progress that counted the store, in either mode, and syncs the state
+directory. It refuses the store when it cannot read a pass, write its mark,
+or sync the directory. The mark comes only after the program passes its own
+checks, so a trim that its checks refuse marks nothing. A refusal by the
+mark itself, as when Suds marks one pass and cannot mark the other, keeps
+the mark that it wrote, which costs that pass only a new measurement.
+
+The apply holds the lock until each program exits. Each program shares
+the process group of Suds. While Suds runs in the terminal's foreground,
+a terminal's interrupt reaches the program and each process that it
+starts in that group. A process that leaves the group or ignores the
+interrupt can keep the apply waiting. Once Suds has seen an interrupt, the
+apply starts no further query of Docker's usage. No scheduled run starts a
+program of this kind.
+
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a
 project, so no file of the store holds a second link. The trim then removes

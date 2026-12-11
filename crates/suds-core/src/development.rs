@@ -1622,7 +1622,7 @@ fn report_stores(
 /// The workspaces that lie beneath no other workspace, in their given
 /// order and without a repeat. An outer workspace covers each one beneath
 /// it, so a second traversal would count the same entries again.
-fn outermost(workspaces: &[PathBuf]) -> Vec<&PathBuf> {
+pub(crate) fn outermost(workspaces: &[PathBuf]) -> Vec<&PathBuf> {
     let mut kept: Vec<&PathBuf> = Vec::new();
     for path in workspaces {
         let covered = workspaces

@@ -176,6 +176,13 @@ its directory. It removes nothing when either fails. An earlier release
 kept one cursor, `maintain-cursor.json`, for both modes, and Suds no longer
 reads it.
 
+A person's removals follow the same rule for both passes. The commands
+`suds reclaim --apply` and `suds stores --apply`, and the desktop
+application's reclaim, hold the maintenance lock until they end. Before
+each removal they mark each pass that counted what the removal changes.
+A maintenance run waits five seconds for the lock. When their removals
+still hold it, the run records the stage `lock` and measures nothing.
+
 Suds reads its settings from the file `settings.json`. On Linux the file
 lies in `~/.config/suds`, and on macOS it lies in
 `~/Library/Application Support/Suds`. No command writes the file, and a
@@ -224,7 +231,9 @@ A run also looks beyond the search path. When the path resolves no program
 of a store, Suds takes the program from the first known directory that
 holds it. Those are the directories of mise, asdf, Cargo, Go, pnpm, Volta,
 Nix, and Homebrew, with `~/.local/bin` and `/usr/local/bin`. A unit with a
-stale search path therefore still trims its stores.
+stale search path therefore still finds the program of each store. A
+scheduled run evicts entries of Go's build cache itself and runs no trim
+through a store's program. Only `suds stores --apply` runs one.
 
 A program from such a directory may start another, as a launcher of pnpm
 starts Node. Its command therefore runs with those directories on its

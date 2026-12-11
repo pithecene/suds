@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use suds_core::coordination::Mutation;
 use suds_core::development::{self, Environment};
 use suds_core::organize::journal::Journal;
 use suds_core::reclaim::plan::{self, Decision, Kept, ReclaimPlan, Subject};
@@ -265,6 +266,8 @@ pub fn apply(
     now: i64,
 ) -> Result<execute::ReclaimReport, String> {
     let directories = directories(environment)?;
+    // Maintenance takes its lock before the journal, and the reclaim takes the two in the same order.
+    let mut mutation = Mutation::begin(&directories)?;
     let mut journal = Journal::open(&directories.journal()).map_err(|err| err.to_string())?;
     let git = Git::default();
     let registry_path = directories.registry();
@@ -276,5 +279,5 @@ pub fn apply(
         git: &git,
         now,
     };
-    execute::apply(&mut journal, plan, conditions).map_err(|err| err.to_string())
+    execute::apply(&mut journal, plan, conditions, &mut mutation).map_err(|err| err.to_string())
 }

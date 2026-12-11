@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use suds_core::coordination::Mutation;
 use suds_core::development::{self, Environment};
 use suds_core::installed::Executable;
 use suds_core::organize::journal::Journal;
@@ -70,21 +71,30 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         return planned(emit(args.format, &plan, write_plan));
     }
 
+    // A trim changes what a maintenance pass measures, so it waits for any maintenance run and marks each pass that
+    // counted its store. Maintenance takes its lock before the journal, and the trim takes the two in the same order.
+    let mut mutation = Mutation::begin(&crate::state_directories()?)?;
     let directory = journal_directory(&args.journal)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
-    let report = stores::apply(&mut journal, &plan, Authority::Person, &mut |entry| {
-        // The engine's measure after a trim comes from the Docker that the plan bound, or from none, so the binding
-        // must hold before and after the measure.
-        let engine_entry = entry.path.is_none();
-        let check = || match &docker {
-            Ok(found) if engine_entry => found.refusal().map_or(Ok(()), Err),
-            _ => Ok(()),
-        };
-        check()?;
-        let measured = measure_after(entry, &programs.docker)?;
-        check()?;
-        Ok(measured)
-    })
+    let report = stores::apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut mutation,
+        &mut |entry| {
+            // The engine's measure after a trim comes from the Docker that the plan bound, or from none, so the binding
+            // must hold before and after the measure.
+            let engine_entry = entry.path.is_none();
+            let check = || match &docker {
+                Ok(found) if engine_entry => found.refusal().map_or(Ok(()), Err),
+                _ => Ok(()),
+            };
+            check()?;
+            let measured = measure_after(entry, &programs.docker)?;
+            check()?;
+            Ok(measured)
+        },
+    )
     .map_err(|err| err.to_string())?;
     let failed = report.trims.iter().any(|trim| trim.failure.is_some());
     let written = emit(args.format, &report, write_report);

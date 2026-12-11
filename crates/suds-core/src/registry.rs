@@ -661,7 +661,9 @@ pub fn lock(path: &Path) -> Result<CoordinationLock, String> {
 }
 
 /// Acquires the exclusive coordination lock beside the registry at `path`
-/// while observing `cancel` and `timeout` for `operation`.
+/// while observing `cancel` and `timeout` for `operation`. A timeout beyond
+/// the clock's range sets no deadline. A termination signal of the process
+/// ends the wait like `cancel`.
 pub fn lock_bounded(
     path: &Path,
     cancel: &AtomicBool,
@@ -670,9 +672,9 @@ pub fn lock_bounded(
 ) -> Result<CoordinationLock, String> {
     let lock_path = path.with_extension("lock");
     let file = open_lock_file(&lock_path)?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || crate::helper::is_globally_cancelled() {
             return Err(format!(
                 "cancelled waiting for coordination lock {} for {operation}",
                 lock_path.display()
@@ -681,7 +683,7 @@ pub fn lock_bounded(
         match file.try_lock() {
             Ok(()) => return Ok(CoordinationLock { _file: file }),
             Err(fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(format!(
                         "timed out waiting for coordination lock {} for {operation}",
                         lock_path.display()

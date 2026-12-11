@@ -304,3 +304,53 @@ fn a_repository_whose_path_is_no_text_keeps_its_own_project() {
         "team/odd"
     );
 }
+
+/// A reclaim takes the maintenance lock before it opens the journal, in the order that maintenance takes the two, so
+/// neither run waits on the other in a circle. While the test holds the journal, a reclaim in that order holds the
+/// maintenance lock as it waits for the journal. A reclaim in the other order waits for the journal holding nothing.
+#[test]
+fn a_reclaim_takes_the_maintenance_lock_before_the_journal() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use suds_core::organize::journal::Journal;
+    use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan};
+    let temp = TempDir::new().unwrap();
+    let environment = Environment {
+        home: Some(temp.path().canonicalize().unwrap()),
+        variables: HashMap::new(),
+    };
+    let directories = Directories::of(&environment).unwrap();
+    let journal = Journal::open(&directories.journal()).unwrap();
+    let plan = ReclaimPlan {
+        schema: RECLAIM_SCHEMA.to_owned(),
+        id: "plan-in-order".to_owned(),
+        created_at: "2096-10-02T07:06:40Z".to_owned(),
+        idle_seconds: 0,
+        tolerate_unreadable_processes: false,
+        candidates: Vec::new(),
+    };
+    let waiting = environment.clone();
+    let reclaim = std::thread::spawn(move || apply(&waiting, &plan, 0));
+    // The lock beside the pressure record is the maintenance lock, and a probe with no patience finds it held.
+    let maintenance = directories.pressure().with_extension("maintain.lock");
+    let mut held = false;
+    let begun = Instant::now();
+    while !reclaim.is_finished() && begun.elapsed() < Duration::from_secs(20) {
+        match registry::lock_bounded(
+            &maintenance,
+            &AtomicBool::new(false),
+            Duration::ZERO,
+            "a probe",
+        ) {
+            Ok(probe) => drop(probe),
+            Err(_) => {
+                held = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(journal);
+    let _ = reclaim.join().unwrap();
+    assert!(held);
+}

@@ -10,6 +10,7 @@ use suds_core::bench::{
     ScaleProfile, StepOutcome, measure_case, read_reports, with_reference_scan, write_comparison,
 };
 use suds_core::budget::Budget;
+use suds_core::coordination::Mutation;
 use suds_core::development::{Environment, inspect};
 use suds_core::maintain::{Context, maintain_observe_with_budget, maintain_with_budget};
 use suds_core::organize::journal::{Journal, RunStatus};
@@ -483,6 +484,11 @@ fn run_system_profile(profile: &ScaleProfile, samples: usize) -> Result<Vec<Case
                         git: &git,
                         now: BENCH_NOW,
                     },
+                    &mut Mutation::begin(&Directories {
+                        state: ws.state_dir.clone(),
+                        config: ws.state_dir.clone(),
+                    })
+                    .unwrap(),
                 )
                 .unwrap();
                 StepOutcome {

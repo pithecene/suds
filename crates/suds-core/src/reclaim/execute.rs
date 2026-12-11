@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::BudgetTracker;
+use crate::coordination::Mutation;
 
 use crate::development::{self, Ecosystem};
 use crate::inspection::EntryRevision;
@@ -112,13 +113,29 @@ pub struct ExecutionBounds {
 
 /// Records `plan` and removes each candidate that it decided to remove. One
 /// refusal leaves the other candidates to proceed, and a journal failure
-/// stops the run.
+/// stops the run. Each removal follows the protocol of `mutation`, which
+/// refuses a removal that it cannot coordinate with a pass in progress.
 pub fn apply(
     journal: &mut Journal,
     plan: &ReclaimPlan,
     conditions: Conditions<'_>,
+    mutation: &mut Mutation,
 ) -> Result<ReclaimReport, JournalError> {
-    apply_with_bounds(journal, plan, conditions, ApplyHooks::default(), None)
+    // Git removes a linked checkout's own record from its main checkout too, so that removal changes both.
+    let mut before_removal = |candidate: &Candidate| {
+        let mut checkouts = vec![candidate.checkout.as_path()];
+        if candidate.subject == Subject::LinkedCheckout
+            && let Some(repository) = &candidate.repository
+        {
+            checkouts.push(repository.as_path());
+        }
+        mutation.before_checkout_removal(candidate.path.as_path(), &checkouts)
+    };
+    let hooks = ApplyHooks {
+        before_removal: Some(&mut before_removal),
+        ..ApplyHooks::default()
+    };
+    apply_with_bounds(journal, plan, conditions, hooks, None)
 }
 
 /// Like [`apply`], invoking optional test hooks around the coordination lock.
@@ -344,6 +361,15 @@ pub fn apply_with_bounds(
                     }
                     if let Some(gate) = hooks.before_removal.as_deref_mut() {
                         gate(candidate)?;
+                    }
+                    // The gate may write and sync a cursor, and a stop during that work holds the removal.
+                    if bounds.is_some_and(|b| b.tracker.is_stopped()) {
+                        return Err("stopped by execution budget".to_owned());
+                    }
+                    // A person's reclaim sets no budget, yet a termination signal during the gate holds its removal
+                    // too.
+                    if crate::helper::is_globally_cancelled() {
+                        return Err("stopped by a termination signal".to_owned());
                     }
                     remove(candidate, git, _coord).map(|()| checked.evidence)
                 })

@@ -322,11 +322,11 @@ fn removes_nothing_when_the_gate_fails() {
     let stale = [cache.entry("30", "d", 50), cache.entry("31", "d", 40)];
     let outcome = cache
         .eviction(0)
-        .run_gated(&mut || Err("the mark could not be saved".to_owned()));
+        .run_gated(&mut || Err("Suds could not save the mark".to_owned()));
     assert_eq!(
         outcome,
         Err(EvictionFailure::Refused(
-            "the mark could not be saved".to_owned()
+            "Suds could not save the mark".to_owned()
         ))
     );
     assert!(stale.iter().all(|path| path.exists()));

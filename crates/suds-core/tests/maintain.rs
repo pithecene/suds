@@ -1913,17 +1913,32 @@ fn counted_cache_pass(
     cursor_path
 }
 
+/// Runs one slice of a pass that counted the cache, with the eviction `pending`, and returns the report and the cursor
+/// that the run left.
+fn run_counted_pass(
+    fixture: &mut Fixture,
+    pending: &suds_core::state::PendingEviction,
+) -> (
+    suds_core::maintain::MaintenanceReport,
+    suds_core::state::MaintainCursor,
+) {
+    unfinished_pass_workspace(fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let cursor_path = counted_cache_pass(fixture, &settings, pending);
+    let report = run_one_slice(fixture, &settings);
+    let cursor = suds_core::state::read_maintain_cursor(&cursor_path)
+        .unwrap_or_else(|| panic!("the pass ended: {:?}", report.incomplete));
+    (report, cursor)
+}
+
 /// An unfinished pass still runs its pending eviction. The removal leaves the pass's total stale, so the pass carries
 /// the mark, and the run's reading counts none of the bytes of the earlier slices.
 #[test]
 fn an_unfinished_pass_runs_its_pending_eviction_and_marks_the_pass_stale() {
     let mut fixture = Fixture::new();
     let (stale, pending) = pending_cache(&mut fixture);
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
-    let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
-    let report = run_one_slice(&fixture, &settings);
+    let (report, after) = run_counted_pass(&mut fixture, &pending);
     assert_eq!(pending_outcome(&report).state, TrimState::Freed);
     assert!(stale.iter().all(|path| !path.exists()));
     assert!(!report.pressure.complete);
@@ -1932,8 +1947,6 @@ fn an_unfinished_pass_runs_its_pending_eviction_and_marks_the_pass_stale() {
         "{:?}",
         report.pressure
     );
-    let after = suds_core::state::read_maintain_cursor(&cursor_path)
-        .unwrap_or_else(|| panic!("the pass ended: {:?}", report.incomplete));
     assert!(after.measurement_invalidated);
 }
 
@@ -1947,21 +1960,15 @@ fn a_removal_that_frees_no_bytes_still_marks_the_pass_stale() {
     for path in &stale {
         fs::write(path, "").unwrap();
     }
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
-    let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
-    let report = run_one_slice(&fixture, &settings);
+    let (report, after) = run_counted_pass(&mut fixture, &pending);
     assert_eq!(pending_outcome(&report).state, TrimState::FreedNothing);
     assert!(stale.iter().all(|path| !path.exists()));
-    let after = suds_core::state::read_maintain_cursor(&cursor_path)
-        .unwrap_or_else(|| panic!("the pass ended: {:?}", report.incomplete));
     assert!(after.measurement_invalidated);
 }
 
 /// An eviction that removes nothing leaves the pass whole. A pass that already counted a cache whose every entry a
-/// build used recently attempts the pending eviction, and that same pass still finishes with a complete reading, so
-/// such attempts cannot hold every pass incomplete.
+/// build used recently attempts the pending eviction. That same pass still finishes with a complete reading, so such
+/// attempts cannot hold every pass incomplete.
 #[test]
 fn an_attempt_that_removes_nothing_lets_its_pass_finish_complete() {
     let mut fixture = Fixture::new();

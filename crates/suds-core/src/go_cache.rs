@@ -375,7 +375,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
-    /// A gate whose call already succeeded, so each removal proceeds at once.
+    /// A gate whose call already succeeded, so no removal waits on a call.
     fn passed_gate() -> Gate<'static> {
         Gate {
             before_first_removal: Box::leak(Box::new(|| Ok(()))),

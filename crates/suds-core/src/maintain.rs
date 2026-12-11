@@ -1206,8 +1206,8 @@ fn maintain_locked(
         &empty_reclaimed,
         count_workspaces,
     );
-    // The total of an invalidated pass may count state that is gone, so its reading counts only this slice's bytes,
-    // which remain a lower bound.
+    // The total of an invalidated pass may count state that no longer exists, so its reading counts only this slice's
+    // bytes, a lower bound.
     let counted_prior_usage = if prior_invalidated { 0 } else { prior_usage };
     let accumulated_usage = counted_prior_usage.saturating_add(slice_completed_bytes);
     let measured_usage = if full_scan_complete {
@@ -1754,9 +1754,9 @@ fn run_pending_evictions(
     plan.entries = planned;
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
-    // A removal from a cache that the pass in progress counted leaves the pass's total stale. The mark is saved once,
-    // before the first removal, so a crash cannot leave a removal without it, and an eviction that removes nothing
-    // leaves the pass whole. A pass that is invalidated already needs no mark.
+    // A removal from a cache that the pass in progress counted leaves the pass's total stale. The run saves the mark
+    // once, before its first removal, so a crash cannot leave a removal without the mark, and an eviction that removes
+    // nothing leaves the pass whole. A pass that carries the mark already needs no second one.
     let mut marked = false;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
         let Some((cursor_path, cursor)) = pass else {

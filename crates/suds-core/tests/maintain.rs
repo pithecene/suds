@@ -1559,9 +1559,17 @@ fn bounded_runs_over_passes_of_several_slices_reach_the_eviction() {
 
 /// A stale Go build cache that `GOCACHE` names beneath the fixture, and the record of its pending eviction.
 fn pending_cache(fixture: &mut Fixture) -> (Vec<PathBuf>, suds_core::state::PendingEviction) {
-    use std::os::unix::fs::MetadataExt;
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
-    let (cache, stale, _) = stale_go_cache(&root);
+    pending_cache_in(fixture, &root)
+}
+
+/// A stale Go build cache that `GOCACHE` names in `directory`, and the record of its pending eviction.
+fn pending_cache_in(
+    fixture: &mut Fixture,
+    directory: &Path,
+) -> (Vec<PathBuf>, suds_core::state::PendingEviction) {
+    use std::os::unix::fs::MetadataExt;
+    let (cache, stale, _) = stale_go_cache(directory);
     fixture
         .environment
         .variables
@@ -2527,4 +2535,106 @@ fn a_removal_waits_until_the_state_directory_syncs() {
                 if reason.contains("could not sync"))
         });
     assert!(refused, "{result:?}");
+}
+
+/// A Go build cache beneath the workspace's root and outside every checkout counts in the workspace's own bytes. An
+/// observation that counted the workspaces therefore counted the cache, before any slice completed the store, and the
+/// eviction marks its pass.
+#[test]
+fn an_eviction_marks_an_observation_that_counted_the_cache_in_its_workspace() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let mut fixture = Fixture::new();
+    let workspace = fixture.repo.parent().unwrap().to_path_buf();
+    let (stale, pending) = pending_cache_in(&mut fixture, &workspace);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let cursor = suds_core::state::MaintainCursor {
+        mode: Observe,
+        workspaces_counted: true,
+        ..cursor_of_stores(settings.roots.clone(), Vec::new(), 50 * GIB, Vec::new())
+    };
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(Observe), &cursor)
+        .unwrap();
+    let report = run_over_pending(&fixture, &pending, true, 0).unwrap();
+    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+}
+
+/// Runs approved maintenance over the fixture with `place` standing in for the observation's cursor, and returns the
+/// reasons for which the journal refused a removal.
+fn refusals_beside(fixture: &Fixture, place: &dyn Fn(&Path)) -> Vec<String> {
+    let path = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    place(&path);
+    let settings = fixture.settings(true);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let directories = fixture.directories.clone();
+    let environment = fixture.environment.clone();
+    let programs = fixture.programs.clone();
+    std::thread::spawn(move || {
+        let git = Git::default();
+        let context = Context {
+            directories: &directories,
+            environment: &environment,
+            programs: &programs,
+            git: &git,
+            now: LATER,
+            filesystem: half_full_filesystem,
+        };
+        let _ = sender.send(maintain(&settings, &context));
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the run waited on the observation's cursor");
+    assert!(fixture.repo.join("target").exists(), "{result:?}");
+    read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record.event {
+            Event::RemovalRefused { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A link in place of the observation's cursor refuses each removal rather than read the pass through it.
+#[test]
+fn a_link_in_place_of_the_observation_keeps_the_build_state() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    let refusals = refusals_beside(&fixture, &|path| {
+        let elsewhere = path.with_file_name("elsewhere.json");
+        let cursor = suds_core::state::MaintainCursor {
+            mode: suds_core::state::MaintainCursorMode::Observe,
+            completed_checkouts: vec![fixture.repo.clone()],
+            ..cursor_of_stores(settings.roots.clone(), Vec::new(), 50 * GIB, Vec::new())
+        };
+        suds_core::state::write_maintain_cursor(&elsewhere, &cursor).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, path).unwrap();
+    });
+    assert!(
+        refusals
+            .iter()
+            .any(|reason| reason.contains("could not read")),
+        "{refusals:?}"
+    );
+}
+
+/// A FIFO in place of the observation's cursor refuses each removal without waiting for a writer.
+#[test]
+fn a_fifo_in_place_of_the_observation_keeps_the_build_state() {
+    let fixture = Fixture::new();
+    let refusals = refusals_beside(&fixture, &|path| {
+        let made = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+    });
+    assert!(
+        refusals
+            .iter()
+            .any(|reason| reason.contains("not a regular file")),
+        "{refusals:?}"
+    );
 }

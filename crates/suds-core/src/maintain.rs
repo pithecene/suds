@@ -1560,6 +1560,8 @@ fn maintain_locked(
         invalidated_now,
         run_incomplete,
     )?;
+    // The cursor's write or retirement must reach the disk before a removal in the stores phase relies on it.
+    observation.directory_changed();
     report.reclaim = Some(reclaim_report);
     facts.end_phase(&tracker, Phase::Reclaim);
     report.entries_visited = tracker.entries_visited();
@@ -1607,10 +1609,7 @@ fn maintain_locked(
                 &tracker,
                 false,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
-                &mut |entry| {
-                    observation
-                        .before_removal(&|cursor| cursor.completed_stores.contains(&entry.id))
-                },
+                &mut |entry| observation.before_removal(&|cursor| counted_store(cursor, entry)),
             )
             .map_err(|err| err.to_string())?,
         );
@@ -1786,7 +1785,7 @@ fn run_pending_evictions(
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
         if let Some((cursor_path, cursor)) = pass
             && !marked
-            && cursor.completed_stores.contains(&entry.id)
+            && counted_store(cursor, entry)
         {
             if !cursor.measurement_invalidated {
                 let stale = MaintainCursor {
@@ -1798,7 +1797,7 @@ fn run_pending_evictions(
             state::sync_parent(cursor_path)?;
             marked = true;
         }
-        observation.before_removal(&|cursor| cursor.completed_stores.contains(&entry.id))
+        observation.before_removal(&|cursor| counted_store(cursor, entry))
     };
     let mut report = stores::apply_gated(
         &mut journal,
@@ -1822,8 +1821,9 @@ fn run_pending_evictions(
 /// changing the pass, so one reading serves the whole run.
 struct ObservationGuard {
     path: PathBuf,
-    /// The pass, once a removal read it, or none where no pass stands.
-    pass: Option<Option<MaintainCursor>>,
+    /// The first reading of the pass, once a removal asked for it: the pass, none where no pass stands, or the
+    /// failure that refuses every removal of the run.
+    pass: Option<Result<Option<MaintainCursor>, String>>,
     /// Whether the state directory holds every change to the cursors durably.
     synced: bool,
 }
@@ -1837,15 +1837,20 @@ impl ObservationGuard {
         }
     }
 
+    /// Records that the run changed a cursor in the state directory, which the next removal syncs first.
+    fn directory_changed(&mut self) {
+        self.synced = false;
+    }
+
     /// Runs immediately before a removal. Where `counted` shows that the observation's pass counted what the removal
     /// changes, the pass takes the stale mark. The state directory then syncs, so neither that mark nor an earlier
     /// run's unsynced retirement or replacement of a cursor can turn back after a power loss that keeps the removal.
     /// A failure refuses the removal.
     fn before_removal(&mut self, counted: &dyn Fn(&MaintainCursor) -> bool) -> Result<(), String> {
-        if self.pass.is_none() {
-            self.pass = Some(state::read_maintain_cursor_before_removal(&self.path)?);
-        }
-        if let Some(Some(cursor)) = self.pass.as_mut()
+        let pass = self
+            .pass
+            .get_or_insert_with(|| state::read_maintain_cursor_before_removal(&self.path));
+        if let Ok(Some(cursor)) = pass
             && !cursor.measurement_invalidated
             && counted(cursor)
         {
@@ -1857,12 +1862,28 @@ impl ObservationGuard {
             *cursor = stale;
             self.synced = false;
         }
+        if let Err(failure) = pass {
+            return Err(failure.clone());
+        }
         if !self.synced {
             state::sync_parent(&self.path)?;
             self.synced = true;
         }
         Ok(())
     }
+}
+
+/// Whether the pass of `cursor` counted the store `entry`. A configured store counts once the pass completes it. A
+/// store beneath a root and outside every checkout also counts in the workspace's own bytes, once the pass counted
+/// the workspaces.
+fn counted_store(cursor: &MaintainCursor, entry: &stores::Entry) -> bool {
+    let beneath_a_root = entry.path.as_ref().is_some_and(|path| {
+        cursor
+            .roots
+            .iter()
+            .any(|root| path.as_path().starts_with(root))
+    });
+    cursor.completed_stores.contains(&entry.id) || (cursor.workspaces_counted && beneath_a_root)
 }
 
 /// Records at `path` each Go build cache in `measured` above its budget, for the next run to evict. A store that the

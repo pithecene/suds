@@ -143,7 +143,11 @@ build used within the idle time. The record binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the cache, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a cache that outgrew
-the budget cannot spend every later run's budget before its scan. A later
+the budget cannot spend every later run's budget before its scan. The
+run's budget and its cancellation bound every eviction of the cache, as
+they bound the scan. A stop before the first removal leaves the cache as
+the run measured it. A stop after a removal ends the eviction there, and
+the report then states the cache's size as unknown. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its

@@ -10,6 +10,8 @@ use suds_core::go_cache::{Eviction, EvictionFailure, inside_checkout};
 use suds_core::organize::native::NativePath;
 use tempfile::TempDir;
 
+mod support;
+
 const KIB: u64 = 1024;
 const HOUR: u64 = 3600;
 
@@ -24,11 +26,7 @@ impl Cache {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let path = fs::canonicalize(dir.path()).unwrap().join("go-build");
-        for n in 0..256 {
-            fs::create_dir_all(path.join(format!("{n:02x}"))).unwrap();
-        }
-        fs::write(path.join("README"), "cache").unwrap();
-        fs::write(path.join("trim.txt"), "0").unwrap();
+        support::go_cache_layout(&path);
         Cache {
             path,
             now: SystemTime::now(),
@@ -388,4 +386,65 @@ fn keeps_an_entry_that_a_build_used_during_the_gate() {
         .unwrap();
     assert_eq!(calls, 1);
     assert!(stale.exists());
+}
+
+/// A stop before the eviction reads its entries removes nothing and never calls the gate, so the cache stands as the
+/// plan measured it.
+#[test]
+fn a_stop_before_the_read_removes_nothing() {
+    let cache = Cache::new();
+    let stale = [cache.entry("70", "d", 50), cache.entry("71", "d", 40)];
+    let mut calls = 0;
+    let outcome = cache.eviction(0).run_bounded(&|| true, &mut || {
+        calls += 1;
+        Ok(())
+    });
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls, 0);
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A stop that arrives while the eviction reads its entries ends the read there, before any removal.
+#[test]
+fn a_stop_during_the_read_removes_nothing() {
+    let cache = Cache::new();
+    let stale = [cache.entry("72", "d", 50), cache.entry("a0", "d", 40)];
+    let asked = std::cell::Cell::new(0u32);
+    let outcome = cache.eviction(0).run_bounded(
+        &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        },
+        &mut || Ok(()),
+    );
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A stop after a removal ends the eviction there. The cache no longer stands as the plan measured it, so the eviction
+/// fails and names the entries that went.
+#[test]
+fn a_stop_after_a_removal_fails_and_counts_what_went() {
+    let cache = Cache::new();
+    let oldest = cache.entry("74", "d", 50);
+    let next = cache.entry("75", "d", 40);
+    let removing = std::cell::Cell::new(false);
+    let outcome = cache.eviction(0).run_bounded(&|| removing.get(), &mut || {
+        removing.set(true);
+        Ok(())
+    });
+    assert_eq!(
+        outcome,
+        Err(EvictionFailure::Failed(
+            "the run's budget stopped the eviction after 1 entries went".to_owned()
+        ))
+    );
+    assert!(!oldest.exists());
+    assert!(next.exists());
 }

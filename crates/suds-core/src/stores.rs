@@ -2525,19 +2525,17 @@ fn run_trim(
         store: entry.id.clone(),
         command: command.clone(),
     })?;
-    let ran =
-        match &entry.decision {
-            Decision::Evict { eviction } => eviction
-                .run_gated(&mut || before_removal(entry))
-                .map_err(|failure| match failure {
-                    crate::go_cache::EvictionFailure::Refused(reason) => {
-                        TrimFailure::Refused(reason)
-                    }
-                    crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
-                }),
-            Decision::Trim { trim } => trim.run(tracker),
-            _ => Ok(()),
-        };
+    let ran = match &entry.decision {
+        Decision::Evict { eviction } => eviction
+            .run_bounded(&|| tracker.is_stopped(), &mut || before_removal(entry))
+            .map_err(|failure| match failure {
+                crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
+                crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
+                crate::go_cache::EvictionFailure::Stopped(reason) => TrimFailure::Stopped(reason),
+            }),
+        Decision::Trim { trim } => trim.run(tracker),
+        _ => Ok(()),
+    };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.
     let outcome = ran.and_then(|()| measure(entry).map_err(TrimFailure::Run));
     journal.append(match &outcome {

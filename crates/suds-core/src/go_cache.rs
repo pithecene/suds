@@ -75,7 +75,9 @@ impl Eviction {
     /// proceed, and the result names the first.
     pub fn run(&self) -> Result<(), String> {
         self.run_checked().map_err(|failure| match failure {
-            EvictionFailure::Refused(reason) | EvictionFailure::Failed(reason) => reason,
+            EvictionFailure::Refused(reason)
+            | EvictionFailure::Failed(reason)
+            | EvictionFailure::Stopped(reason) => reason,
         })
     }
 
@@ -91,12 +93,23 @@ impl Eviction {
         &self,
         before_first_removal: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), EvictionFailure> {
+        self.run_bounded(&|| false, before_first_removal)
+    }
+
+    /// [`Eviction::run_gated`], which asks `stopped` before it reads each entry and before each removal, so the run's
+    /// budget and its cancellation bound the eviction as they bound the scan. A stop before the first removal leaves
+    /// the cache as the plan measured it. A stop after a removal leaves its size unknown, so it fails the eviction.
+    pub fn run_bounded(
+        &self,
+        stopped: &dyn Fn() -> bool,
+        before_first_removal: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), EvictionFailure> {
         let root = self.checked_root().map_err(EvictionFailure::Refused)?;
         let mut gate = Gate {
             before_first_removal,
             passed: false,
         };
-        self.evict_from(&root, &mut gate)
+        self.evict_from(&root, &mut gate, stopped)
     }
 
     /// Opens the planned cache and checks that it is still the directory, the layout, and the place that the plan
@@ -136,7 +149,12 @@ impl Eviction {
     }
 
     /// Evicts from the checked cache `root` until it meets its budget.
-    fn evict_from(&self, root: &OwnedFd, gate: &mut Gate<'_>) -> Result<(), EvictionFailure> {
+    fn evict_from(
+        &self,
+        root: &OwnedFd,
+        gate: &mut Gate<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(), EvictionFailure> {
         let root = root
             .try_clone()
             .map_err(|err| EvictionFailure::Failed(err.to_string()))?;
@@ -146,9 +164,13 @@ impl Eviction {
             if let Some(directory) =
                 open_subdirectory(&root, subdirectory).map_err(EvictionFailure::Failed)?
             {
-                total += self
-                    .collect(&directory, subdirectory, &mut candidates)
-                    .map_err(EvictionFailure::Failed)?;
+                match self
+                    .collect(&directory, subdirectory, &mut candidates, stopped)
+                    .map_err(EvictionFailure::Failed)?
+                {
+                    Some(bytes) => total += bytes,
+                    None => return Err(stopped_before_removal()),
+                }
             }
         }
         candidates.sort_by(|a, b| (a.used, &a.name).cmp(&(b.used, &b.name)));
@@ -156,12 +178,27 @@ impl Eviction {
         let mut excess = total.saturating_sub(self.budget_bytes);
         let mut failures = 0u64;
         let mut first_failure = None;
+        let mut gone = 0u64;
         for candidate in &candidates {
             if excess == 0 {
                 break;
             }
+            if stopped() {
+                if gone == 0 && first_failure.is_none() {
+                    return Err(stopped_before_removal());
+                }
+                let mut reason =
+                    format!("the run's budget stopped the eviction after {gone} entries went");
+                if let Some(first) = first_failure {
+                    reason = format!("{reason}, and {failures} entries stayed, the first: {first}");
+                }
+                return Err(EvictionFailure::Failed(reason));
+            }
             match evict(&root, candidate, gate) {
-                Ok(Outcome::Gone) => excess = excess.saturating_sub(candidate.bytes),
+                Ok(Outcome::Gone) => {
+                    gone += 1;
+                    excess = excess.saturating_sub(candidate.bytes);
+                }
                 Ok(Outcome::Kept) => {}
                 // The call precedes the first removal, so the eviction removed nothing. An earlier failure to read an
                 // entry stays in the result.
@@ -188,19 +225,24 @@ impl Eviction {
     }
 
     /// Adds each entry of `directory` that stood unused since the cutoff, and
-    /// returns the allocated bytes of every entry that Suds may ever evict.
+    /// returns the allocated bytes of every entry that Suds may ever evict, or
+    /// none where `stopped` ended the read.
     fn collect(
         &self,
         directory: &OwnedFd,
         subdirectory: u8,
         candidates: &mut Vec<Candidate>,
-    ) -> Result<u64, String> {
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<u64>, String> {
         let failed = |err: rustix::io::Errno| {
             format!("could not read the directory {subdirectory:02x} of the cache: {err}")
         };
         let mut total = 0u64;
         #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
         for entry in Dir::read_from(directory).map_err(failed)? {
+            if stopped() {
+                return Ok(None);
+            }
             let entry = entry.map_err(failed)?;
             let name = entry.file_name();
             if !is_entry_name(name, subdirectory) {
@@ -228,8 +270,16 @@ impl Eviction {
                 });
             }
         }
-        Ok(total)
+        Ok(Some(total))
     }
+}
+
+/// The failure of an eviction that the run's budget stopped before its first removal, so the cache stands as the plan
+/// measured it.
+fn stopped_before_removal() -> EvictionFailure {
+    EvictionFailure::Stopped(
+        "the run's budget stopped the eviction before its first removal".to_owned(),
+    )
 }
 
 /// Whether a checkout contains `directory`, wherever its path leads. A client
@@ -419,7 +469,7 @@ mod tests {
         let mut candidates = Vec::new();
         let subdirectory = open_subdirectory(&root, 0x0c).unwrap().unwrap();
         eviction
-            .collect(&subdirectory, 0x0c, &mut candidates)
+            .collect(&subdirectory, 0x0c, &mut candidates, &|| false)
             .unwrap();
         (root, candidates.remove(0), path)
     }
@@ -469,8 +519,8 @@ mod tests {
         };
         let mut candidates = Vec::new();
         let subdirectory = open_subdirectory(&root, 0x0c).unwrap().unwrap();
-        let total = eviction.collect(&subdirectory, 0x0c, &mut candidates);
-        assert_eq!(total, Ok(0));
+        let total = eviction.collect(&subdirectory, 0x0c, &mut candidates, &|| false);
+        assert_eq!(total, Ok(Some(0)));
         assert!(candidates.is_empty() && path.exists());
     }
 
@@ -505,6 +555,8 @@ pub enum EvictionFailure {
     /// A check before any removal found the cache other than the plan named it, or the call before the first
     /// removal failed.
     Refused(String),
-    /// A removal failed after the checks passed.
+    /// A removal failed after the checks passed, or the run's budget stopped the eviction after a removal.
     Failed(String),
+    /// The run's budget stopped the eviction before its first removal.
+    Stopped(String),
 }

@@ -375,7 +375,7 @@ fn parse_maintain_cursor(text: &[u8]) -> Option<MaintainCursor> {
 
 /// Reads the cursor at `path` before a removal, which the cursor's answer may authorize. A missing or damaged cursor
 /// holds no pass that a later run resumes, so it reads as none. Any other failure, a link, a FIFO, or another file
-/// that is no regular file is an error, since a pass that Suds cannot read now could resume once it can.
+/// that is no regular file is an error, since a pass that Suds cannot read now could resume once Suds reads it.
 pub fn read_maintain_cursor_before_removal(path: &Path) -> Result<Option<MaintainCursor>, String> {
     let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
     let mut file = match OpenOptions::new()

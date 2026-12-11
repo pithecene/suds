@@ -1830,9 +1830,9 @@ impl ObservationGuard {
     }
 
     /// Runs immediately before a removal. Where `counted` shows that the observation's pass counted what the removal
-    /// changes, the pass takes the stale mark. The state directory then syncs before every removal, so neither that
-    /// mark nor any earlier write or retirement of a cursor, by this run or an earlier one, can turn back after a
-    /// power loss that keeps the removal. A failure refuses the removal.
+    /// changes, the pass takes the stale mark. The state directory then syncs before every removal. No mark, and no
+    /// earlier write or retirement of a cursor, can then turn back after a power loss that keeps the removal. A
+    /// failure refuses the removal.
     fn before_removal(
         &mut self,
         counted: &dyn Fn(&MaintainCursor) -> Result<bool, String>,
@@ -1874,11 +1874,9 @@ fn counted_store(cursor: &MaintainCursor, entry: &stores::Entry) -> Result<bool,
     }
 }
 
-/// Whether the store at `store`, which must still be the directory `bound` that the plan bound, and one of `roots`
-/// overlap on the disk, either one beneath the other. Each side is compared by the device and inode of its directory
-/// and of every directory above it, so an alias that names one directory by another spelling, such as a linked
-/// parent or a firmlink, cannot hide an overlap. A root that no longer stands may have
-/// moved with what the pass counted, so it overlaps.
+/// Whether the store at `store` and one of `roots` overlap, either one beneath the other. The store must still be
+/// the directory `bound` that the plan bound. The check compares device and inode along each side's ancestry, so a
+/// linked parent or a firmlink cannot hide an overlap. A missing root may have moved with what the pass counted.
 fn overlaps_a_root(
     store: &Path,
     bound: Option<(u64, u64)>,
@@ -1907,8 +1905,8 @@ fn overlaps_a_root(
     Ok(false)
 }
 
-/// The device and inode of `dir` and of each directory above it, from `dir` up to the filesystem's root. The path
-/// resolves first, so the metadata of each resolved component is read without following any link.
+/// The device and inode of `dir` and of each directory above it, up to the filesystem's root. The path resolves
+/// first, so reading each component's metadata follows no link.
 fn lineage(dir: &Path) -> std::io::Result<Vec<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let resolved = std::fs::canonicalize(dir)?;
@@ -2213,7 +2211,7 @@ mod tests {
         );
     }
 
-    /// A root that cannot be resolved refuses the removal and names its cause, since its bytes may hold the store.
+    /// A root that Suds cannot resolve refuses the removal and names its cause, since its bytes may hold the store.
     #[test]
     fn an_unresolvable_root_refuses_the_removal_and_names_it() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

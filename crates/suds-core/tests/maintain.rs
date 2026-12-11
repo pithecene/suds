@@ -1822,26 +1822,7 @@ fn a_fifo_in_place_of_the_pending_evictions_fails_the_run_without_waiting() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let made = Command::new("mkfifo").arg(&path).status().unwrap();
     assert!(made.success());
-    let settings = fixture.settings(true);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let directories = fixture.directories.clone();
-    let environment = fixture.environment.clone();
-    let programs = fixture.programs.clone();
-    std::thread::spawn(move || {
-        let git = Git::default();
-        let context = Context {
-            directories: &directories,
-            environment: &environment,
-            programs: &programs,
-            git: &git,
-            now: LATER,
-            filesystem: half_full_filesystem,
-        };
-        let _ = sender.send(maintain(&settings, &context));
-    });
-    let result = receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the run waited on the FIFO");
+    let result = maintain_on_a_thread(&fixture, Duration::from_secs(10), "the FIFO");
     let failure = result.unwrap_err();
     assert!(failure.contains("not a regular file"), "{failure}");
 }
@@ -2000,14 +1981,7 @@ fn a_removal_that_frees_no_bytes_still_marks_the_pass_stale() {
 #[test]
 fn an_attempt_that_removes_nothing_lets_its_pass_finish_complete() {
     let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    let used = SystemTime::UNIX_EPOCH + Duration::from_secs(LATER as u64 - 60);
-    for path in &stale {
-        fs::File::open(path).unwrap().set_modified(used).unwrap();
-    }
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, pending, settings) = recently_used_cache_over_budget(&mut fixture);
     let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
     let mut attempts = Vec::new();
     let mut pass_end = None;
@@ -2034,43 +2008,12 @@ fn an_attempt_that_removes_nothing_lets_its_pass_finish_complete() {
 /// A stale mark that Suds cannot save refuses the eviction before its first removal, so the cache keeps every entry.
 #[test]
 fn a_stale_mark_that_cannot_be_saved_removes_nothing() {
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
     // A first run creates the journal and the locks, so only a new file in the state directory fails.
     run_one_slice(&fixture, &settings);
     counted_cache_pass(&fixture, &settings, &pending);
-    let state = fixture.directories.state.clone();
-    // The superuser writes into every directory, so the test holds only for an ordinary user.
-    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
-        return;
-    }
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
-    let mut clock = || LATER;
-    let result = suds_core::maintain::maintain_with_budget(
-        &settings,
-        &fixture.context(&Git::default()),
-        &suds_core::budget::Budget {
-            max_entries: Some(1000),
-            pace_every: 0,
-            background_priority: false,
-            ..suds_core::budget::Budget::for_maintenance()
-        },
-        &mut clock,
-    );
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(stale.iter().all(|path| path.exists()), "{result:?}");
-    let refused = read(&fixture.directories.journal())
-        .unwrap()
-        .into_iter()
-        .any(|record| {
-            matches!(record.event, Event::StoreTrimFailed { ref reason, .. }
-                if reason.contains("maintain-cursor"))
-        });
-    assert!(refused, "{result:?}");
+    assert_eviction_refused_without_writes(&fixture, &settings, &stale, "maintain-cursor");
 }
 
 /// A pass that carries the stale mark already still needs a sync of its cursor's directory before the first removal, so
@@ -2079,10 +2022,7 @@ fn a_stale_mark_that_cannot_be_saved_removes_nothing() {
 fn a_failed_sync_of_a_marked_pass_removes_nothing() {
     use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
     let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
     let marked = suds_core::state::MaintainCursor {
         measurement_invalidated: true,
@@ -2116,6 +2056,151 @@ fn pass_of(
     mode: suds_core::state::MaintainCursorMode,
 ) -> Option<suds_core::state::MaintainCursor> {
     suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor(mode))
+}
+
+/// A stale Go build cache with its pending eviction, above a budget of nothing, in a workspace whose pass spans runs.
+fn cache_over_budget(
+    fixture: &mut Fixture,
+) -> (Vec<PathBuf>, suds_core::state::PendingEviction, Settings) {
+    let (stale, pending) = pending_cache(fixture);
+    unfinished_pass_workspace(fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    (stale, pending, settings)
+}
+
+/// The cache of `cache_over_budget`, whose every entry a build used a minute before the run.
+fn recently_used_cache_over_budget(
+    fixture: &mut Fixture,
+) -> (Vec<PathBuf>, suds_core::state::PendingEviction, Settings) {
+    let (stale, pending, settings) = cache_over_budget(fixture);
+    let used = SystemTime::UNIX_EPOCH + Duration::from_secs(LATER as u64 - 60);
+    for path in &stale {
+        fs::File::open(path).unwrap().set_modified(used).unwrap();
+    }
+    (stale, pending, settings)
+}
+
+/// Whether the journal holds a refusal of a removal whose reason contains `fragment`.
+fn removal_refused(fixture: &Fixture, fragment: &str) -> bool {
+    read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .any(|record| {
+            matches!(record.event, Event::RemovalRefused { ref reason, .. }
+                if reason.contains(fragment))
+        })
+}
+
+/// Runs one slice with the state directory open to reading alone, and checks that the eviction kept every entry
+/// of `stale` and failed for a reason that contains `fragment`. The superuser writes into every directory, so the
+/// check holds only for an ordinary user.
+fn assert_eviction_refused_without_writes(
+    fixture: &Fixture,
+    settings: &Settings,
+    stale: &[PathBuf],
+    fragment: &str,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let state = fixture.directories.state.clone();
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut clock = || LATER;
+    let result = suds_core::maintain::maintain_with_budget(
+        settings,
+        &fixture.context(&Git::default()),
+        &suds_core::budget::Budget {
+            max_entries: Some(1000),
+            pace_every: 0,
+            background_priority: false,
+            ..suds_core::budget::Budget::for_maintenance()
+        },
+        &mut clock,
+    );
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stale.iter().all(|path| path.exists()), "{result:?}");
+    let refused = read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .any(|record| {
+            matches!(record.event, Event::StoreTrimFailed { ref reason, .. }
+                if reason.contains(fragment))
+        });
+    assert!(refused, "{result:?}");
+}
+
+/// Runs approved maintenance with `path` under `mode`, restores `restore`, and checks that the build state stayed and
+/// that a refusal names `fragment`. The superuser reads and opens every path, so the check holds only for an ordinary
+/// user.
+fn assert_removal_refused_under_mode(
+    fixture: &Fixture,
+    settings: &Settings,
+    path: &Path,
+    mode: u32,
+    restore: u32,
+    fragment: &str,
+) {
+    use std::os::unix::fs::MetadataExt;
+    if fs::symlink_metadata(path).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let result = maintain(settings, &fixture.context(&Git::default()));
+    fs::set_permissions(path, fs::Permissions::from_mode(restore)).unwrap();
+    assert!(fixture.repo.join("target").exists(), "{result:?}");
+    assert!(removal_refused(fixture, fragment), "{result:?}");
+}
+
+/// Writes an observation's pass that counted the workspaces and no store, runs the pending eviction, and checks that
+/// it freed `stale` and marked the pass.
+fn assert_eviction_marks_a_workspace_observation(
+    fixture: &Fixture,
+    settings: &Settings,
+    pending: &suds_core::state::PendingEviction,
+    stale: &[PathBuf],
+) {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let cursor = suds_core::state::MaintainCursor {
+        mode: Observe,
+        workspaces_counted: true,
+        ..cursor_of_stores(settings.roots.clone(), Vec::new(), 50 * GIB, Vec::new())
+    };
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(Observe), &cursor)
+        .unwrap();
+    let report = run_over_pending(fixture, pending, true, 0).unwrap();
+    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(pass_of(fixture, Observe).unwrap().measurement_invalidated);
+}
+
+/// Runs approved maintenance on a thread, and fails the test where the run outlasts `limit` waiting on `waited`.
+fn maintain_on_a_thread(
+    fixture: &Fixture,
+    limit: Duration,
+    waited: &str,
+) -> Result<suds_core::maintain::MaintenanceReport, String> {
+    let settings = fixture.settings(true);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let directories = fixture.directories.clone();
+    let environment = fixture.environment.clone();
+    let programs = fixture.programs.clone();
+    std::thread::spawn(move || {
+        let git = Git::default();
+        let context = Context {
+            directories: &directories,
+            environment: &environment,
+            programs: &programs,
+            git: &git,
+            now: LATER,
+            filesystem: half_full_filesystem,
+        };
+        let _ = sender.send(maintain(&settings, &context));
+    });
+    receiver
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("the run waited on {waited}"))
 }
 
 /// Runs an observation under a budget of 400 entries. An observation caps no slice of its own, so this budget leaves
@@ -2231,10 +2316,7 @@ fn alternating_modes_keep_each_others_progress_and_both_finish() {
 fn an_eviction_marks_an_observation_that_counted_the_cache() {
     use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
     counted_observation(
         &fixture,
         &settings,
@@ -2251,7 +2333,7 @@ fn an_eviction_marks_an_observation_that_counted_the_cache() {
     assert_eq!(pending_outcome(&report).state, TrimState::Freed);
     assert!(stale.iter().all(|path| !path.exists()));
     assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
-    // The marked pass never reads complete, and the pass after it does.
+    // The marked pass never reads complete, and the next pass reads complete.
     let marked = observe_to_the_pass_end(&fixture, &settings);
     assert!(marked.iter().all(|complete| !complete), "{marked:?}");
     observe_one_slice(&fixture, &settings);
@@ -2295,12 +2377,8 @@ fn a_reclamation_marks_an_observation_only_where_it_counted_the_checkout() {
 /// A mark on the observation's pass that Suds cannot save refuses the eviction, so the cache keeps every entry.
 #[test]
 fn an_observation_mark_that_cannot_be_saved_removes_nothing() {
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
     // A first run creates the journal and the locks, so only a new file in the state directory fails.
     run_one_slice(&fixture, &settings);
     counted_observation(
@@ -2315,41 +2393,13 @@ fn an_observation_mark_that_cannot_be_saved_removes_nothing() {
         std::slice::from_ref(&pending),
     )
     .unwrap();
-    let state = fixture.directories.state.clone();
-    // The superuser writes into every directory, so the test holds only for an ordinary user.
-    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
-        return;
-    }
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
-    let mut clock = || LATER;
-    let result = suds_core::maintain::maintain_with_budget(
-        &settings,
-        &fixture.context(&Git::default()),
-        &suds_core::budget::Budget {
-            max_entries: Some(1000),
-            pace_every: 0,
-            background_priority: false,
-            ..suds_core::budget::Budget::for_maintenance()
-        },
-        &mut clock,
-    );
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(stale.iter().all(|path| path.exists()), "{result:?}");
-    let refused = read(&fixture.directories.journal())
-        .unwrap()
-        .into_iter()
-        .any(|record| {
-            matches!(record.event, Event::StoreTrimFailed { ref reason, .. }
-                if reason.contains("maintain-cursor-observe"))
-        });
-    assert!(refused, "{result:?}");
+    assert_eviction_refused_without_writes(&fixture, &settings, &stale, "maintain-cursor-observe");
 }
 
 /// An observation's pass that carries the mark already still needs a sync of its directory before a removal of build
-/// state that it counted, so a failed sync refuses the removal and the build state stays.
+/// state that it counted. A failed sync refuses the removal, and the build state stays.
 #[test]
 fn a_failed_sync_of_a_marked_observation_keeps_the_build_state() {
-    use std::os::unix::fs::MetadataExt;
     let fixture = Fixture::new();
     let settings = fixture.settings(true);
     // A first run creates the journal and the locks, and finds the build state still in use.
@@ -2361,23 +2411,8 @@ fn a_failed_sync_of_a_marked_observation_keeps_the_build_state() {
         true,
     );
     let state = fixture.directories.state.clone();
-    // The superuser opens every directory, so the test holds only for an ordinary user.
-    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
-        return;
-    }
     // Without the right to read the state directory, Suds cannot open it to sync, and every path through it resolves.
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
-    let result = maintain(&settings, &fixture.context(&Git::default()));
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(fixture.repo.join("target").exists(), "{result:?}");
-    let refused = read(&fixture.directories.journal())
-        .unwrap()
-        .into_iter()
-        .any(|record| {
-            matches!(record.event, Event::RemovalRefused { ref reason, .. }
-                if reason.contains("could not sync"))
-        });
-    assert!(refused, "{result:?}");
+    assert_removal_refused_under_mode(&fixture, &settings, &state, 0o300, 0o700, "could not sync");
 }
 
 /// A removal interrupted after the mark reached the observation's pass, here by a sync that fails, leaves the pass
@@ -2450,7 +2485,6 @@ fn the_stores_phase_marks_an_observation_that_counted_the_cache() {
 /// pass might have counted.
 #[test]
 fn an_unreadable_observation_keeps_the_build_state() {
-    use std::os::unix::fs::MetadataExt;
     let fixture = Fixture::new();
     let settings = fixture.settings(true);
     counted_observation(
@@ -2463,22 +2497,7 @@ fn an_unreadable_observation_keeps_the_build_state() {
     let path = fixture
         .directories
         .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
-    // The superuser reads every file, so the test holds only for an ordinary user.
-    if fs::symlink_metadata(&path).unwrap().uid() == 0 {
-        return;
-    }
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    let result = maintain(&settings, &fixture.context(&Git::default()));
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(fixture.repo.join("target").exists(), "{result:?}");
-    let refused = read(&fixture.directories.journal())
-        .unwrap()
-        .into_iter()
-        .any(|record| {
-            matches!(record.event, Event::RemovalRefused { ref reason, .. }
-                if reason.contains("could not read"))
-        });
-    assert!(refused, "{result:?}");
+    assert_removal_refused_under_mode(&fixture, &settings, &path, 0o000, 0o600, "could not read");
 }
 
 /// Reclaiming runs whose pending eviction removes nothing leave the observation's pass unmarked, so the observation
@@ -2487,14 +2506,7 @@ fn an_unreadable_observation_keeps_the_build_state() {
 fn reclaiming_runs_that_remove_nothing_let_an_observation_finish_complete() {
     use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    let used = SystemTime::UNIX_EPOCH + Duration::from_secs(LATER as u64 - 60);
-    for path in &stale {
-        fs::File::open(path).unwrap().set_modified(used).unwrap();
-    }
-    unfinished_pass_workspace(&mut fixture);
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, pending, settings) = recently_used_cache_over_budget(&mut fixture);
     observe_one_slice(&fixture, &settings);
     assert!(pass_of(&fixture, Observe).is_some());
     let mut attempts = Vec::new();
@@ -2519,27 +2531,11 @@ fn reclaiming_runs_that_remove_nothing_let_an_observation_finish_complete() {
 /// state.
 #[test]
 fn a_removal_waits_until_the_state_directory_syncs() {
-    use std::os::unix::fs::MetadataExt;
     let fixture = Fixture::new();
     let settings = fixture.settings(true);
     fs::create_dir_all(&fixture.directories.state).unwrap();
     let state = fixture.directories.state.clone();
-    // The superuser opens every directory, so the test holds only for an ordinary user.
-    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
-        return;
-    }
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
-    let result = maintain(&settings, &fixture.context(&Git::default()));
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(fixture.repo.join("target").exists(), "{result:?}");
-    let refused = read(&fixture.directories.journal())
-        .unwrap()
-        .into_iter()
-        .any(|record| {
-            matches!(record.event, Event::RemovalRefused { ref reason, .. }
-                if reason.contains("could not sync"))
-        });
-    assert!(refused, "{result:?}");
+    assert_removal_refused_under_mode(&fixture, &settings, &state, 0o300, 0o700, "could not sync");
 }
 
 /// A Go build cache beneath the workspace's root and outside every checkout counts in the workspace's own bytes. An
@@ -2547,23 +2543,12 @@ fn a_removal_waits_until_the_state_directory_syncs() {
 /// eviction marks its pass.
 #[test]
 fn an_eviction_marks_an_observation_that_counted_the_cache_in_its_workspace() {
-    use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
     let workspace = fixture.repo.parent().unwrap().to_path_buf();
     let (stale, pending) = pending_cache_in(&mut fixture, &workspace);
     let mut settings = fixture.settings(true);
     settings.budgets.insert("go.build-cache".to_owned(), 0);
-    let cursor = suds_core::state::MaintainCursor {
-        mode: Observe,
-        workspaces_counted: true,
-        ..cursor_of_stores(settings.roots.clone(), Vec::new(), 50 * GIB, Vec::new())
-    };
-    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(Observe), &cursor)
-        .unwrap();
-    let report = run_over_pending(&fixture, &pending, true, 0).unwrap();
-    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    assert_eviction_marks_a_workspace_observation(&fixture, &settings, &pending, &stale);
 }
 
 /// Runs approved maintenance over the fixture with `place` standing in for the observation's cursor, and returns the
@@ -2574,26 +2559,7 @@ fn refusals_beside(fixture: &Fixture, place: &dyn Fn(&Path)) -> Vec<String> {
         .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     place(&path);
-    let settings = fixture.settings(true);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let directories = fixture.directories.clone();
-    let environment = fixture.environment.clone();
-    let programs = fixture.programs.clone();
-    std::thread::spawn(move || {
-        let git = Git::default();
-        let context = Context {
-            directories: &directories,
-            environment: &environment,
-            programs: &programs,
-            git: &git,
-            now: LATER,
-            filesystem: half_full_filesystem,
-        };
-        let _ = sender.send(maintain(&settings, &context));
-    });
-    let result = receiver
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the run waited on the observation's cursor");
+    let result = maintain_on_a_thread(fixture, Duration::from_secs(60), "the observation's cursor");
     assert!(fixture.repo.join("target").exists(), "{result:?}");
     read(&fixture.directories.journal())
         .unwrap()
@@ -2648,7 +2614,6 @@ fn a_fifo_in_place_of_the_observation_keeps_the_build_state() {
 /// observation that counted the workspaces counted it, and its eviction marks the pass.
 #[test]
 fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
-    use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
     let workspace = fixture.repo.parent().unwrap().to_path_buf();
     let (stale, mut pending) = pending_cache_in(&mut fixture, &workspace);
@@ -2663,15 +2628,5 @@ fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
     pending.path = suds_core::organize::native::NativePath::new(through_alias);
     let mut settings = fixture.settings(true);
     settings.budgets.insert("go.build-cache".to_owned(), 0);
-    let cursor = suds_core::state::MaintainCursor {
-        mode: Observe,
-        workspaces_counted: true,
-        ..cursor_of_stores(settings.roots.clone(), Vec::new(), 50 * GIB, Vec::new())
-    };
-    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(Observe), &cursor)
-        .unwrap();
-    let report = run_over_pending(&fixture, &pending, true, 0).unwrap();
-    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    assert_eviction_marks_a_workspace_observation(&fixture, &settings, &pending, &stale);
 }

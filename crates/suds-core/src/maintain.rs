@@ -105,7 +105,6 @@ impl MaintenanceReport {
             || self.error_count > 0
             || self.failed_removals() > 0
             || self.failed_trims() > 0
-            || self.unmeasured_pending() > 0
     }
 
     /// The pending evictions whose cache this run could not measure, so a transient read error leaves the run partial.
@@ -181,6 +180,8 @@ pub enum IncompleteReason {
     RemovalsFailed { count: usize },
     /// Trims that failed. The journal records each one's reason.
     TrimsFailed { count: usize },
+    /// Pending evictions whose cache the run could not measure again, so it removed nothing from them.
+    PendingStoresUnmeasured { count: usize },
     /// The launch limit refused helpers, so the reclamation kept the checkouts that it could not verify.
     HelperLimitReached { refused: u64 },
     /// The measurement after the reclamation ended short.
@@ -902,6 +903,12 @@ fn conclude(
     if failed_trims > 0 {
         reasons.push(IncompleteReason::TrimsFailed {
             count: failed_trims,
+        });
+    }
+    let unmeasured_pending = report.unmeasured_pending();
+    if unmeasured_pending > 0 {
+        reasons.push(IncompleteReason::PendingStoresUnmeasured {
+            count: unmeasured_pending,
         });
     }
     if helpers.refused > 0 {
@@ -1701,8 +1708,8 @@ fn run_pending_evictions(
                     entry.decision = stores::Decision::Within;
                 }
             }
-            // A stop leaves the eviction planned, so the run reports it stopped.
-            Err(_) if tracker.is_stopped() => {}
+            // A stop leaves the eviction planned, so the run reports it stopped, with no size from the record.
+            Err(_) if tracker.is_stopped() => entry.measured_bytes = None,
             // The record's size is no measure of this run, so the store reads as not measured.
             Err(reason) => {
                 entry.measured_bytes = None;

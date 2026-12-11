@@ -1674,7 +1674,13 @@ fn a_stop_before_a_pending_eviction_removes_nothing_and_ends_it() {
         &mut clock,
     )
     .unwrap();
-    assert_eq!(pending_outcome(&report).state, TrimState::Stopped);
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Stopped);
+    // The run's own measure stopped, so the record's size states nothing of this run.
+    assert_eq!(
+        (outcome.measured_bytes, outcome.deficit_bytes),
+        (None, None)
+    );
     assert!(stale.iter().all(|path| path.exists()));
     assert!(!path.exists());
     let record = serde_json::to_value(&report).unwrap();
@@ -1762,6 +1768,13 @@ fn a_pending_cache_that_the_run_cannot_measure_reads_as_not_measured() {
     assert_eq!(outcome.measured_bytes, None);
     assert_eq!(outcome.deficit_bytes, None);
     assert!(report.is_partial());
+    let record = serde_json::to_value(&report).unwrap();
+    let named = record["incomplete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reason| reason["reason"] == "pending_stores_unmeasured" && reason["count"] == 1);
+    assert!(named, "{record}");
     assert!(stale.iter().all(|path| path.exists()));
 }
 
@@ -1796,4 +1809,19 @@ fn a_fifo_in_place_of_the_pending_evictions_fails_the_run_without_waiting() {
         .expect("the run waited on the FIFO");
     let failure = result.unwrap_err();
     assert!(failure.contains("not a regular file"), "{failure}");
+}
+
+/// A cache that grew above a budget that the owner raised since its slice measured it is evicted, since the run's
+/// own measure, not the record's size, decides it.
+#[test]
+fn a_pending_cache_that_grew_past_a_raised_budget_is_evicted() {
+    let mut fixture = Fixture::new();
+    let (stale, mut pending) = pending_cache(&mut fixture);
+    // The record states a size below the budget, and the cache holds four entries of 64 KiB above it.
+    pending.measured_bytes = 1;
+    let report = run_over_pending(&fixture, &pending, true, 100_000).unwrap();
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
+    assert!(outcome.measured_bytes.unwrap() > 100_000, "{outcome:?}");
+    assert!(stale.iter().all(|path| !path.exists()));
 }

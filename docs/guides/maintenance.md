@@ -119,8 +119,11 @@ directory that the run measured, and that directory must still be the one
 that discovery names for the cache, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a cache that outgrew
 the budget cannot spend every later run's budget before its scan. A later
-slice that measures the cache whole records it again. A link, a FIFO, or
-another file that Suds cannot read in place of the record fails the run.
+slice that counts the cache whole above its budget records it again. That
+count only schedules the eviction: a slice may count the cache whole
+although part of it was unreadable, and the run removes nothing until its
+own measure of the cache succeeds. A link, a FIFO, or another file that Suds
+cannot read in place of the record fails the run.
 
 Suds reads its settings from the file `settings.json`. On Linux the file
 lies in `~/.config/suds`, and on macOS it lies in

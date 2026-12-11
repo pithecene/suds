@@ -10,6 +10,8 @@ use suds_core::go_cache::{Eviction, EvictionFailure, inside_checkout};
 use suds_core::organize::native::NativePath;
 use tempfile::TempDir;
 
+mod support;
+
 const KIB: u64 = 1024;
 const HOUR: u64 = 3600;
 
@@ -24,11 +26,7 @@ impl Cache {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let path = fs::canonicalize(dir.path()).unwrap().join("go-build");
-        for n in 0..256 {
-            fs::create_dir_all(path.join(format!("{n:02x}"))).unwrap();
-        }
-        fs::write(path.join("README"), "cache").unwrap();
-        fs::write(path.join("trim.txt"), "0").unwrap();
+        support::go_cache_layout(&path);
         Cache {
             path,
             now: SystemTime::now(),
@@ -388,4 +386,121 @@ fn keeps_an_entry_that_a_build_used_during_the_gate() {
         .unwrap();
     assert_eq!(calls, 1);
     assert!(stale.exists());
+}
+
+/// A stop before the eviction reads its entries removes nothing and never calls the gate, so the cache stands as the
+/// plan measured it.
+#[test]
+fn a_stop_before_the_read_removes_nothing() {
+    let cache = Cache::new();
+    let stale = [cache.entry("70", "d", 50), cache.entry("71", "d", 40)];
+    let mut calls = 0;
+    let outcome = cache.eviction(0).run_bounded(&|| true, &mut || {
+        calls += 1;
+        Ok(())
+    });
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls, 0);
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A stop that arrives while the eviction reads its entries ends the read there, before any removal.
+#[test]
+fn a_stop_during_the_read_removes_nothing() {
+    let cache = Cache::new();
+    let stale = [cache.entry("72", "d", 50), cache.entry("a0", "d", 40)];
+    let asked = std::cell::Cell::new(0u32);
+    let outcome = cache.eviction(0).run_bounded(
+        &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        },
+        &mut || Ok(()),
+    );
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A stop that arrives during the call before the first removal removes nothing, although the call succeeded.
+#[test]
+fn a_stop_during_the_gate_removes_nothing() {
+    let cache = Cache::new();
+    let stale = [cache.entry("76", "d", 50), cache.entry("77", "d", 40)];
+    let stopping = std::cell::Cell::new(false);
+    let outcome = cache.eviction(0).run_bounded(&|| stopping.get(), &mut || {
+        stopping.set(true);
+        Ok(())
+    });
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A stop after a removal ends the eviction there. The cache no longer stands as the plan measured it, so the eviction
+/// fails and names the entries that went.
+#[test]
+fn a_stop_after_a_removal_fails_and_counts_what_went() {
+    let cache = Cache::new();
+    let oldest = cache.entry("74", "d", 50);
+    let next = cache.entry("75", "d", 40);
+    let outcome = cache
+        .eviction(0)
+        .run_bounded(&|| !oldest.exists(), &mut || Ok(()));
+    assert_eq!(
+        outcome,
+        Err(EvictionFailure::Failed(
+            "the run's budget stopped the eviction after 1 entries went".to_owned()
+        ))
+    );
+    assert!(!oldest.exists());
+    assert!(next.exists());
+}
+
+/// A stop after a removal that failed, with no entry gone, leaves the cache as the plan measured it. The eviction
+/// reads as stopped and keeps the failure's reason.
+#[test]
+fn a_stop_after_a_failed_removal_reads_as_stopped_and_keeps_the_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    // A privileged process removes an entry from a directory that it cannot write, so the fixture fails no removal.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let cache = Cache::new();
+    let locked = cache.entry("78", "d", 50);
+    let directory = cache.path.join("78");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+    // The first check after the gate admits the failing removal, and the next check stops the eviction.
+    let gated = std::cell::Cell::new(false);
+    let checks = std::cell::Cell::new(0u32);
+    let outcome = cache.eviction(0).run_bounded(
+        &|| {
+            if gated.get() {
+                checks.set(checks.get() + 1);
+            }
+            checks.get() > 1
+        },
+        &mut || {
+            gated.set(true);
+            Ok(())
+        },
+    );
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let Err(EvictionFailure::Stopped(reason)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let name = locked.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(reason.contains("1 entries stayed"), "{reason}");
+    assert!(
+        reason.contains(&format!("could not remove {name}")),
+        "{reason}"
+    );
+    assert!(locked.exists());
 }

@@ -237,7 +237,13 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
             vec![
                 label(store),
                 state_label(store.state).to_owned(),
-                size(store.after_bytes.or(store.measured_bytes)),
+                // A trim that ran and failed may have changed the store, so its size is unknown, and the column shows
+                // no figure rather than the measure from before the trim.
+                size(if store.state == TrimState::Failed {
+                    None
+                } else {
+                    store.after_bytes.or(store.measured_bytes)
+                }),
                 size(store.budget_bytes),
                 size(store.deficit_bytes),
                 escape(store.reason.as_deref().unwrap_or("")),
@@ -246,4 +252,61 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
         .collect();
     writeln!(out)?;
     write_rows(out, "", &rows, &[false, false, true, true, true, false])
+}
+
+#[cfg(test)]
+mod tests {
+    use suds_core::stores::{StoreOutcome, TrimState};
+
+    use super::write_store_outcomes;
+    use crate::table::format_bytes;
+
+    const MEASURED: u64 = 3 * 1024 * 1024 * 1024;
+    const BUDGET: u64 = 1024 * 1024 * 1024;
+
+    fn outcome(store: &str, state: TrimState) -> StoreOutcome {
+        StoreOutcome {
+            store: store.to_owned(),
+            path: None,
+            state,
+            reason: None,
+            measured_bytes: Some(MEASURED),
+            after_bytes: None,
+            budget_bytes: Some(BUDGET),
+            deficit_bytes: None,
+        }
+    }
+
+    /// A trim that failed may have changed its store, so its row shows no size, while a trim that stopped before it
+    /// changed anything keeps the plan's measure.
+    #[test]
+    fn a_failed_trim_shows_no_size_and_a_stopped_trim_keeps_its_measure() {
+        let stores = [
+            outcome("failed-store", TrimState::Failed),
+            outcome("stopped-store", TrimState::Stopped),
+        ];
+        let mut out = Vec::new();
+        write_store_outcomes(&mut out, &stores).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        // The table parts its cells with two spaces at least, and no cell here holds two spaces in a row.
+        let cells = |start: &str| -> Vec<String> {
+            let line = printed
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap();
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(cells("STORE")[2], "MEASURED", "{printed}");
+        assert_eq!(cells("failed-store")[2], "-", "{printed}");
+        assert_eq!(
+            cells("stopped-store")[2],
+            format_bytes(MEASURED),
+            "{printed}"
+        );
+        assert_eq!(cells("failed-store")[3], format_bytes(BUDGET), "{printed}");
+    }
 }

@@ -62,3 +62,12 @@ pub fn half_full_filesystem(_: &Path) -> Option<(u64, u64)> {
     const GIB: u64 = 1024 * 1024 * 1024;
     Some((1000 * GIB, 500 * GIB))
 }
+
+/// Gives `path` the layout of Go's build cache: its 256 directories, its README, and its trim record.
+pub fn go_cache_layout(path: &Path) {
+    for n in 0..256 {
+        std::fs::create_dir_all(path.join(format!("{n:02x}"))).unwrap();
+    }
+    std::fs::write(path.join("README"), "cache").unwrap();
+    std::fs::write(path.join("trim.txt"), "0").unwrap();
+}

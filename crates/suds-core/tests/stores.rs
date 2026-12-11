@@ -2677,3 +2677,62 @@ fn the_real_node_questions_write_no_file() {
     assert!(!cache.exists(), "the compile cache holds a file");
     assert!(!coverage.exists(), "the coverage directory holds a file");
 }
+
+/// The run's budget bounds an eviction of Go's build cache as it bounds every trim. Here the gate cancels the run
+/// before the eviction's first removal, so no entry goes and the store reads as stopped. The eviction charges no entry
+/// to the scan's budget.
+#[test]
+fn a_run_cancelled_at_the_first_removal_stops_its_eviction() {
+    use std::os::unix::fs::MetadataExt;
+    use suds_core::go_cache::Eviction;
+    use suds_core::organize::native::NativePath;
+    let dir = TempDir::new().unwrap();
+    let cache = fs::canonicalize(dir.path()).unwrap().join("go-build");
+    support::go_cache_layout(&cache);
+    let entries: Vec<PathBuf> = ["30", "31", "32"]
+        .iter()
+        .map(|first| {
+            let path = cache
+                .join(first)
+                .join(format!("{first}{}-d", "a".repeat(62)));
+            fs::write(&path, vec![7u8; 64 * 1024]).unwrap();
+            path
+        })
+        .collect();
+    // An eviction that keeps no use evicts every entry, the oldest first.
+    let eviction = Eviction::of(&cache, 0, i64::MAX).unwrap();
+    let meta = fs::symlink_metadata(&cache).unwrap();
+    let plan = StoresPlan {
+        schema: suds_core::stores::STORES_SCHEMA.to_owned(),
+        id: "plan-bounded".to_owned(),
+        created_at: "2026-12-11T00:00:00Z".to_owned(),
+        entries: vec![suds_core::stores::Entry {
+            id: "go.build-cache".to_owned(),
+            path: Some(NativePath::new(cache.clone())),
+            measured_bytes: Some(3 * 64 * 1024),
+            budget_bytes: Some(0),
+            identity: Some((meta.dev(), meta.ino())),
+            marker_identity: None,
+            decision: Decision::Evict { eviction },
+        }],
+    };
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let mut journal = Journal::open(&dir.path().join("journal.jsonl")).unwrap();
+    let report = suds_core::stores::apply_gated(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+        &mut |_| {
+            tracker.cancel();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let outcome = outcome(&report, "go.build-cache");
+    assert_eq!(outcome.state, TrimState::Stopped, "{outcome:?}");
+    assert!(entries.iter().all(|path| path.exists()));
+    assert_eq!(tracker.entries_visited(), 0);
+}

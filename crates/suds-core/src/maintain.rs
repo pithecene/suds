@@ -1876,7 +1876,8 @@ fn counted_store(cursor: &MaintainCursor, entry: &stores::Entry) -> Result<bool,
 
 /// Whether the store at `store` and one of `roots` overlap, either one beneath the other. The store must still be
 /// the directory `bound` that the plan bound. The check compares device and inode along each side's ancestry, so a
-/// linked parent or a firmlink cannot hide an overlap. A missing root may have moved with what the pass counted.
+/// linked parent or a firmlink cannot hide an overlap. A missing root counts as an overlap, since it may have moved
+/// with what the pass counted.
 fn overlaps_a_root(
     store: &Path,
     bound: Option<(u64, u64)>,

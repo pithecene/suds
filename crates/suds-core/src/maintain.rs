@@ -155,6 +155,8 @@ pub enum IncompleteReason {
     /// The budget stopped the run. Its phase is the first phase whose work the stop denied: the phase that it cut
     /// short, or the phase that it kept from starting.
     BudgetStopped { cause: StopCause, phase: Phase },
+    /// Pending evictions whose cache the run could not measure again, so it removed nothing from them.
+    PendingStoresUnmeasured { count: usize },
     /// The scan reached its share of the entries, which keeps the rest of the budget for verification and
     /// reclamation.
     ScanSliceCapped,
@@ -180,8 +182,6 @@ pub enum IncompleteReason {
     RemovalsFailed { count: usize },
     /// Trims that failed. The journal records each one's reason.
     TrimsFailed { count: usize },
-    /// Pending evictions whose cache the run could not measure again, so it removed nothing from them.
-    PendingStoresUnmeasured { count: usize },
     /// The launch limit refused helpers, so the reclamation kept the checkouts that it could not verify.
     HelperLimitReached { refused: u64 },
     /// The measurement after the reclamation ended short.
@@ -851,6 +851,13 @@ fn conclude(
     if let (Some(cause), Some(phase)) = (tracker.stop_cause(), facts.stopped_in) {
         reasons.push(IncompleteReason::BudgetStopped { cause, phase });
     }
+    // The pending evictions run before the scan, so their gap leads the scan's.
+    let unmeasured_pending = report.unmeasured_pending();
+    if unmeasured_pending > 0 {
+        reasons.push(IncompleteReason::PendingStoresUnmeasured {
+            count: unmeasured_pending,
+        });
+    }
     // A complete measurement after the reclamation reads every root again, so the slice's gaps and the cursor's
     // conditions no longer describe the reading that the run leaves.
     let slice_stands = !facts.post_scan_complete;
@@ -903,12 +910,6 @@ fn conclude(
     if failed_trims > 0 {
         reasons.push(IncompleteReason::TrimsFailed {
             count: failed_trims,
-        });
-    }
-    let unmeasured_pending = report.unmeasured_pending();
-    if unmeasured_pending > 0 {
-        reasons.push(IncompleteReason::PendingStoresUnmeasured {
-            count: unmeasured_pending,
         });
     }
     if helpers.refused > 0 {
@@ -1694,11 +1695,15 @@ fn run_pending_evictions(
     let docker = &context.programs.docker;
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
     // Go may have trimmed the cache, or the owner may have changed its budget, since.
-    for entry in &mut plan.entries {
-        if !matches!(entry.decision, stores::Decision::Evict { .. }) {
-            continue;
-        }
-        let Some(directory) = entry.path.clone() else {
+    let mut stopped: Vec<stores::StoreOutcome> = Vec::new();
+    let mut planned = Vec::new();
+    for mut entry in std::mem::take(&mut plan.entries) {
+        let Some(directory) = entry
+            .path
+            .clone()
+            .filter(|_| matches!(entry.decision, stores::Decision::Evict { .. }))
+        else {
+            planned.push(entry);
             continue;
         };
         match stores::measure_directory(directory.as_path(), tracker, "before its eviction") {
@@ -1708,18 +1713,32 @@ fn run_pending_evictions(
                     entry.decision = stores::Decision::Within;
                 }
             }
-            // A stop leaves the eviction planned, so the run reports it stopped, with no size from the record.
-            Err(_) if tracker.is_stopped() => entry.measured_bytes = None,
+            // A stop leaves no size of this run, so the store reads as stopped with no size and no trim's figures.
+            Err(reason) if tracker.is_stopped() => {
+                stopped.push(stores::StoreOutcome {
+                    store: entry.id,
+                    path: entry.path,
+                    state: TrimState::Stopped,
+                    reason: Some(reason),
+                    measured_bytes: None,
+                    after_bytes: None,
+                    budget_bytes: entry.budget_bytes,
+                    deficit_bytes: None,
+                });
+                continue;
+            }
             // The record's size is no measure of this run, so the store reads as not measured.
             Err(reason) => {
                 entry.measured_bytes = None;
                 entry.decision = stores::Decision::Audit { reason };
             }
         }
+        planned.push(entry);
     }
+    plan.entries = planned;
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
-    let report = stores::apply_with_tracker(
+    let mut report = stores::apply_with_tracker(
         &mut journal,
         &plan,
         Authority::StandingApproval,
@@ -1728,6 +1747,7 @@ fn run_pending_evictions(
         &mut |entry| stores::measure_after_with_tracker(entry, docker, tracker),
     )
     .map_err(|err| err.to_string())?;
+    report.stores.extend(stopped);
     state::write_pending_evictions(path, &[])?;
     Ok(Some(report))
 }

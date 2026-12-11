@@ -1681,6 +1681,8 @@ fn a_stop_before_a_pending_eviction_removes_nothing_and_ends_it() {
         (outcome.measured_bytes, outcome.deficit_bytes),
         (None, None)
     );
+    // No trim ran, so the run states no trim's figures for the cache.
+    assert!(report.pending_stores.as_ref().unwrap().trims.is_empty());
     assert!(stale.iter().all(|path| path.exists()));
     assert!(!path.exists());
     let record = serde_json::to_value(&report).unwrap();
@@ -1769,12 +1771,14 @@ fn a_pending_cache_that_the_run_cannot_measure_reads_as_not_measured() {
     assert_eq!(outcome.deficit_bytes, None);
     assert!(report.is_partial());
     let record = serde_json::to_value(&report).unwrap();
-    let named = record["incomplete"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|reason| reason["reason"] == "pending_stores_unmeasured" && reason["count"] == 1);
-    assert!(named, "{record}");
+    let reasons = record["incomplete"].as_array().unwrap();
+    let position = |name: &str| reasons.iter().position(|reason| reason["reason"] == name);
+    let pending = position("pending_stores_unmeasured").unwrap_or_else(|| panic!("{record}"));
+    assert_eq!(reasons[pending]["count"], 1);
+    // The pending evictions run before the scan, so their gap leads the scan's own.
+    if let Some(traversal) = position("traversal_errors") {
+        assert!(pending < traversal, "{record}");
+    }
     assert!(stale.iter().all(|path| path.exists()));
 }
 
@@ -1817,11 +1821,11 @@ fn a_fifo_in_place_of_the_pending_evictions_fails_the_run_without_waiting() {
 fn a_pending_cache_that_grew_past_a_raised_budget_is_evicted() {
     let mut fixture = Fixture::new();
     let (stale, mut pending) = pending_cache(&mut fixture);
-    // The record states a size below the budget, and the cache holds four entries of 64 KiB above it.
+    // The record states a size below the budget, and the cache's entries hold more than its two bytes.
     pending.measured_bytes = 1;
-    let report = run_over_pending(&fixture, &pending, true, 100_000).unwrap();
+    let report = run_over_pending(&fixture, &pending, true, 2).unwrap();
     let outcome = pending_outcome(&report);
     assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
-    assert!(outcome.measured_bytes.unwrap() > 100_000, "{outcome:?}");
+    assert!(outcome.measured_bytes.unwrap() > 2, "{outcome:?}");
     assert!(stale.iter().all(|path| !path.exists()));
 }

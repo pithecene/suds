@@ -116,8 +116,10 @@ standing approval evicts it before its scan, as `pending_stores` in its
 report shows. That run measures the cache again first, and it keeps the
 entries that a build used within the idle time. The record binds the
 directory that the run measured, and that directory must still be the one
-that discovery names for the cache. A budget's stop before the eviction
-keeps the record for a later run, and any other outcome ends it. A link or
+that discovery names for the cache, by a route that discovery accepts. Each
+attempt ends the record, a budget's stop included, so a cache that outgrew
+the budget cannot spend every later run's budget before its scan. A later
+slice that measures the cache whole records it again. A link, a FIFO, or
 another file that Suds cannot read in place of the record fails the run.
 
 Suds reads its settings from the file `settings.json`. On Linux the file

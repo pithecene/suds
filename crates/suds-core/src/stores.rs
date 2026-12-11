@@ -1120,7 +1120,8 @@ fn go_eviction(
 
 /// Plans the evictions that an earlier maintenance run measured and left pending, under the budgets of `inputs`.
 /// Each binds the directory that its slice measured, which must still be the store that discovery names under
-/// `environment`, and the eviction reads the cache again before any removal.
+/// `environment`, by a route that discovery accepts. The record's size only scheduled the eviction, so the caller
+/// measures the cache again before any removal.
 pub fn plan_pending(
     pending: &[PendingEviction],
     environment: &Environment,
@@ -1146,13 +1147,24 @@ pub fn plan_pending(
                 None => Decision::Audit {
                     reason: "the store has no budget".to_owned(),
                 },
-                Some(budget) if store.measured_bytes <= budget => Decision::Within,
-                Some(budget) => go_eviction(
-                    store.path.as_path(),
-                    Some((store.device, store.inode)),
-                    budget,
-                    inputs,
-                ),
+                // The path must still lead to the recorded directory by the route that discovery accepts, so a link
+                // that replaced a parent beneath the home directory refuses the eviction.
+                Some(budget) => {
+                    match development::store_identity(environment, store.path.as_path()) {
+                        Ok(Some(identity)) if identity == (store.device, store.inode) => {
+                            go_eviction(store.path.as_path(), Some(identity), budget, inputs)
+                        }
+                        Ok(_) => Decision::Blocked {
+                            reason: format!(
+                                "{} no longer leads to the directory that the slice measured",
+                                store.path.display()
+                            ),
+                        },
+                        Err(err) => Decision::Blocked {
+                            reason: format!("could not read {}: {err}", store.path.display()),
+                        },
+                    }
+                }
             };
             Entry {
                 id: store.id.clone(),

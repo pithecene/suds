@@ -318,7 +318,8 @@ pub fn read_pending_evictions(path: &Path) -> Result<Vec<PendingEviction>, Strin
     let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        // A FIFO in place of the file would hold the maintenance lock open, so the open never waits for a writer.
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
         .open(path)
     {
         Ok(file) => file,

@@ -1610,7 +1610,7 @@ fn a_pending_eviction_of_a_replaced_directory_is_blocked() {
     assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
     let reason = outcome.reason.as_deref().unwrap();
     assert!(
-        reason.contains("not the directory that the scan measured"),
+        reason.contains("no longer leads to the directory that the slice measured"),
         "{reason}"
     );
     assert!(!fixture.directories.maintain_evictions().exists());
@@ -1650,10 +1650,10 @@ fn a_pending_eviction_of_a_cache_now_within_its_budget_frees_nothing() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
-/// A budget's stop before the eviction removes nothing, keeps the record for a later run, and names the stores as the
-/// phase whose work it denied.
+/// A budget's stop before the eviction removes nothing and names the stores as the phase whose work it denied. It
+/// ends the record, so a cache that outgrew the budget cannot spend every later run's budget before its scan.
 #[test]
-fn a_stop_before_a_pending_eviction_keeps_it() {
+fn a_stop_before_a_pending_eviction_removes_nothing_and_ends_it() {
     let mut fixture = Fixture::new();
     let (stale, pending) = pending_cache(&mut fixture);
     let path = fixture.directories.maintain_evictions();
@@ -1676,10 +1676,7 @@ fn a_stop_before_a_pending_eviction_keeps_it() {
     .unwrap();
     assert_eq!(pending_outcome(&report).state, TrimState::Stopped);
     assert!(stale.iter().all(|path| path.exists()));
-    assert_eq!(
-        suds_core::state::read_pending_evictions(&path).unwrap(),
-        [pending]
-    );
+    assert!(!path.exists());
     let record = serde_json::to_value(&report).unwrap();
     let stop = record["incomplete"]
         .as_array()
@@ -1706,4 +1703,97 @@ fn a_link_in_place_of_the_pending_evictions_fails_the_run() {
     let failure = maintain(&settings, &fixture.context(&Git::default())).unwrap_err();
     assert!(failure.contains("could not read"), "{failure}");
     assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A link that replaced a parent of the cache beneath the home directory refuses the pending eviction, as it refuses
+/// discovery's walk, although the path and the cache's own identity still match the record.
+#[test]
+fn a_pending_eviction_through_a_replaced_parent_removes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let home = fixture.environment.home.clone().unwrap();
+    let parent = home.join("caches");
+    fs::create_dir_all(&parent).unwrap();
+    let (cache, stale, _) = stale_go_cache(&parent);
+    fixture
+        .environment
+        .variables
+        .insert("GOCACHE".to_owned(), cache.clone().into());
+    let meta = fs::symlink_metadata(&cache).unwrap();
+    let pending = suds_core::state::PendingEviction {
+        id: "go.build-cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(cache.clone()),
+        device: meta.dev(),
+        inode: meta.ino(),
+        measured_bytes: 4 * 65536,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let moved = home.join("moved");
+    fs::rename(&parent, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &parent).unwrap();
+    let report = run_over_pending(&fixture, &pending, true, 0).unwrap();
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    let moved_stale: Vec<PathBuf> = stale
+        .iter()
+        .map(|path| moved.join(path.strip_prefix(&parent).unwrap()))
+        .collect();
+    assert!(moved_stale.iter().all(|path| path.exists()));
+}
+
+/// A cache that the run cannot measure again reads as not measured, with no size from the record, and leaves the run
+/// partial.
+#[test]
+fn a_pending_cache_that_the_run_cannot_measure_reads_as_not_measured() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let hidden = stale[0].parent().unwrap().to_path_buf();
+    // The superuser reads every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&hidden).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = run_over_pending(&fixture, &pending, true, 0);
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = report.unwrap();
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::NotMeasured, "{outcome:?}");
+    assert_eq!(outcome.measured_bytes, None);
+    assert_eq!(outcome.deficit_bytes, None);
+    assert!(report.is_partial());
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A FIFO in place of the pending evictions fails the run at once, rather than holding the maintenance lock while it
+/// waits for a writer.
+#[test]
+fn a_fifo_in_place_of_the_pending_evictions_fails_the_run_without_waiting() {
+    let fixture = Fixture::new();
+    let path = fixture.directories.maintain_evictions();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(made.success());
+    let settings = fixture.settings(true);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let directories = fixture.directories.clone();
+    let environment = fixture.environment.clone();
+    let programs = fixture.programs.clone();
+    std::thread::spawn(move || {
+        let git = Git::default();
+        let context = Context {
+            directories: &directories,
+            environment: &environment,
+            programs: &programs,
+            git: &git,
+            now: LATER,
+            filesystem: half_full_filesystem,
+        };
+        let _ = sender.send(maintain(&settings, &context));
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run waited on the FIFO");
+    let failure = result.unwrap_err();
+    assert!(failure.contains("not a regular file"), "{failure}");
 }

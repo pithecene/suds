@@ -73,9 +73,13 @@ impl Directories {
 
     /// Bounded-progress cursor persisting completed checkouts across partial
     /// maintenance slices so successive runs advance instead of repeating the
-    /// same prefix.
-    pub fn maintain_cursor(&self) -> PathBuf {
-        self.state.join("maintain-cursor.json")
+    /// same prefix. Each mode keeps its own pass, so an observation and a
+    /// reclaiming run that alternate keep each other's progress.
+    pub fn maintain_cursor(&self, mode: MaintainCursorMode) -> PathBuf {
+        match mode {
+            MaintainCursorMode::Observe => self.state.join("maintain-cursor-observe.json"),
+            MaintainCursorMode::Reclaim => self.state.join("maintain-cursor-reclaim.json"),
+        }
     }
 
     /// The evictions that a maintenance run measured and left for the next run. The pass's cursor ends with its
@@ -384,6 +388,30 @@ pub fn sync_parent(path: &Path) -> Result<(), String> {
         .open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|err| format!("could not sync {}: {err}", parent.display()))
+}
+
+/// Marks the pass at `path` stale when `counted` holds for it, before a removal changes what the pass counted. The
+/// mark and a sync of its directory both precede the removal, so a power loss cannot keep the removal without the mark.
+/// The sync also covers a mark that an earlier run saved without one. Returns whether a pass at `path` counted it.
+pub fn mark_pass_stale(
+    path: &Path,
+    counted: &dyn Fn(&MaintainCursor) -> bool,
+) -> Result<bool, String> {
+    let Some(cursor) = read_maintain_cursor(path) else {
+        return Ok(false);
+    };
+    if !counted(&cursor) {
+        return Ok(false);
+    }
+    if !cursor.measurement_invalidated {
+        let stale = MaintainCursor {
+            measurement_invalidated: true,
+            ..cursor
+        };
+        write_maintain_cursor(path, &stale)?;
+    }
+    sync_parent(path)?;
+    Ok(true)
 }
 
 /// Removes any maintenance progress cursor at `path`.

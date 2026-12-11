@@ -982,8 +982,13 @@ fn write_cursor(
         updated_at: "2096-10-02T07:06:40Z".to_owned(),
         store_measures: Vec::new(),
     };
-    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
-        .unwrap();
+    suds_core::state::write_maintain_cursor(
+        &fixture
+            .directories
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+        &cursor,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1258,9 +1263,11 @@ fn a_bounded_slice_writes_each_measured_store_to_the_cursor() {
             &mut clock,
         )
         .unwrap();
-        let Some(cursor) =
-            suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor())
-        else {
+        let Some(cursor) = suds_core::state::read_maintain_cursor(
+            &fixture
+                .directories
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+        ) else {
             continue;
         };
         let Some(measure) = cursor
@@ -1330,7 +1337,11 @@ fn stop_over_loose_files(max_entries: u64) -> String {
         &mut clock,
     )
     .unwrap();
-    let cursor = suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor());
+    let cursor = suds_core::state::read_maintain_cursor(
+        &fixture
+            .directories
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+    );
     assert!(cursor.is_none(), "{cursor:?}");
     report.stores_skipped.unwrap()
 }
@@ -1356,7 +1367,9 @@ fn a_capped_slice_with_nothing_to_resume_names_the_cap() {
 #[test]
 fn a_cursor_with_a_contradictory_store_resets() {
     let fixture = Fixture::new();
-    let path = fixture.directories.maintain_cursor();
+    let path = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim);
     for (allocated_bytes, unmeasured_reason) in [(None, None), (Some(7), Some("unread".to_owned()))]
     {
         let cursor = cursor_of_stores(
@@ -1428,8 +1441,13 @@ fn resume_the_pass(
     settings: &Settings,
     cursor: &suds_core::state::MaintainCursor,
 ) -> suds_core::maintain::MaintenanceReport {
-    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), cursor)
-        .unwrap();
+    suds_core::state::write_maintain_cursor(
+        &fixture
+            .directories
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+        cursor,
+    )
+    .unwrap();
     let git = Git::default();
     let report = maintain(settings, &fixture.context(&git)).unwrap();
     assert!(report.stores.is_none());
@@ -1903,7 +1921,9 @@ fn counted_cache_pass(
         50 * GIB,
         Vec::new(),
     );
-    let cursor_path = fixture.directories.maintain_cursor();
+    let cursor_path = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim);
     suds_core::state::write_maintain_cursor(&cursor_path, &cursor).unwrap();
     suds_core::state::write_pending_evictions(
         &fixture.directories.maintain_evictions(),
@@ -2080,4 +2100,317 @@ fn a_failed_sync_of_a_marked_pass_removes_nothing() {
             .is_some_and(|reason| reason.contains("could not sync")),
         "{outcome:?}"
     );
+}
+
+/// The cursor of each mode's pass in `fixture`.
+fn pass_of(
+    fixture: &Fixture,
+    mode: suds_core::state::MaintainCursorMode,
+) -> Option<suds_core::state::MaintainCursor> {
+    suds_core::state::read_maintain_cursor(&fixture.directories.maintain_cursor(mode))
+}
+
+/// Runs an observation under a budget of 400 entries. An observation caps no slice of its own, so this budget leaves
+/// its pass over the unfinished workspace to several runs.
+fn observe_one_slice(
+    fixture: &Fixture,
+    settings: &Settings,
+) -> suds_core::maintain::MaintenanceReport {
+    let budget = suds_core::budget::Budget {
+        max_entries: Some(400),
+        pace_every: 0,
+        background_priority: false,
+        ..suds_core::budget::Budget::for_maintenance()
+    };
+    let mut clock = || LATER;
+    suds_core::maintain::maintain_observe_with_budget(
+        settings,
+        &fixture.context(&Git::default()),
+        &budget,
+        &mut clock,
+    )
+    .unwrap()
+}
+
+/// Writes an observation's pass in progress that counted `stores` and `checkouts`, with a total of 50 GiB.
+fn counted_observation(
+    fixture: &Fixture,
+    settings: &Settings,
+    stores: Vec<String>,
+    checkouts: Vec<PathBuf>,
+    measurement_invalidated: bool,
+) {
+    let cursor = suds_core::state::MaintainCursor {
+        mode: suds_core::state::MaintainCursorMode::Observe,
+        completed_checkouts: checkouts,
+        measurement_invalidated,
+        ..cursor_of_stores(settings.roots.clone(), stores, 50 * GIB, Vec::new())
+    };
+    let path = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
+    suds_core::state::write_maintain_cursor(&path, &cursor).unwrap();
+}
+
+/// Runs observations until the pass in progress ends, and returns whether each run's reading was complete.
+fn observe_to_the_pass_end(fixture: &Fixture, settings: &Settings) -> Vec<bool> {
+    let mut readings = Vec::new();
+    for _ in 0..16 {
+        let report = observe_one_slice(fixture, settings);
+        readings.push(report.pressure.complete);
+        if pass_of(fixture, suds_core::state::MaintainCursorMode::Observe).is_none() {
+            return readings;
+        }
+    }
+    panic!("the observation's pass never ended: {readings:?}");
+}
+
+/// Observations and reclaiming runs that alternate over a workspace whose every pass spans several slices each keep
+/// their own pass. Each run leaves the other mode's cursor as it stood, and each mode finishes its pass with a complete
+/// reading, since nothing in the workspace changes.
+#[test]
+fn alternating_modes_keep_each_others_progress_and_both_finish() {
+    use suds_core::state::MaintainCursorMode::{Observe, Reclaim};
+    let mut fixture = Fixture::new();
+    unfinished_pass_workspace(&mut fixture);
+    // Without build state, a reclaiming run removes nothing, so the workspace stays as each pass measures it.
+    let root = fixture.repo.parent().unwrap().to_path_buf();
+    for checkout in ["repo", "one", "two", "three"] {
+        fs::remove_dir_all(root.join(checkout).join("target")).unwrap();
+    }
+    let settings = fixture.settings(true);
+    let mut ends = Vec::new();
+    let mut runs = [0, 0];
+    for run in 0..32 {
+        let (mode, other, index) = if run % 2 == 0 {
+            (Observe, Reclaim, 0)
+        } else {
+            (Reclaim, Observe, 1)
+        };
+        let before = pass_of(&fixture, other);
+        let had_pass = pass_of(&fixture, mode).is_some();
+        let report = if mode == Observe {
+            observe_one_slice(&fixture, &settings)
+        } else {
+            run_one_slice(&fixture, &settings)
+        };
+        runs[index] += 1;
+        assert_eq!(pass_of(&fixture, other), before, "run {run}");
+        if had_pass && pass_of(&fixture, mode).is_none() {
+            ends.push((mode, runs[index], report.pressure.complete));
+        }
+        if ends.iter().any(|end| end.0 == Observe) && ends.iter().any(|end| end.0 == Reclaim) {
+            break;
+        }
+    }
+    let observe_end = ends.iter().find(|end| end.0 == Observe);
+    let reclaim_end = ends.iter().find(|end| end.0 == Reclaim);
+    // Each pass needed more than one run, and each ended complete.
+    assert!(
+        observe_end.is_some_and(|&(_, runs, complete)| runs > 1 && complete),
+        "{ends:?}"
+    );
+    assert!(
+        reclaim_end.is_some_and(|&(_, runs, complete)| runs > 1 && complete),
+        "{ends:?}"
+    );
+}
+
+/// An observation counted a Go build cache, and a reclaiming run then evicts it. The eviction marks the observation's
+/// pass before its first removal, so the observation's resumed pass ends without a complete reading. Its next pass
+/// measures the cache again and completes.
+#[test]
+fn an_eviction_marks_an_observation_that_counted_the_cache() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    unfinished_pass_workspace(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    counted_observation(
+        &fixture,
+        &settings,
+        vec!["go.build-cache".to_owned()],
+        Vec::new(),
+        false,
+    );
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        std::slice::from_ref(&pending),
+    )
+    .unwrap();
+    let report = run_one_slice(&fixture, &settings);
+    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    // The marked pass never reads complete, and the pass after it does.
+    let marked = observe_to_the_pass_end(&fixture, &settings);
+    assert!(marked.iter().all(|complete| !complete), "{marked:?}");
+    observe_one_slice(&fixture, &settings);
+    let next = observe_to_the_pass_end(&fixture, &settings);
+    assert_eq!(next.last(), Some(&true), "{next:?}");
+}
+
+/// An observation counted a checkout, and a reclaiming run then removes the checkout's build state. The removal marks
+/// the observation's pass first. A pass that counted only another checkout stays unmarked.
+#[test]
+fn a_reclamation_marks_an_observation_only_where_it_counted_the_checkout() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    let elsewhere = fixture.repo.with_file_name("elsewhere");
+    counted_observation(&fixture, &settings, Vec::new(), vec![elsewhere], false);
+    let git = Git::default();
+    maintain(&settings, &fixture.context(&git)).unwrap();
+    assert!(!fixture.repo.join("target").exists());
+    assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    counted_observation(
+        &fixture,
+        &settings,
+        Vec::new(),
+        vec![fixture.repo.clone()],
+        false,
+    );
+    maintain(&settings, &fixture.context(&git)).unwrap();
+    assert!(!fixture.repo.join("target").exists());
+    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+}
+
+/// A mark on the observation's pass that Suds cannot save refuses the eviction, so the cache keeps every entry.
+#[test]
+fn an_observation_mark_that_cannot_be_saved_removes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    unfinished_pass_workspace(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    // A first run creates the journal and the locks, so only a new file in the state directory fails.
+    run_one_slice(&fixture, &settings);
+    counted_observation(
+        &fixture,
+        &settings,
+        vec!["go.build-cache".to_owned()],
+        Vec::new(),
+        false,
+    );
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        std::slice::from_ref(&pending),
+    )
+    .unwrap();
+    let state = fixture.directories.state.clone();
+    // The superuser writes into every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut clock = || LATER;
+    let result = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&Git::default()),
+        &suds_core::budget::Budget {
+            max_entries: Some(1000),
+            pace_every: 0,
+            background_priority: false,
+            ..suds_core::budget::Budget::for_maintenance()
+        },
+        &mut clock,
+    );
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stale.iter().all(|path| path.exists()), "{result:?}");
+    let refused = read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .any(|record| {
+            matches!(record.event, Event::StoreTrimFailed { ref reason, .. }
+                if reason.contains("maintain-cursor-observe"))
+        });
+    assert!(refused, "{result:?}");
+}
+
+/// An observation's pass that carries the mark already still needs a sync of its directory before a removal of build
+/// state that it counted, so a failed sync refuses the removal and the build state stays.
+#[test]
+fn a_failed_sync_of_a_marked_observation_keeps_the_build_state() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    // A first run creates the journal and the locks, and finds the build state still in use.
+    counted_observation(
+        &fixture,
+        &settings,
+        Vec::new(),
+        vec![fixture.repo.clone()],
+        true,
+    );
+    let state = fixture.directories.state.clone();
+    // The superuser opens every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
+    // Without the right to read the state directory, Suds cannot open it to sync, and every path through it resolves.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = maintain(&settings, &fixture.context(&Git::default()));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(fixture.repo.join("target").exists(), "{result:?}");
+    let refused = read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .any(|record| {
+            matches!(record.event, Event::RemovalRefused { ref reason, .. }
+                if reason.contains("could not sync"))
+        });
+    assert!(refused, "{result:?}");
+}
+
+/// A crash after the mark and before the removal leaves the observation's pass marked and the cache whole. That pass
+/// ends without a complete reading, and the next pass measures the cache and completes.
+#[test]
+fn a_mark_whose_removal_never_ran_holds_only_its_own_pass() {
+    let mut fixture = Fixture::new();
+    unfinished_pass_workspace(&mut fixture);
+    let settings = fixture.settings(true);
+    counted_observation(&fixture, &settings, Vec::new(), Vec::new(), true);
+    let marked = observe_to_the_pass_end(&fixture, &settings);
+    assert!(marked.iter().all(|complete| !complete), "{marked:?}");
+    observe_one_slice(&fixture, &settings);
+    let next = observe_to_the_pass_end(&fixture, &settings);
+    assert_eq!(next.last(), Some(&true), "{next:?}");
+}
+
+/// Reclaiming runs whose pending eviction removes nothing leave the observation's pass unmarked, so the observation
+/// still finishes that pass with a complete reading.
+#[test]
+fn reclaiming_runs_that_remove_nothing_let_an_observation_finish_complete() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let used = SystemTime::UNIX_EPOCH + Duration::from_secs(LATER as u64 - 60);
+    for path in &stale {
+        fs::File::open(path).unwrap().set_modified(used).unwrap();
+    }
+    unfinished_pass_workspace(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    observe_one_slice(&fixture, &settings);
+    assert!(pass_of(&fixture, Observe).is_some());
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        suds_core::state::write_pending_evictions(
+            &fixture.directories.maintain_evictions(),
+            std::slice::from_ref(&pending),
+        )
+        .unwrap();
+        let report = run_one_slice(&fixture, &settings);
+        attempts.push(pending_outcome(&report).state);
+    }
+    assert_eq!(attempts, [TrimState::FreedNothing; 3]);
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    let readings = observe_to_the_pass_end(&fixture, &settings);
+    assert_eq!(readings.last(), Some(&true), "{readings:?}");
 }

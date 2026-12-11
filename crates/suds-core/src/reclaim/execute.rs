@@ -87,7 +87,7 @@ pub struct Conditions<'a> {
 }
 
 /// Optional hooks for deterministic concurrency tests around the registry
-/// coordination lock.
+/// coordination lock, and the gate of each removal.
 #[derive(Default)]
 pub struct ApplyHooks<'a> {
     /// Runs after candidate observation and before acquiring the coordination lock.
@@ -95,7 +95,13 @@ pub struct ApplyHooks<'a> {
     /// Runs after final ownership verification while holding the coordination
     /// lock, immediately before removal.
     pub under_lock_before_remove: Option<&'a mut dyn FnMut(&Candidate)>,
+    /// Runs after every check of a candidate, immediately before its removal. A failure refuses the candidate, which
+    /// then stays whole.
+    pub before_removal: Option<&'a mut RemovalGate<'a>>,
 }
+
+/// A check immediately before a removal, whose failure refuses the candidate.
+pub type RemovalGate<'a> = dyn FnMut(&Candidate) -> Result<(), String> + 'a;
 
 /// Bounds applied to candidate verification, coordination lock waits, and removal.
 pub struct ExecutionBounds {
@@ -335,6 +341,9 @@ pub fn apply_with_bounds(
                     }
                     if let Some(hook) = hooks.under_lock_before_remove.as_deref_mut() {
                         hook(candidate);
+                    }
+                    if let Some(gate) = hooks.before_removal.as_deref_mut() {
+                        gate(candidate)?;
                     }
                     remove(candidate, git, _coord).map(|()| checked.evidence)
                 })

@@ -157,6 +157,19 @@ no entry reaches its removal saves no mark. A link, a FIFO, or another file that
 cannot read in place of the record fails a run with the standing approval,
 which reads the record.
 
+Each mode keeps its own pass. An observation continues its pass in
+`maintain-cursor-observe.json`, whether `--observe`, a pause, or settings
+without the standing approval made the run one. A run with the standing
+approval continues its pass in `maintain-cursor-reclaim.json`. Neither mode
+resumes the other's pass, since an observation considers no checkout for
+removal. Runs that alternate between the modes therefore keep each other's
+progress, and the end of one pass leaves the other in place. Before a run
+with the standing approval removes an entry of a store, or the build state
+of a checkout, that the observation's pass counted, it saves the same mark
+in that pass and syncs its directory. It removes nothing when either fails.
+An earlier release kept one cursor, `maintain-cursor.json`, for both modes,
+and Suds no longer reads it.
+
 Suds reads its settings from the file `settings.json`. On Linux the file
 lies in `~/.config/suds`, and on macOS it lies in
 `~/Library/Application Support/Suds`. No command writes the file, and a

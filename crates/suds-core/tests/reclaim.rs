@@ -1801,6 +1801,7 @@ fn apply_before_lock(
         suds_core::reclaim::execute::ApplyHooks {
             before_lock: Some(hook),
             under_lock_before_remove: None,
+            before_removal: None,
         },
     )
     .unwrap()
@@ -2010,6 +2011,7 @@ fn overlapping_registration_blocks_until_locked_removal_finishes_and_reports_mis
         suds_core::reclaim::execute::ApplyHooks {
             before_lock: None,
             under_lock_before_remove: Some(&mut under_lock),
+            before_removal: None,
         },
     )
     .unwrap();

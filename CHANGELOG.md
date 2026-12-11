@@ -12,6 +12,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - **Maintenance evicts Go's build cache on a large workspace**: a run that measures the cache above its budget without trimming the stores records the eviction. The next approved run performs it before its scan. Builds keep each entry that they used within the idle time. Before this change, a workspace whose every pass spanned several runs never evicted the cache: one macOS workstation held 78.6 GiB against a budget of 10 GiB.
+- **Observations and reclaiming runs keep each other's progress**: each mode continues its own pass in its own cursor. A reclaiming run marks the observation's pass stale before it removes what that pass counted. Before this change, a run of one mode discarded the other mode's unfinished pass, so a requested observation could delay the complete reading that it asked for.
 
 ## [0.1.15] - 2026-12-10
 

@@ -380,7 +380,9 @@ fn run_system_profile(profile: &ScaleProfile, samples: usize) -> Result<Vec<Case
         samples,
         || {
             let _ = fs::remove_file(dirs.pressure());
-            let _ = fs::remove_file(dirs.maintain_cursor());
+            let _ = fs::remove_file(
+                dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+            );
         },
         |()| {
             let budget = Budget {
@@ -582,10 +584,16 @@ fn observe_to_completion(
         .unwrap();
         outcome.slices += 1;
         outcome.entries_visited += report.entries_visited;
-        if let Ok(meta) = fs::metadata(dirs.maintain_cursor()) {
+        if let Ok(meta) =
+            fs::metadata(dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe))
+        {
             outcome.cursor_bytes = outcome.cursor_bytes.max(meta.len());
         }
-        if report.pressure.complete && !dirs.maintain_cursor().exists() {
+        if report.pressure.complete
+            && !dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+                .exists()
+        {
             outcome.allocated_bytes = report.pressure.usage_bytes;
             outcome.complete = true;
             break;
@@ -623,7 +631,9 @@ fn run_live(root: &Path, samples: usize) -> Result<Vec<CaseReport>, String> {
         samples,
         || {
             let _ = fs::remove_file(dirs.pressure());
-            let _ = fs::remove_file(dirs.maintain_cursor());
+            let _ = fs::remove_file(
+                dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+            );
         },
         |()| {
             let git = Git::default();
@@ -650,7 +660,9 @@ fn run_live(root: &Path, samples: usize) -> Result<Vec<CaseReport>, String> {
                 },
             )
             .unwrap();
-            let cursor_bytes = fs::metadata(dirs.maintain_cursor()).map_or(0, |m| m.len());
+            let cursor_bytes =
+                fs::metadata(dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe))
+                    .map_or(0, |m| m.len());
             StepOutcome {
                 entries_visited: report.entries_visited,
                 allocated_bytes: report.pressure.usage_bytes,
@@ -668,7 +680,9 @@ fn run_live(root: &Path, samples: usize) -> Result<Vec<CaseReport>, String> {
         samples,
         || {
             let _ = fs::remove_file(dirs.pressure());
-            let _ = fs::remove_file(dirs.maintain_cursor());
+            let _ = fs::remove_file(
+                dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+            );
         },
         |()| {
             let budget = Budget {

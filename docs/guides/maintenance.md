@@ -108,15 +108,17 @@ derived state and trims the
 stores. The journal records the standing approval as the run's authority.
 
 A run completes its pass alone only on a workspace that its budget covers.
-On a larger one, each pass spans several runs, and none of them trims the
-stores. A run that measures Go's build cache whole above its budget, and
-that trims no store, records the cache in `maintain-evictions.json` in the
-state directory. The next run with the standing approval evicts it before
-its scan, as `pending_stores` in its report shows. That run keeps the
+On a larger one, each pass spans several runs, and none of them reaches its
+stores phase. A run that measures Go's build cache whole above its budget,
+and that skips its stores phase, records the cache in
+`maintain-evictions.json` in the state directory. The next run with the
+standing approval evicts it before its scan, as `pending_stores` in its
+report shows. That run measures the cache again first, and it keeps the
 entries that a build used within the idle time. The record binds the
-directory that the run measured, so another directory in its place loses
-nothing. A budget's stop before the eviction keeps the record for a later
-run. Any other outcome ends it.
+directory that the run measured, and that directory must still be the one
+that discovery names for the cache. A budget's stop before the eviction
+keeps the record for a later run, and any other outcome ends it. A link or
+another file that Suds cannot read in place of the record fails the run.
 
 Suds reads its settings from the file `settings.json`. On Linux the file
 lies in `~/.config/suds`, and on macOS it lies in

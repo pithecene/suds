@@ -8,9 +8,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::development::Environment;
@@ -310,16 +312,28 @@ pub struct PendingEviction {
     pub measured_at: String,
 }
 
-/// Reads the pending evictions at `path`. A missing or damaged file holds none, and the next slice that measures a
-/// store above its budget records it again.
-pub fn read_pending_evictions(path: &Path) -> Vec<PendingEviction> {
-    let Ok(text) = fs::read(path) else {
-        return Vec::new();
+/// Reads the pending evictions at `path`, where a link never stands in for the file. A missing or damaged file holds
+/// none, and the next slice that measures a store above its budget records it again. Any other failure is an error.
+pub fn read_pending_evictions(path: &Path) -> Result<Vec<PendingEviction>, String> {
+    let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(failed(err)),
     };
-    serde_json::from_slice::<PendingEvictions>(&text)
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).map_err(failed)?;
+    Ok(serde_json::from_slice::<PendingEvictions>(&text)
         .ok()
         .filter(|pending| pending.schema == MAINTAIN_EVICTIONS_SCHEMA)
-        .map_or_else(Vec::new, |pending| pending.stores)
+        .map_or_else(Vec::new, |pending| pending.stores))
 }
 
 /// Writes `stores` to `path` atomically, or removes the file when none remains.

@@ -1119,15 +1119,29 @@ fn go_eviction(
 }
 
 /// Plans the evictions that an earlier maintenance run measured and left pending, under the budgets of `inputs`.
-/// Each binds the directory that its slice measured, and the eviction reads the cache again before any removal.
-pub fn plan_pending(pending: &[PendingEviction], inputs: &Inputs<'_>) -> StoresPlan {
+/// Each binds the directory that its slice measured, which must still be the store that discovery names under
+/// `environment`, and the eviction reads the cache again before any removal.
+pub fn plan_pending(
+    pending: &[PendingEviction],
+    environment: &Environment,
+    inputs: &Inputs<'_>,
+) -> StoresPlan {
     let entries = pending
         .iter()
         .map(|store| {
             let budget = inputs.budgets.of(&store.id);
+            let current = development::store_path(environment, &store.id);
             let decision = match budget {
                 _ if store.id != GO_BUILD_CACHE => Decision::Audit {
                     reason: "maintenance evicts no other store".to_owned(),
+                },
+                // A record names no authority of its own, so a store that the settings no longer place there keeps
+                // its entries.
+                _ if current.as_deref() != Some(store.path.as_path()) => Decision::Blocked {
+                    reason: format!(
+                        "{} is no longer the directory that discovery names for the store",
+                        store.path.display()
+                    ),
                 },
                 None => Decision::Audit {
                     reason: "the store has no budget".to_owned(),
@@ -2553,6 +2567,34 @@ pub fn measure_after(entry: &Entry, docker: &Path) -> Result<u64, String> {
     )
 }
 
+/// The allocated bytes of the directory `path`, measured within `tracker`. The moment `when`, such as "after the
+/// trim", names the measure in the reason of a failure.
+pub(crate) fn measure_directory(
+    path: &Path,
+    tracker: &Arc<BudgetTracker>,
+    when: &str,
+) -> Result<u64, String> {
+    let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
+    let (measure, survey, _) = development::survey_tree_with(path, &mut scan, &mut |_, _| {});
+    if scan.is_stopped() {
+        return Err(format!(
+            "the execution budget stopped the measure of {} {when}",
+            path.display()
+        ));
+    }
+    // A measurement that could not read an entry states no size, so the run records a failure and claims no freed
+    // space.
+    if !survey.is_clear() {
+        return Err(format!(
+            "Suds could not measure {} {when}: {} entries were unreadable and {} mount points lie beneath it",
+            path.display(),
+            survey.error_count,
+            survey.skipped_mount_count
+        ));
+    }
+    Ok(measure.allocated_bytes)
+}
+
 /// Like [`measure_after`], sharing an execution `tracker` for directory re-measurement.
 pub(crate) fn measure_after_with_tracker(
     entry: &Entry,
@@ -2560,26 +2602,7 @@ pub(crate) fn measure_after_with_tracker(
     tracker: &Arc<BudgetTracker>,
 ) -> Result<u64, String> {
     if let Some(path) = &entry.path {
-        let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
-        let (measure, survey, _) =
-            development::survey_tree_with(path.as_path(), &mut scan, &mut |_, _| {});
-        if scan.is_stopped() {
-            return Err(format!(
-                "stopped measuring {} after trim by execution budget",
-                path.display()
-            ));
-        }
-        // A measurement that could not read an entry states no size, so the
-        // run records a failure and claims no freed space.
-        if !survey.is_clear() {
-            return Err(format!(
-                "Suds could not measure {} after the trim: {} entries were unreadable and {} mount points lie beneath it",
-                path.display(),
-                survey.error_count,
-                survey.skipped_mount_count
-            ));
-        }
-        return Ok(measure.allocated_bytes);
+        return measure_directory(path.as_path(), tracker, "after the trim");
     }
     let usage = engine_usage(docker)?;
     Ok(match entry.id.as_str() {

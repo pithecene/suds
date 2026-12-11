@@ -914,6 +914,14 @@ pub(crate) fn is_configured_store(id: &str) -> bool {
     )
 }
 
+/// The directory that discovery names for the store `id` under `environment`, or none where it names no directory.
+pub fn store_path(environment: &Environment, id: &str) -> Option<PathBuf> {
+    store_specs(environment)
+        .into_iter()
+        .find(|spec| spec.id == id)
+        .and_then(|spec| spec.path)
+}
+
 /// The directory of each store that exists, without a measurement. An
 /// audit of the arena needs each location and no size.
 pub fn store_locations(environment: &Environment) -> Vec<PathBuf> {

@@ -1695,9 +1695,10 @@ fn run_pending_evictions(
     let docker = &context.programs.docker;
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
     // Go may have trimmed the cache, or the owner may have changed its budget, since.
-    let mut stopped: Vec<stores::StoreOutcome> = Vec::new();
+    // Each stopped cache keeps its place in the plan, since the report states the outcomes in the plan's order.
+    let mut stopped: Vec<(usize, stores::StoreOutcome)> = Vec::new();
     let mut planned = Vec::new();
-    for mut entry in std::mem::take(&mut plan.entries) {
+    for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
         let Some(directory) = entry
             .path
             .clone()
@@ -1715,7 +1716,7 @@ fn run_pending_evictions(
             }
             // A stop leaves no size of this run, so the store reads as stopped with no size and no trim's figures.
             Err(reason) if tracker.is_stopped() => {
-                stopped.push(stores::StoreOutcome {
+                let outcome = stores::StoreOutcome {
                     store: entry.id,
                     path: entry.path,
                     state: TrimState::Stopped,
@@ -1724,7 +1725,8 @@ fn run_pending_evictions(
                     after_bytes: None,
                     budget_bytes: entry.budget_bytes,
                     deficit_bytes: None,
-                });
+                };
+                stopped.push((position, outcome));
                 continue;
             }
             // The record's size is no measure of this run, so the store reads as not measured.
@@ -1747,7 +1749,10 @@ fn run_pending_evictions(
         &mut |entry| stores::measure_after_with_tracker(entry, docker, tracker),
     )
     .map_err(|err| err.to_string())?;
-    report.stores.extend(stopped);
+    // The positions rise, so each insertion leaves the earlier ones in place.
+    for (position, outcome) in stopped {
+        report.stores.insert(position, outcome);
+    }
     state::write_pending_evictions(path, &[])?;
     Ok(Some(report))
 }

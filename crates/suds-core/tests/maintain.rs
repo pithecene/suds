@@ -1776,9 +1776,8 @@ fn a_pending_cache_that_the_run_cannot_measure_reads_as_not_measured() {
     let pending = position("pending_stores_unmeasured").unwrap_or_else(|| panic!("{record}"));
     assert_eq!(reasons[pending]["count"], 1);
     // The pending evictions run before the scan, so their gap leads the scan's own.
-    if let Some(traversal) = position("traversal_errors") {
-        assert!(pending < traversal, "{record}");
-    }
+    let traversal = position("traversal_errors").unwrap_or_else(|| panic!("{record}"));
+    assert!(pending < traversal, "{record}");
     assert!(stale.iter().all(|path| path.exists()));
 }
 
@@ -1828,4 +1827,43 @@ fn a_pending_cache_that_grew_past_a_raised_budget_is_evicted() {
     assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
     assert!(outcome.measured_bytes.unwrap() > 2, "{outcome:?}");
     assert!(stale.iter().all(|path| !path.exists()));
+}
+
+/// A cache whose measure a stop cut short keeps its place among the pending outcomes, which follow the plan's order.
+#[test]
+fn a_stopped_pending_cache_keeps_its_place_in_the_outcomes() {
+    let mut fixture = Fixture::new();
+    let (_, current) = pending_cache(&mut fixture);
+    let obsolete = suds_core::state::PendingEviction {
+        path: suds_core::organize::native::NativePath::new(
+            fixture.repo.with_file_name("obsolete-go-build"),
+        ),
+        ..current.clone()
+    };
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, &[current, obsolete]).unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let budget = suds_core::budget::Budget {
+        max_entries: Some(1),
+        pace_every: 0,
+        background_priority: false,
+        ..suds_core::budget::Budget::for_maintenance()
+    };
+    let mut clock = || LATER;
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&Git::default()),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    let states: Vec<TrimState> = report
+        .pending_stores
+        .unwrap()
+        .stores
+        .iter()
+        .map(|outcome| outcome.state)
+        .collect();
+    assert_eq!(states, [TrimState::Stopped, TrimState::Blocked]);
 }

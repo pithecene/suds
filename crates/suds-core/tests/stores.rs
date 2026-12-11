@@ -2678,9 +2678,9 @@ fn the_real_node_questions_write_no_file() {
     assert!(!coverage.exists(), "the coverage directory holds a file");
 }
 
-/// The run's budget bounds an eviction of Go's build cache as it bounds every trim. Here the gate cancels the run just
+/// The run's budget bounds an eviction of Go's build cache as it bounds every trim. Here the gate cancels the run
 /// before the eviction's first removal, so no entry goes and the store reads as stopped. The eviction charges no entry
-/// to the budget of the scan that follows it.
+/// to the scan's budget.
 #[test]
 fn a_run_cancelled_at_the_first_removal_stops_its_eviction() {
     use std::os::unix::fs::MetadataExt;

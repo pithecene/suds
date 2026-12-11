@@ -1811,8 +1811,8 @@ fn a_fifo_in_place_of_the_pending_evictions_fails_the_run_without_waiting() {
     assert!(failure.contains("not a regular file"), "{failure}");
 }
 
-/// A cache that grew above a budget that the owner raised since its slice measured it is evicted, since the run's
-/// own measure, not the record's size, decides it.
+/// The run evicts a cache that grew above a budget that the owner raised after its slice measured it, since the run's
+/// own measure, not the record's size, decides the eviction.
 #[test]
 fn a_pending_cache_that_grew_past_a_raised_budget_is_evicted() {
     let mut fixture = Fixture::new();

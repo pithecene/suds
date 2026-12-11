@@ -135,9 +135,11 @@ A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its
 stores phase. A run that measures Go's build cache whole above its budget,
 and that skips its stores phase, records the cache in
-`maintain-evictions.json` in the state directory. The next run with the
-standing approval evicts it before its scan, as `pending_stores` in its
-report shows. That run measures the cache again first, and it keeps the
+`maintain-evictions.json` in the state directory. The first run of the
+next pass with the standing approval evicts it before its scan, as
+`pending_stores` in its report shows. The eviction waits for that run,
+since an eviction during a pass would change a cache that the pass had
+already counted. That run measures the cache again first, and it keeps the
 entries that a build used within the idle time. The record binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the cache, by a route that discovery accepts. Each
@@ -146,9 +148,7 @@ the budget cannot spend every later run's budget before its scan. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. An eviction that changes a cache that the pass
-in progress already counted invalidates that pass's measurement, so none of
-its readings passes for complete. A link, a FIFO, or another file that Suds
+own measure of the cache succeeds. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails the run.
 
 Suds reads its settings from the file `settings.json`. On Linux the file

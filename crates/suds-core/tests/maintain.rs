@@ -1859,10 +1859,10 @@ fn a_stopped_pending_cache_keeps_its_place_in_the_outcomes() {
     assert_eq!(states, [TrimState::Stopped, TrimState::Blocked]);
 }
 
-/// A pending eviction that changes a cache that the pass in progress already counted leaves the pass's total stale,
-/// so the cursor marks the measurement invalidated, and no reading of the pass passes for complete.
+/// A pass in progress may already have counted the cache, so the pending eviction waits for the next pass to start,
+/// and the run changes neither the cache nor its record.
 #[test]
-fn a_pending_eviction_invalidates_the_pass_that_counted_the_cache() {
+fn a_pass_in_progress_leaves_the_pending_eviction_for_the_next_pass() {
     let mut fixture = Fixture::new();
     let (stale, pending) = pending_cache(&mut fixture);
     // Every checkout tracks these files, so the run's slice leaves the pass unfinished.
@@ -1882,13 +1882,10 @@ fn a_pending_eviction_invalidates_the_pass_that_counted_the_cache() {
         50 * GIB,
         Vec::new(),
     );
-    let cursor_path = fixture.directories.maintain_cursor();
-    suds_core::state::write_maintain_cursor(&cursor_path, &cursor).unwrap();
-    suds_core::state::write_pending_evictions(
-        &fixture.directories.maintain_evictions(),
-        &[pending],
-    )
-    .unwrap();
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(), &cursor)
+        .unwrap();
+    let evictions = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&evictions, std::slice::from_ref(&pending)).unwrap();
     let budget = suds_core::budget::Budget {
         max_entries: Some(1000),
         pace_every: 0,
@@ -1903,10 +1900,10 @@ fn a_pending_eviction_invalidates_the_pass_that_counted_the_cache() {
         &mut clock,
     )
     .unwrap();
-    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(!report.pressure.complete);
-    let after = suds_core::state::read_maintain_cursor(&cursor_path)
-        .unwrap_or_else(|| panic!("the pass ended: {:?}", report.incomplete));
-    assert!(after.measurement_invalidated, "{:?}", report.incomplete);
+    assert!(report.pending_stores.is_none());
+    assert!(stale.iter().all(|path| path.exists()));
+    assert_eq!(
+        suds_core::state::read_pending_evictions(&evictions).unwrap(),
+        [pending]
+    );
 }

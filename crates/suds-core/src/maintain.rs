@@ -1032,10 +1032,13 @@ fn maintain_locked(
         .collect();
     let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
     let available_before = Some(audited.available_bytes);
-    // The evictions that an earlier slice measured run before this slice's scan, which could otherwise spend the
-    // budget of every run in a pass that no single run completes.
+    // The evictions that an earlier slice measured run before the scan, which could otherwise spend the budget of
+    // every run in a pass that no single run completes. They wait for a pass to start, since an eviction in a pass in
+    // progress would change a cache that the pass already counted.
     let evictions_path = context.directories.maintain_evictions();
-    let pending_stores = if cursor_mode == MaintainCursorMode::Reclaim {
+    let pass_in_progress = state::read_maintain_cursor(&cursor_path)
+        .is_some_and(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
+    let pending_stores = if cursor_mode == MaintainCursorMode::Reclaim && !pass_in_progress {
         run_pending_evictions(settings, context, &tracker, &evictions_path)?
     } else {
         None
@@ -1070,23 +1073,9 @@ fn maintain_locked(
     let prior_had_errors = existing_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.had_errors);
-    // An eviction that ran changed a cache that this pass may have counted already, so the pass's total no longer
-    // describes the storage, as after a reclamation that changed counted state.
-    let evicted_counted_store = pending_stores
-        .iter()
-        .flat_map(|run| &run.stores)
-        .any(|outcome| {
-            matches!(
-                outcome.state,
-                TrimState::Freed | TrimState::FreedNothing | TrimState::Failed
-            ) && existing_cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.completed_stores.contains(&outcome.store))
-        });
-    let prior_invalidated = evicted_counted_store
-        || existing_cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.measurement_invalidated);
+    let prior_invalidated = existing_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.measurement_invalidated);
     let prior_dedup = existing_cursor
         .as_ref()
         .map(|cursor| dedup_from_cursor(&cursor.dedup));

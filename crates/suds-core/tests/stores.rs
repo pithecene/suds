@@ -2992,9 +2992,26 @@ fn a_trim_that_its_checks_refuse_leaves_the_pass_unmarked() {
 fn a_stop_ends_a_trims_program_and_its_workers() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    // The program names its marker beside itself, so the marker's path passes through no text.
+    // The program names its files beside itself, so their paths pass through no text. Its worker opens the pipe that
+    // the test reads before it marks its start, and holds the pipe until it ends.
     let begun = root.join("begun");
-    let plan = ccache_trim(&root, "/bin/sleep 60 &\n: > \"${0%/*}/begun\"\nwait");
+    let held = root.join("held");
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&held)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let plan = ccache_trim(
+        &root,
+        "{ : > \"${0%/*}/begun\"; exec /bin/sleep 60; } > \"${0%/*}/held\" &\nwait",
+    );
+    let (released_by, released) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pipe = fs::File::open(&held).unwrap();
+        let mut written = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut written);
+        let _ = released_by.send(());
+    });
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let stopping = Arc::clone(&tracker);
     let stopper = std::thread::spawn(move || {
@@ -3010,6 +3027,12 @@ fn a_stop_ends_a_trims_program_and_its_workers() {
     let (ccache, elapsed) = trim_outcome(&root, &plan, &tracker);
     assert!(stopper.join().unwrap(), "the program never began");
     assert!(elapsed < std::time::Duration::from_secs(30));
+    assert!(
+        released
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok(),
+        "the worker outlived the stop"
+    );
     assert_eq!(ccache.state, TrimState::Failed, "{ccache:?}");
     assert!(
         ccache
@@ -3073,21 +3096,19 @@ fn trim_outcome(
 fn a_worker_outside_the_trims_group_holds_the_run_only_briefly() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    // The worker records its own process once it leaves the group, and the program exits only after that.
+    // The worker marks that it left the group, and the program exits only after that. The worker ends once the test
+    // removes the file that holds it, or after a minute.
+    fs::write(root.join("hold"), "").unwrap();
     let plan = ccache_trim(
         &root,
         "worker=\"${0%/*}/worker\"\n\
-         /usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", $ARGV[0]) or die; print $f $$; close $f; sleep 60' \"$worker\" &\n\
+         /usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", $ARGV[0]) or die; print $f \"left\"; close $f; for (1 .. 600) { last unless -e $ARGV[1]; select(undef, undef, undef, 0.1) }' \"$worker\" \"${0%/*}/hold\" &\n\
          waited=0\nwhile [ ! -s \"$worker\" ] && [ $waited -lt 200 ]\ndo\n  /bin/sleep 0.1\n  waited=$((waited + 1))\ndone",
     );
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let (ccache, elapsed) = trim_outcome(&root, &plan, &tracker);
-    let worker = fs::read_to_string(root.join("worker")).unwrap();
-    let ended = std::process::Command::new("/bin/kill")
-        .args(["-KILL", worker.trim()])
-        .status()
-        .unwrap();
-    assert!(ended.success());
+    fs::remove_file(root.join("hold")).unwrap();
+    assert_eq!(fs::read_to_string(root.join("worker")).unwrap(), "left");
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
     assert_eq!(ccache.state, TrimState::Failed, "{ccache:?}");
     assert!(

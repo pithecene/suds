@@ -39,14 +39,13 @@ pub fn request_global_cancel() {
 }
 
 fn kill_all_active_groups() {
-    let groups: Vec<i32> = {
-        let guard = active_groups()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.iter().copied().collect()
-    };
-    for raw in groups {
-        if let Some(pgid) = rustix::process::Pid::from_raw(raw) {
+    // The signals go out under the lock, so a group that leaves the set waits for each signal already meant for it,
+    // and no signal reaches a group that takes its number later.
+    let guard = active_groups()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for raw in guard.iter() {
+        if let Some(pgid) = rustix::process::Pid::from_raw(*raw) {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
     }
@@ -661,24 +660,40 @@ pub(crate) fn run_in_group(
         Err(_) => Ok(()),
         Ok(_) => wait_unreaped(pid, stopped),
     };
-    // The leader stays unreaped until here, so its process ID still names the group, which no other process can take.
-    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    // Suds has not reaped the leader yet, so its process ID still names it and its group, and no other process can
+    // take the ID. A leader that Suds no longer holds, as where the process ignores the signal of a child's exit,
+    // receives no signal.
+    if leader_unreaped(pid) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        // The program may have joined another group, where only its own ID reaches it.
+        let _ = child.kill();
+    }
     drop(group);
     let status = child.wait();
     let (stdout, stderr) = readers.map_err(GroupFailure::Unfollowed)?;
     waited?;
     let status = status.map_err(GroupFailure::Unfollowed)?;
-    let (Ok(stdout), Ok(stderr)) = (
-        stdout.recv_timeout(STREAM_GRACE),
-        stderr.recv_timeout(STREAM_GRACE),
-    ) else {
-        return Err(GroupFailure::Escaped);
-    };
+    // Both streams share one grace, so the wait after the group ends stays within it.
+    let deadline = Instant::now() + STREAM_GRACE;
+    let stdout = stdout
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| GroupFailure::Escaped)?;
+    let stderr = stderr
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| GroupFailure::Escaped)?;
     Ok(GroupOutput {
         status,
         stdout,
         stderr,
     })
+}
+
+/// Whether the process `pid` is a child of Suds that no one has reaped, running or exited, so that its ID names no
+/// other process.
+fn leader_unreaped(pid: rustix::process::Pid) -> bool {
+    use rustix::process::{WaitId, WaitIdOptions};
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    rustix::process::waitid(WaitId::Pid(pid), options).is_ok()
 }
 
 /// Waits until the process `pid` exits or `stopped` holds, and leaves the process unreaped.
@@ -711,8 +726,21 @@ fn drain(stream: Option<impl Read + Send + 'static>) -> io::Result<mpsc::Receive
     std::thread::Builder::new()
         .name("suds-stream".to_owned())
         .spawn(move || {
+            // A process that left the group may write on without end, so the reader keeps a bounded share and
+            // discards the rest.
             let mut out = Vec::new();
-            let _ = stream.read_to_end(&mut out);
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let room = DEFAULT_MAX_OUTPUT_BYTES.saturating_sub(out.len());
+                        out.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
             let _ = sender.send(out);
         })?;
     Ok(receiver)

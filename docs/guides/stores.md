@@ -106,6 +106,14 @@ files no longer exists or another file stands in its place, and no other
 program stands in. A file replaced between the apply's last check and the
 program's start escapes that check, since Suds starts a program by its path.
 
+The apply holds the maintenance lock from its first trim to its end. It
+waits while a maintenance run holds the lock, and no maintenance run
+measures while it trims. Immediately before each program starts, and before
+the first entry of Go's build cache goes, it marks each maintenance pass in
+progress that counted the store, in either mode, and syncs the state
+directory. It refuses the store when it cannot read a pass, write its mark,
+or sync the directory.
+
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a
 project, so no file of the store holds a second link. The trim then removes

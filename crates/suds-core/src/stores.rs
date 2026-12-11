@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{Budget, BudgetTracker};
+use crate::coordination::Mutation;
 use crate::development::{self, DevelopmentScan, Environment, Store, StoreClass, StoreStatus};
 use crate::go_cache::{Eviction, USE_PRECISION_SECONDS, inside_checkout};
 use crate::helper::{HelperPolicy, HelperRunner, HelperSpec};
@@ -2378,17 +2379,32 @@ pub struct TrimOutcome {
     pub failure: Option<String>,
 }
 
-/// Runs each trim of `plan` and measures each store again. The `measure`
-/// function returns a store's size after its trim. One failure leaves the
-/// other trims to proceed, and a journal failure stops the run.
+/// Runs each trim of `plan` and measures each store again through `measure`. Each trim first asks `mutation`, which
+/// refuses it where a pass that counted the store cannot take its mark. One failure leaves the other trims to
+/// proceed, and a journal failure stops the run.
 pub fn apply(
     journal: &mut Journal,
     plan: &StoresPlan,
     authority: Authority,
+    mutation: &mut Mutation,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
-    apply_with_tracker(journal, plan, authority, &tracker, true, measure)
+    apply_gated(
+        journal,
+        plan,
+        authority,
+        &tracker,
+        true,
+        measure,
+        &mut |entry| {
+            mutation.before_store_removal(
+                &entry.id,
+                entry.path.as_ref().map(|path| path.as_path()),
+                entry.identity,
+            )
+        },
+    )
 }
 
 /// Like [`apply`], checking `tracker` before each entry and optionally
@@ -2413,8 +2429,9 @@ pub fn apply_with_tracker(
     )
 }
 
-/// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal. A
-/// failure of that call refuses the eviction, which then removes nothing.
+/// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal, and
+/// for a trim through another program immediately before the program starts. A failure of that call refuses the
+/// trim, which then removes nothing.
 pub fn apply_gated(
     journal: &mut Journal,
     plan: &StoresPlan,
@@ -2533,7 +2550,9 @@ fn run_trim(
                 crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
                 crate::go_cache::EvictionFailure::Stopped(reason) => TrimFailure::Stopped(reason),
             }),
-        Decision::Trim { trim } => trim.run(tracker),
+        Decision::Trim { trim } => before_removal(entry)
+            .map_err(TrimFailure::Refused)
+            .and_then(|()| trim.run(tracker)),
         _ => Ok(()),
     };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.

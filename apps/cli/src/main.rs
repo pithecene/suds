@@ -142,6 +142,14 @@ pub(crate) fn now_seconds() -> i64 {
         })
 }
 
+/// The user's state directories, which hold the maintenance lock and each pass in progress.
+pub(crate) fn state_directories() -> Result<suds_core::state::Directories, String> {
+    suds_core::state::Directories::of(&Environment::of_process()).ok_or_else(|| {
+        "the environment names no home directory, so Suds cannot coordinate with maintenance"
+            .to_owned()
+    })
+}
+
 /// The directories that `roots` name, resolved as [`resolve_roots`] resolves
 /// them. No root names no directory.
 pub(crate) fn workspaces_of(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {

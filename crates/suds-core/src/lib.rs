@@ -33,6 +33,7 @@ pub mod budget;
 mod bulk_macos;
 mod clones;
 mod contribution;
+pub mod coordination;
 pub mod development;
 pub mod go_cache;
 pub mod helper;

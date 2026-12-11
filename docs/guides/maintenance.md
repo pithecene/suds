@@ -176,6 +176,13 @@ its directory. It removes nothing when either fails. An earlier release
 kept one cursor, `maintain-cursor.json`, for both modes, and Suds no longer
 reads it.
 
+A person's removals follow the same rule for both passes. The commands
+`suds reclaim --apply` and `suds stores --apply`, and the desktop
+application's reclaim, hold the maintenance lock until they end. Before
+each removal they mark each pass that counted what the removal changes.
+A maintenance run waits five seconds for the lock. When their removals
+still hold it, the run records the stage `lock` and measures nothing.
+
 Suds reads its settings from the file `settings.json`. On Linux the file
 lies in `~/.config/suds`, and on macOS it lies in
 `~/Library/Application Support/Suds`. No command writes the file, and a

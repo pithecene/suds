@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::BudgetTracker;
+use crate::coordination::Mutation;
 
 use crate::development::{self, Ecosystem};
 use crate::inspection::EntryRevision;
@@ -112,13 +113,21 @@ pub struct ExecutionBounds {
 
 /// Records `plan` and removes each candidate that it decided to remove. One
 /// refusal leaves the other candidates to proceed, and a journal failure
-/// stops the run.
+/// stops the run. Each removal follows the protocol of `mutation`, which
+/// refuses a removal that it cannot coordinate with a pass in progress.
 pub fn apply(
     journal: &mut Journal,
     plan: &ReclaimPlan,
     conditions: Conditions<'_>,
+    mutation: &mut Mutation,
 ) -> Result<ReclaimReport, JournalError> {
-    apply_with_bounds(journal, plan, conditions, ApplyHooks::default(), None)
+    let mut before_removal =
+        |candidate: &Candidate| mutation.before_checkout_removal(candidate.checkout.as_path());
+    let hooks = ApplyHooks {
+        before_removal: Some(&mut before_removal),
+        ..ApplyHooks::default()
+    };
+    apply_with_bounds(journal, plan, conditions, hooks, None)
 }
 
 /// Like [`apply`], invoking optional test hooks around the coordination lock.

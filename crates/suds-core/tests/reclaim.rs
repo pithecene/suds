@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use suds_core::coordination::Mutation;
 use suds_core::development::{Environment, inspect};
 use suds_core::organize::journal::{Event, Journal, JournalState, RunKind, RunStatus, read};
 use suds_core::reclaim::execute::{Authority, Conditions, ReclaimReport, apply};
@@ -13,6 +14,7 @@ use suds_core::reclaim::plan::{
     Candidate, CheckoutScope, Decision, Kept, Observed, Policy, ReclaimPlan, Subject, plan_reclaim,
 };
 use suds_core::registry::{self, Reading, Standings};
+use suds_core::state::Directories;
 use tempfile::TempDir;
 
 mod support;
@@ -178,6 +180,11 @@ impl Fixture {
         self.journal.with_file_name("registry.jsonl")
     }
 
+    /// A run of removals that coordinates through the fixture's own state directory.
+    fn mutation(&self) -> Mutation {
+        Mutation::begin(&self.state()).unwrap()
+    }
+
     fn record(&self, checkout: &Path, event: registry::Event) {
         if event == registry::Event::Released {
             registry::append_ended(&self.registry(), checkout, "bosun", Some("wf-1"), None, 0)
@@ -227,7 +234,7 @@ impl Fixture {
             git: &Git::default(),
             now: at,
         };
-        apply(&mut journal, plan, conditions).unwrap()
+        apply(&mut journal, plan, conditions, &mut self.mutation()).unwrap()
     }
 
     fn apply(&self, plan: &ReclaimPlan) -> ReclaimReport {
@@ -247,6 +254,7 @@ impl Fixture {
                 git: &Git::default(),
                 now: at,
             },
+            &mut self.mutation(),
         )
         .unwrap()
     }
@@ -2256,4 +2264,101 @@ fn a_plan_of_every_reason_launches_git_as_a_plan_of_the_first_does() {
             assert_eq!(every, first, "{case} in {scope:?}");
         }
     }
+}
+
+/// A pass in progress in `mode`, which completed `completed_checkouts`.
+fn pass(
+    mode: suds_core::state::MaintainCursorMode,
+    roots: Vec<PathBuf>,
+    completed_checkouts: Vec<PathBuf>,
+) -> suds_core::state::MaintainCursor {
+    suds_core::state::MaintainCursor {
+        schema: suds_core::state::MAINTAIN_CURSOR_SCHEMA.to_owned(),
+        mode,
+        roots,
+        completed_checkouts,
+        pending_checkouts: Vec::new(),
+        completed_stores: Vec::new(),
+        discovered_machine_paths: Vec::new(),
+        accumulated_usage_bytes: 1,
+        workspaces_counted: true,
+        had_errors: false,
+        measurement_invalidated: false,
+        dedup: suds_core::state::CursorDedup::default(),
+        updated_at: "2096-10-02T07:06:40Z".to_owned(),
+        store_measures: Vec::new(),
+    }
+}
+
+impl Fixture {
+    fn state(&self) -> Directories {
+        let state = self.journal.with_file_name("state");
+        Directories {
+            state: state.clone(),
+            config: state,
+        }
+    }
+
+    fn write_pass(&self, cursor: &suds_core::state::MaintainCursor) {
+        let path = self.state().maintain_cursor(cursor.mode);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        suds_core::state::write_maintain_cursor(&path, cursor).unwrap();
+    }
+
+    fn pass_is_stale(&self, mode: suds_core::state::MaintainCursorMode) -> bool {
+        suds_core::state::read_maintain_cursor(&self.state().maintain_cursor(mode))
+            .unwrap()
+            .measurement_invalidated
+    }
+}
+
+/// A person's removal changes what each pass in progress counted in the checkout, so the observation's pass and
+/// the reclaiming pass both take the stale mark. The observation names the checkout through a link, which still
+/// counts.
+#[test]
+fn a_persons_removal_marks_each_pass_that_completed_its_checkout() {
+    use suds_core::state::MaintainCursorMode::{Observe, Reclaim};
+    let fixture = Fixture::new();
+    let alias = fixture.journal.with_file_name("alias");
+    std::os::unix::fs::symlink(&fixture.workspace, &alias).unwrap();
+    let roots = vec![fixture.workspace.clone()];
+    fixture.write_pass(&pass(Observe, roots.clone(), vec![alias.join("repo")]));
+    fixture.write_pass(&pass(Reclaim, roots, vec![fixture.linked.clone()]));
+    let report = fixture.apply(&fixture.plan_derived());
+    assert_eq!(report.status, RunStatus::Complete);
+    assert!(!fixture.repo.join("target").exists());
+    assert!(fixture.pass_is_stale(Observe));
+    assert!(fixture.pass_is_stale(Reclaim));
+}
+
+/// A pass that completed no checkout of the plan counted none of its build state, so it keeps its measure.
+#[test]
+fn a_persons_removal_leaves_a_pass_that_counted_no_checkout_of_it() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let fixture = Fixture::new();
+    let elsewhere = fixture.journal.with_file_name("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fixture.write_pass(&pass(
+        Observe,
+        vec![fixture.workspace.clone()],
+        vec![elsewhere],
+    ));
+    let report = fixture.apply(&fixture.plan_derived());
+    assert_eq!(report.status, RunStatus::Complete);
+    assert!(!fixture.pass_is_stale(Observe));
+}
+
+/// An observation that Suds cannot read may hold a pass that counted the checkout, so a person's removal refuses each
+/// candidate.
+#[test]
+fn a_persons_removal_refuses_each_candidate_while_the_observation_cannot_be_read() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let fixture = Fixture::new();
+    let path = fixture.state().maintain_cursor(Observe);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(fixture.journal.with_file_name("elsewhere.json"), &path).unwrap();
+    let report = fixture.apply(&fixture.plan_derived());
+    assert!(report.removals.iter().all(|removal| !removal.removed));
+    assert!(fixture.repo.join("target").exists());
+    assert!(fixture.linked.join("target").exists());
 }

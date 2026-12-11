@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use suds_core::coordination::Mutation;
 use suds_core::development::{self, Environment};
 use suds_core::organize::journal::Journal;
 use suds_core::reclaim::plan::{self, Decision, Kept, ReclaimPlan, Subject};
@@ -276,5 +277,6 @@ pub fn apply(
         git: &git,
         now,
     };
-    execute::apply(&mut journal, plan, conditions).map_err(|err| err.to_string())
+    let mut mutation = Mutation::begin(&directories)?;
+    execute::apply(&mut journal, plan, conditions, &mut mutation).map_err(|err| err.to_string())
 }

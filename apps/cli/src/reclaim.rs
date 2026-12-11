@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use suds_core::coordination::Mutation;
 use suds_core::development::{self, Environment};
 use suds_core::organize::journal::{Event, Journal};
 use suds_core::reclaim::execute::{self, Authority, Conditions, ReclaimReport};
@@ -79,7 +80,11 @@ fn apply(args: &ReclaimArgs, id: &str) -> Result<ExitCode, String> {
         git: &Git::default(),
         now: now_seconds(),
     };
-    let report = execute::apply(&mut journal, &plan, conditions).map_err(|err| err.to_string())?;
+    // A removal changes what a maintenance pass measures, so the run waits for any maintenance run and marks each
+    // pass that counted the checkout.
+    let mut mutation = Mutation::begin(&crate::state_directories()?)?;
+    let report = execute::apply(&mut journal, &plan, conditions, &mut mutation)
+        .map_err(|err| err.to_string())?;
     let refused = report.removals.iter().any(|removal| !removal.removed);
     let written = emit(args.format, &report, write_report);
     ran(written, refused)

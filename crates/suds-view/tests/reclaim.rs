@@ -332,7 +332,7 @@ fn a_reclaim_takes_the_maintenance_lock_before_the_journal() {
     let waiting = environment.clone();
     let reclaim = std::thread::spawn(move || apply(&waiting, &plan, 0));
     // The lock beside the pressure record is the maintenance lock, and a probe with no patience finds it held.
-    let maintenance = directories.pressure().with_extension("maintain");
+    let maintenance = directories.pressure().with_extension("maintain.lock");
     let mut held = false;
     let begun = Instant::now();
     while !reclaim.is_finished() && begun.elapsed() < Duration::from_secs(20) {

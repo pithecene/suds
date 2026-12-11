@@ -637,6 +637,40 @@ mod tests {
             counted_removal(&rooted(&base), &target, &[&repo]),
             Ok(false)
         );
+        // The pass walks only the outer of two nested roots, and it finds the checkout there, so the inner root counts
+        // nothing as workspace bytes.
+        let nested = Pass::of(MaintainCursor {
+            roots: vec![base.clone(), packages.clone()],
+            ..completed(Vec::new())
+        });
+        assert_eq!(counted_removal(&nested, &target, &[&repo]), Ok(false));
+    }
+
+    /// A pass records the size of a store that a workspace held when it completes the workspace, though the store is
+    /// no configured store of the pass, so a removal within it counts. A store that the pass could not measure holds
+    /// nothing that it counted.
+    #[test]
+    fn a_removal_within_a_store_that_a_workspace_held_counts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let toolchain = base.join("vcpkg");
+        let checkout = toolchain.join("ports").join("tool");
+        let target = checkout.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let measured = |allocated_bytes: Option<u64>| {
+            let mut cursor = completed_stores(&[("vcpkg.checkout", &toolchain)]);
+            cursor.completed_stores.clear();
+            cursor.store_measures[0].allocated_bytes = allocated_bytes;
+            Pass::of(cursor)
+        };
+        assert_eq!(
+            counted_removal(&measured(Some(1)), &target, &[&checkout]),
+            Ok(true)
+        );
+        assert_eq!(
+            counted_removal(&measured(None), &target, &[&checkout]),
+            Ok(false)
+        );
     }
 
     /// A store that the pass completed holds what it measured, so a trim or a removal that overlaps it counts, whatever

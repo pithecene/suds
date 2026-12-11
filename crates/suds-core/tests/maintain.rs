@@ -1650,14 +1650,9 @@ fn a_pending_eviction_of_a_cache_now_within_its_budget_frees_nothing() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
-/// A budget's stop before the eviction removes nothing and names the stores as the phase whose work it denied. It
-/// ends the record, so a cache that outgrew the budget cannot spend every later run's budget before its scan.
-#[test]
-fn a_stop_before_a_pending_eviction_removes_nothing_and_ends_it() {
-    let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    let path = fixture.directories.maintain_evictions();
-    suds_core::state::write_pending_evictions(&path, std::slice::from_ref(&pending)).unwrap();
+/// Runs approved maintenance with a budget of one entry, which stops the measure of any pending cache, and with
+/// settings that give the cache no room.
+fn run_with_one_entry(fixture: &Fixture) -> suds_core::maintain::MaintenanceReport {
     let mut settings = fixture.settings(true);
     settings.budgets.insert("go.build-cache".to_owned(), 0);
     let budget = suds_core::budget::Budget {
@@ -1674,6 +1669,18 @@ fn a_stop_before_a_pending_eviction_removes_nothing_and_ends_it() {
         &mut clock,
     )
     .unwrap();
+    report
+}
+
+/// A budget's stop before the eviction removes nothing and names the stores as the phase whose work it denied. It
+/// ends the record, so a cache that outgrew the budget cannot spend every later run's budget before its scan.
+#[test]
+fn a_stop_before_a_pending_eviction_removes_nothing_and_ends_it() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, std::slice::from_ref(&pending)).unwrap();
+    let report = run_with_one_entry(&fixture);
     let outcome = pending_outcome(&report);
     assert_eq!(outcome.state, TrimState::Stopped);
     // The run's own measure stopped, so the record's size states nothing of this run.
@@ -1842,22 +1849,7 @@ fn a_stopped_pending_cache_keeps_its_place_in_the_outcomes() {
     };
     let path = fixture.directories.maintain_evictions();
     suds_core::state::write_pending_evictions(&path, &[current, obsolete]).unwrap();
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
-    let budget = suds_core::budget::Budget {
-        max_entries: Some(1),
-        pace_every: 0,
-        background_priority: false,
-        ..suds_core::budget::Budget::for_maintenance()
-    };
-    let mut clock = || LATER;
-    let report = suds_core::maintain::maintain_with_budget(
-        &settings,
-        &fixture.context(&Git::default()),
-        &budget,
-        &mut clock,
-    )
-    .unwrap();
+    let report = run_with_one_entry(&fixture);
     let states: Vec<TrimState> = report
         .pending_stores
         .unwrap()

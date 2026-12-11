@@ -71,3 +71,19 @@ pub fn go_cache_layout(path: &Path) {
     std::fs::write(path.join("README"), "cache").unwrap();
     std::fs::write(path.join("trim.txt"), "0").unwrap();
 }
+
+/// The variable that admits a test which must run alone in a process of its own.
+pub const ALONE: &str = "SUDS_TEST_ALONE";
+
+/// Runs the ignored test `test` of this binary alone in a new process, and checks that it passed. A test that raises
+/// the process-wide flag of a termination signal would stop every other test's removals, so it runs only there.
+pub fn run_alone(test: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--test-threads=1"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+}

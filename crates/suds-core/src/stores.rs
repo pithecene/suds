@@ -874,6 +874,14 @@ pub struct EngineUsage {
 /// Asks the container engine for its disk usage. The engine reports each
 /// size as a decimal figure with a unit.
 pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
+    // An interrupt that comes after a trim's program exits reaches no program, so the query after the trim starts
+    // only while no interrupt stands.
+    if crate::helper::is_globally_cancelled() {
+        return Err(format!(
+            "a termination signal came before {} system df started",
+            docker.display()
+        ));
+    }
     let output = Command::new(docker)
         .args(["system", "df", "--verbose", "--format", "{{json .}}"])
         .output()

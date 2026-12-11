@@ -231,7 +231,9 @@ A run also looks beyond the search path. When the path resolves no program
 of a store, Suds takes the program from the first known directory that
 holds it. Those are the directories of mise, asdf, Cargo, Go, pnpm, Volta,
 Nix, and Homebrew, with `~/.local/bin` and `/usr/local/bin`. A unit with a
-stale search path therefore still trims its stores.
+stale search path therefore still finds the program of each store. A
+scheduled run evicts entries of Go's build cache itself and starts no
+program of a store. Only `suds stores --apply` starts one.
 
 A program from such a directory may start another, as a launcher of pnpm
 starts Node. Its command therefore runs with those directories on its

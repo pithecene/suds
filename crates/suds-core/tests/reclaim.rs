@@ -2376,33 +2376,18 @@ fn a_persons_removal_refuses_each_candidate_while_the_observation_cannot_be_read
     assert!(fixture.linked.join("target").exists());
 }
 
-/// The variable that admits a test which must run alone in a process of its own.
-const ALONE: &str = "SUDS_TEST_ALONE";
-
 /// A termination signal while the gate marks the passes holds a person's removal, though a person's reclaim sets no
 /// budget. The signal's flag is process-wide and would stop every other test's removals, so the scenario runs alone
 /// in a process of its own.
 #[test]
 fn a_termination_signal_during_the_gate_holds_a_persons_removal() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_termination_signal_during_the_gate_alone",
-            "--ignored",
-            "--test-threads=1",
-        ])
-        .env(ALONE, "1")
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{printed}");
-    assert!(printed.contains("1 passed"), "{printed}");
+    support::run_alone("a_termination_signal_during_the_gate_alone");
 }
 
 #[test]
 #[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
 fn a_termination_signal_during_the_gate_alone() {
-    if std::env::var_os(ALONE).is_none() {
+    if std::env::var_os(support::ALONE).is_none() {
         return;
     }
     let fixture = Fixture::new();

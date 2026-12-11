@@ -3012,3 +3012,36 @@ fn a_stop_during_the_gate_holds_the_trims_program() {
     assert_eq!(ccache.state, TrimState::Stopped, "{ccache:?}");
     assert!(!ran.exists());
 }
+
+/// An interrupt that comes after a Docker trim's program exits reaches no program, so the query of Docker's usage
+/// after the trim does not start. The interrupt's flag is process-wide, so the scenario runs alone in a process of its
+/// own.
+#[test]
+fn an_interrupt_holds_the_query_of_dockers_usage() {
+    support::run_alone("an_interrupt_holds_the_query_of_dockers_usage_alone");
+}
+
+#[test]
+#[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
+fn an_interrupt_holds_the_query_of_dockers_usage_alone() {
+    if std::env::var_os(support::ALONE).is_none() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let docker = root.join("docker");
+    program(
+        &docker,
+        "#!/bin/sh\n: > \"${0%/*}/asked\"\necho '{}'\n",
+        "755",
+    );
+    suds_core::helper::request_global_cancel();
+    let usage = suds_core::stores::engine_usage(&docker);
+    assert!(
+        usage
+            .as_ref()
+            .is_err_and(|failure| failure.contains("termination signal")),
+        "{usage:?}"
+    );
+    assert!(!root.join("asked").exists());
+}

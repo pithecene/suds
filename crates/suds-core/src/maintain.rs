@@ -26,7 +26,7 @@ use crate::pressure::{self, Measurement, Pressure, Thresholds};
 use crate::reclaim::execute::{self, Authority, Conditions, ReclaimReport};
 use crate::reclaim::git::Git;
 use crate::reclaim::liveness::Liveness;
-use crate::reclaim::plan::{CheckoutScope, Observed, Policy, plan_reclaim};
+use crate::reclaim::plan::{Candidate, CheckoutScope, Observed, Policy, plan_reclaim};
 use crate::registry;
 use crate::scan::ScanDedup;
 use crate::state::{
@@ -1015,12 +1015,19 @@ fn maintain_locked(
         budget::apply_background_thread_policy();
     }
     let tracker = BudgetTracker::new(budget.clone());
-    let cursor_path = context.directories.maintain_cursor();
     let cursor_mode = if observe_only || !settings.standing_approval {
         MaintainCursorMode::Observe
     } else {
         MaintainCursorMode::Reclaim
     };
+    let cursor_path = context.directories.maintain_cursor(cursor_mode);
+    // Only a reclaiming run removes anything, and each of its removals first marks the observation's pass stale when
+    // that pass counted what the removal changes.
+    let mut observation = ObservationGuard::new(
+        context
+            .directories
+            .maintain_cursor(MaintainCursorMode::Observe),
+    );
     // The pressure counts every root and every store, so the audit covers each of them. The audit refuses a root that
     // left its place before any removal, and it reads the free space before this run changed it.
     let others: Vec<_> = settings
@@ -1047,6 +1054,7 @@ fn maintain_locked(
             existing_cursor
                 .as_ref()
                 .map(|cursor| (cursor_path.as_path(), cursor)),
+            &mut observation,
         )?
     } else {
         (None, false)
@@ -1487,6 +1495,14 @@ fn maintain_locked(
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
     let mut observe_bounded = || Liveness::observe_with_runner(&helper_runner);
+    let mut before_removal = |candidate: &Candidate| {
+        observation.before_removal(&|cursor| {
+            Ok(cursor
+                .completed_checkouts
+                .iter()
+                .any(|checkout| checkout == candidate.checkout.as_path()))
+        })
+    };
     let conditions = Conditions {
         authority: Authority::StandingApproval,
         observe: &mut observe_bounded,
@@ -1504,7 +1520,10 @@ fn maintain_locked(
         &mut journal,
         &plan,
         conditions,
-        execute::ApplyHooks::default(),
+        execute::ApplyHooks {
+            before_removal: Some(&mut before_removal),
+            ..execute::ApplyHooks::default()
+        },
         Some(&exec_bounds),
     )
     .map_err(|err| err.to_string())?;
@@ -1581,13 +1600,14 @@ fn maintain_locked(
         let stores_plan = stores::plan_stores(&scan, &inputs);
         let docker = &context.programs.docker;
         report.stores = Some(
-            stores::apply_with_tracker(
+            stores::apply_gated(
                 &mut journal,
                 &stores_plan,
                 Authority::StandingApproval,
                 &tracker,
                 false,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
+                &mut |entry| observation.before_removal(&|cursor| counted_store(cursor, entry)),
             )
             .map_err(|err| err.to_string())?,
         );
@@ -1690,6 +1710,7 @@ fn run_pending_evictions(
     tracker: &Arc<BudgetTracker>,
     path: &Path,
     pass: Option<(&Path, &MaintainCursor)>,
+    observation: &mut ObservationGuard,
 ) -> Result<(Option<StoresReport>, bool), String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
@@ -1754,27 +1775,27 @@ fn run_pending_evictions(
     plan.entries = planned;
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
-    // A removal from a cache that the pass in progress counted leaves the pass's total stale. Before its first removal,
+    // A removal from a cache that a pass in progress counted leaves the pass's total stale. Before its first removal,
     // the run saves the mark and syncs its directory, so a power loss cannot keep a removal without the mark. The sync
-    // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark.
+    // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark. The
+    // run's own pass and the observation's pass each take the mark where they counted the cache.
     let mut marked = false;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        let Some((cursor_path, cursor)) = pass else {
-            return Ok(());
-        };
-        if marked || !cursor.completed_stores.contains(&entry.id) {
-            return Ok(());
+        if let Some((cursor_path, cursor)) = pass
+            && !marked
+            && counted_store(cursor, entry)?
+        {
+            if !cursor.measurement_invalidated {
+                let stale = MaintainCursor {
+                    measurement_invalidated: true,
+                    ..cursor.clone()
+                };
+                state::write_maintain_cursor(cursor_path, &stale)?;
+            }
+            state::sync_parent(cursor_path)?;
+            marked = true;
         }
-        if !cursor.measurement_invalidated {
-            let stale = MaintainCursor {
-                measurement_invalidated: true,
-                ..cursor.clone()
-            };
-            state::write_maintain_cursor(cursor_path, &stale)?;
-        }
-        state::sync_parent(cursor_path)?;
-        marked = true;
-        Ok(())
+        observation.before_removal(&|cursor| counted_store(cursor, entry))
     };
     let mut report = stores::apply_gated(
         &mut journal,
@@ -1792,6 +1813,108 @@ fn run_pending_evictions(
     }
     state::write_pending_evictions(path, &[])?;
     Ok((Some(report), marked))
+}
+
+/// The observation's pass as a reclaiming run's removals find it. The maintenance lock keeps every other run from
+/// changing the pass, so one reading serves the whole run.
+struct ObservationGuard {
+    path: PathBuf,
+    /// The first reading of the pass, once a removal asked for it: the pass, none where no pass stands, or the
+    /// failure that refuses every removal of the run.
+    pass: Option<Result<Option<MaintainCursor>, String>>,
+}
+
+impl ObservationGuard {
+    fn new(path: PathBuf) -> Self {
+        ObservationGuard { path, pass: None }
+    }
+
+    /// Runs immediately before a removal. Where `counted` shows that the observation's pass counted what the removal
+    /// changes, the pass takes the stale mark. The state directory then syncs before every removal. No mark, and no
+    /// earlier write or retirement of a cursor, can then turn back after a power loss that keeps the removal. A
+    /// failure refuses the removal.
+    fn before_removal(
+        &mut self,
+        counted: &dyn Fn(&MaintainCursor) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let pass = self
+            .pass
+            .get_or_insert_with(|| state::read_maintain_cursor_before_removal(&self.path));
+        let cursor = match pass {
+            Err(failure) => return Err(failure.clone()),
+            Ok(cursor) => cursor,
+        };
+        if let Some(cursor) = cursor
+            && !cursor.measurement_invalidated
+            && counted(cursor)?
+        {
+            let stale = MaintainCursor {
+                measurement_invalidated: true,
+                ..cursor.clone()
+            };
+            state::write_maintain_cursor(&self.path, &stale)?;
+            *cursor = stale;
+        }
+        state::sync_parent(&self.path)
+    }
+}
+
+/// Whether the pass of `cursor` counted the store `entry`. A configured store counts once the pass completes it. A
+/// store that overlaps a root outside every checkout also counts in the workspace's own bytes, once the pass counted
+/// the workspaces. A failure to settle the overlap refuses the removal and names its cause.
+fn counted_store(cursor: &MaintainCursor, entry: &stores::Entry) -> Result<bool, String> {
+    if cursor.completed_stores.contains(&entry.id) {
+        return Ok(true);
+    }
+    match entry.path.as_ref() {
+        Some(path) if cursor.workspaces_counted => {
+            overlaps_a_root(path.as_path(), entry.identity, &cursor.roots)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether the store at `store` and one of `roots` overlap, either one beneath the other. The store must still be
+/// the directory `bound` that the plan bound. The check compares device and inode along each side's ancestry, so a
+/// linked parent or a firmlink cannot hide an overlap. A missing root counts as an overlap, since it may have moved
+/// with what the pass counted.
+fn overlaps_a_root(
+    store: &Path,
+    bound: Option<(u64, u64)>,
+    roots: &[PathBuf],
+) -> Result<bool, String> {
+    let store_lineage =
+        lineage(store).map_err(|err| format!("could not resolve {}: {err}", store.display()))?;
+    let store_identity = store_lineage[0];
+    if bound != Some(store_identity) {
+        return Err(format!(
+            "{} is no longer the directory that the plan bound",
+            store.display()
+        ));
+    }
+    for root in roots {
+        let root_lineage = match lineage(root) {
+            Ok(root_lineage) => root_lineage,
+            // A root that no longer stands may have moved, with the bytes that the pass counted beneath it.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err) => return Err(format!("could not resolve {}: {err}", root.display())),
+        };
+        if store_lineage.contains(&root_lineage[0]) || root_lineage.contains(&store_identity) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The device and inode of `dir` and of each directory above it, up to the filesystem's root. The path resolves
+/// first, so reading each component's metadata follows no link.
+fn lineage(dir: &Path) -> std::io::Result<Vec<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = std::fs::canonicalize(dir)?;
+    resolved
+        .ancestors()
+        .map(|ancestor| std::fs::symlink_metadata(ancestor).map(|meta| (meta.dev(), meta.ino())))
+        .collect()
 }
 
 /// Records at `path` each Go build cache in `measured` above its budget, for the next run to evict. A store that the
@@ -1962,5 +2085,154 @@ mod tests {
             serde_json::json!([{"reason": "helper_limit_reached", "refused": 1}])
         );
         assert_eq!(serialized["budget"]["helper_launches_refused"], 1);
+    }
+
+    /// A state directory under a mode that lets a writer create and rename its files but not open the directory to
+    /// sync it. The superuser opens every directory, so a test holds only for an ordinary user.
+    fn unsyncable(state: &Path) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::fs::symlink_metadata(state).unwrap().uid() == 0 {
+            return false;
+        }
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o300)).unwrap();
+        true
+    }
+
+    /// Every removal syncs the state directory, although an earlier removal of the run synced it already, so a cursor
+    /// that the run wrote or retired between two removals reaches the disk before the second.
+    #[test]
+    fn every_removal_syncs_the_state_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut guard = ObservationGuard::new(dir.path().join("maintain-cursor-observe.json"));
+        guard.before_removal(&|_| Ok(true)).unwrap();
+        if !unsyncable(dir.path()) {
+            return;
+        }
+        let second = guard.before_removal(&|_| Ok(true));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|failure| failure.contains("could not sync")),
+            "{second:?}"
+        );
+    }
+
+    /// A failed reading of the observation refuses every later removal of the run, even once the cursor reads.
+    #[test]
+    fn a_failed_reading_of_the_observation_holds_for_the_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("maintain-cursor-observe.json");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.json"), &path).unwrap();
+        let mut guard = ObservationGuard::new(path.clone());
+        let first = guard.before_removal(&|_| Ok(true));
+        std::fs::remove_file(&path).unwrap();
+        let second = guard.before_removal(&|_| Ok(true));
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(second, first);
+    }
+
+    /// The device and inode of `dir`.
+    fn identity_of(dir: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir).unwrap();
+        Some((meta.dev(), meta.ino()))
+    }
+
+    /// A store and a root overlap in either orientation, and through a linked spelling of either one. A root that no
+    /// longer stands overlaps, since it may have moved with what the pass counted.
+    #[test]
+    fn a_store_overlaps_a_root_beneath_above_or_through_a_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = base.join("workspace");
+        let cache = workspace.join("go-build");
+        let shard = cache.join("00");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        let bound = identity_of(&cache);
+        let overlaps = |store: &Path, roots: &[PathBuf]| overlaps_a_root(store, bound, roots);
+        assert_eq!(overlaps(&cache, std::slice::from_ref(&workspace)), Ok(true));
+        assert_eq!(overlaps(&cache, std::slice::from_ref(&shard)), Ok(true));
+        assert_eq!(
+            overlaps(&alias.join("go-build"), std::slice::from_ref(&workspace)),
+            Ok(true)
+        );
+        assert_eq!(overlaps(&cache, &[alias]), Ok(true));
+        assert_eq!(overlaps(&cache, &[elsewhere]), Ok(false));
+        assert_eq!(overlaps(&cache, &[base.join("gone")]), Ok(true));
+    }
+
+    /// On macOS a firmlink names a directory of the data volume by a second path that resolves to itself. A root
+    /// spelled through the data volume still overlaps the store that its usual path holds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_store_overlaps_a_root_spelled_through_the_data_volume() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let cache = base.join("go-build");
+        std::fs::create_dir_all(&cache).unwrap();
+        let through_data = Path::new("/System/Volumes/Data").join(base.strip_prefix("/").unwrap());
+        if !through_data.is_dir() {
+            return;
+        }
+        assert_ne!(std::fs::canonicalize(&through_data).unwrap(), base);
+        assert_eq!(
+            overlaps_a_root(&cache, identity_of(&cache), &[through_data]),
+            Ok(true)
+        );
+    }
+
+    /// A store whose path now names another directory than the one the plan bound, as after a linked parent changed,
+    /// refuses the removal rather than settle the overlap for the wrong directory.
+    #[test]
+    fn a_store_that_moved_since_the_plan_refuses_the_removal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let counted = base.join("workspace").join("go-build");
+        let other = base.join("elsewhere").join("go-build");
+        std::fs::create_dir_all(&counted).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(base.join("elsewhere"), &alias).unwrap();
+        let result = overlaps_a_root(
+            &alias.join("go-build"),
+            identity_of(&counted),
+            &[base.join("workspace")],
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|failure| failure.contains("no longer the directory")),
+            "{result:?}"
+        );
+    }
+
+    /// A root that Suds cannot resolve refuses the removal and names its cause, since its bytes may hold the store.
+    #[test]
+    fn an_unresolvable_root_refuses_the_removal_and_names_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let cache = base.join("go-build");
+        let sealed = base.join("sealed");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(sealed.join("workspace")).unwrap();
+        if std::fs::symlink_metadata(&base).unwrap().uid() == 0 {
+            return;
+        }
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = overlaps_a_root(&cache, identity_of(&cache), &[sealed.join("workspace")]);
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            result.as_ref().is_err_and(
+                |failure| failure.contains("could not resolve") && failure.contains("sealed")
+            ),
+            "{result:?}"
+        );
     }
 }

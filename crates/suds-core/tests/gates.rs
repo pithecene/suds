@@ -115,7 +115,7 @@ fn multi_slice_observation_advances_without_restarting_and_matches_single_pass()
     .unwrap();
     assert!(single.pressure.complete);
     let _ = fs::remove_file(dirs.pressure());
-    let _ = fs::remove_file(dirs.maintain_cursor());
+    let _ = fs::remove_file(dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe));
 
     // Slice cap covers roughly two fifths of the workspace per slice, forcing multi-slice progress.
     let slice_cap = (single.entries_visited * 2 / 5).max(120);
@@ -153,10 +153,16 @@ fn multi_slice_observation_advances_without_restarting_and_matches_single_pass()
         );
         assert_eq!(report.draining_workers, 0);
         total_visited += report.entries_visited;
-        if let Ok(meta) = fs::metadata(dirs.maintain_cursor()) {
+        if let Ok(meta) =
+            fs::metadata(dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Observe))
+        {
             peak_cursor_bytes = peak_cursor_bytes.max(meta.len());
         }
-        if report.pressure.complete && !dirs.maintain_cursor().exists() {
+        if report.pressure.complete
+            && !dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+                .exists()
+        {
             final_usage = Some(report.pressure.usage_bytes);
             break;
         }

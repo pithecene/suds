@@ -564,7 +564,10 @@ fn bounded_maintenance_makes_forward_progress_across_runs_within_unified_budget(
             "run exceeded unified entry budget: {} > {per_run_cap}",
             report.entries_visited
         );
-        if dirs.maintain_cursor().exists() {
+        if dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim)
+            .exists()
+        {
             saw_partial_cursor = true;
             assert!(
                 !report.pressure.complete,
@@ -578,7 +581,11 @@ fn bounded_maintenance_makes_forward_progress_across_runs_within_unified_budget(
         if let Some(reclaim) = &report.reclaim {
             total_reclaimed += reclaim.removals.iter().filter(|r| r.removed).count();
         }
-        if targets.iter().all(|t| !t.exists()) && !dirs.maintain_cursor().exists() {
+        if targets.iter().all(|t| !t.exists())
+            && !dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim)
+                .exists()
+        {
             break;
         }
     }
@@ -592,7 +599,9 @@ fn bounded_maintenance_makes_forward_progress_across_runs_within_unified_budget(
     );
     assert!(targets.iter().all(|t| !t.exists()));
     assert!(
-        !dirs.maintain_cursor().exists(),
+        !dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim)
+            .exists(),
         "cursor must clear once final slice completes"
     );
 }
@@ -682,7 +691,9 @@ fn nested_worktree_cursor_reaches_eligible_child_after_retained_sibling() {
             "nested worktree run exceeded cap: {} > {per_run_cap}",
             report.entries_visited
         );
-        let cursor = suds_core::state::read_maintain_cursor(&dirs.maintain_cursor());
+        let cursor = suds_core::state::read_maintain_cursor(
+            &dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+        );
         if cursor
             .as_ref()
             .is_some_and(|c| c.pending_checkouts.contains(&eligible_wt))
@@ -693,7 +704,11 @@ fn nested_worktree_cursor_reaches_eligible_child_after_retained_sibling() {
             "step={step} outcome={:?} entries={} reclaim={:?} cursor={:?}",
             report.outcome, report.entries_visited, report.reclaim, cursor
         ));
-        if !eligible_target.exists() && !dirs.maintain_cursor().exists() {
+        if !eligible_target.exists()
+            && !dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim)
+                .exists()
+        {
             break;
         }
     }
@@ -710,7 +725,9 @@ fn nested_worktree_cursor_reaches_eligible_child_after_retained_sibling() {
         "subsequent bounded run must reach and reclaim `b-eligible/target`: {trace:#?}"
     );
     assert!(
-        !dirs.maintain_cursor().exists(),
+        !dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim)
+            .exists(),
         "cursor must clear after finishing remaining nested worktrees: {trace:#?}"
     );
 }
@@ -877,7 +894,9 @@ fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters(
 
     // Clear cursor so the ample pass starts a fresh full pass and confirms
     // automatic maintenance never invokes docker or external store trims.
-    let _ = suds_core::state::clear_maintain_cursor(&dirs.maintain_cursor());
+    let _ = suds_core::state::clear_maintain_cursor(
+        &dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+    );
     let full = run_maintain_step(&settings, &context, 10_000, &mut || {
         now += 1;
         now
@@ -963,7 +982,10 @@ fn multi_slice_observe_completes_pressure_while_paused_and_recovers_hard() {
         assert!(!report.paused, "observe must run while paused");
         assert!(report.reclaim.is_none(), "observe must never reclaim");
         assert!(report.stores.is_none(), "observe must never trim stores");
-        if dirs.maintain_cursor().exists() {
+        if dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+            .exists()
+        {
             saw_cursor = true;
             assert!(!report.pressure.complete);
         } else if report.pressure.complete {
@@ -994,7 +1016,11 @@ fn multi_slice_observe_completes_pressure_while_paused_and_recovers_hard() {
             &mut clock,
         )
         .unwrap();
-        if !dirs.maintain_cursor().exists() && report.pressure.complete {
+        if !dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+            .exists()
+            && report.pressure.complete
+        {
             second_complete = Some(report);
             break;
         }
@@ -1059,7 +1085,10 @@ fn a_paused_scheduled_run_reaches_a_fresh_reading_in_bounded_slices_and_reclaims
             report.stores.is_none(),
             "a paused run must never trim stores"
         );
-        if dirs.maintain_cursor().exists() {
+        if dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+            .exists()
+        {
             saw_cursor = true;
         } else if report.pressure.complete {
             fresh = Some(report.pressure);
@@ -1129,7 +1158,11 @@ impl MaintainHarness {
                 &mut clock,
             )
             .unwrap();
-            if self.dirs.maintain_cursor().exists() {
+            if self
+                .dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+                .exists()
+            {
                 saw_cursor = true;
                 assert!(!report.pressure.complete);
             } else if report.pressure.complete {
@@ -1197,9 +1230,11 @@ fn multi_slice_reclamation_excludes_freed_bytes_from_cursor_and_final_pressure()
             now
         };
         let report = run_maintain_step(&harness.settings, &context, per_run_cap, &mut clock);
-        if let Some(cursor) =
-            suds_core::state::read_maintain_cursor(&harness.dirs.maintain_cursor())
-            && !targets[0].exists()
+        if let Some(cursor) = suds_core::state::read_maintain_cursor(
+            &harness
+                .dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+        ) && !targets[0].exists()
             && !verified_cursor_reduction
         {
             // Once maintenance reclaims repo-a/target, accumulated_usage_bytes drops its bytes.
@@ -1211,7 +1246,12 @@ fn multi_slice_reclamation_excludes_freed_bytes_from_cursor_and_final_pressure()
             verified_cursor_reduction = true;
         }
         last_report = Some(report);
-        if targets.iter().all(|t| !t.exists()) && !harness.dirs.maintain_cursor().exists() {
+        if targets.iter().all(|t| !t.exists())
+            && !harness
+                .dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim)
+                .exists()
+        {
             break;
         }
     }
@@ -1248,12 +1288,19 @@ fn legacy_v1_cursor_is_ignored_and_observe_cursor_does_not_skip_reclaim() {
         "updated_at": "2026-11-26T18:00:00Z"
     });
     fs::write(
-        harness.dirs.maintain_cursor(),
+        harness
+            .dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
         serde_json::to_vec_pretty(&legacy).unwrap(),
     )
     .unwrap();
     assert!(
-        suds_core::state::read_maintain_cursor(&harness.dirs.maintain_cursor()).is_none(),
+        suds_core::state::read_maintain_cursor(
+            &harness
+                .dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+        )
+        .is_none(),
         "read_maintain_cursor must reject a legacy v1 cursor"
     );
 
@@ -1275,8 +1322,12 @@ fn legacy_v1_cursor_is_ignored_and_observe_cursor_does_not_skip_reclaim() {
         &mut clock,
     )
     .unwrap();
-    let observe_cursor = suds_core::state::read_maintain_cursor(&harness.dirs.maintain_cursor())
-        .expect("partial observe must persist cursor");
+    let observe_cursor = suds_core::state::read_maintain_cursor(
+        &harness
+            .dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+    )
+    .expect("partial observe must persist cursor");
     assert_eq!(
         observe_cursor.mode,
         suds_core::state::MaintainCursorMode::Observe
@@ -1324,13 +1375,20 @@ fn multi_slice_deduplicates_hard_links_across_slices() {
             &mut clock,
         )
         .unwrap();
-        if let Some(cursor) =
-            suds_core::state::read_maintain_cursor(&harness.dirs.maintain_cursor())
-            && !cursor.dedup.linked.is_empty()
+        if let Some(cursor) = suds_core::state::read_maintain_cursor(
+            &harness
+                .dirs
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+        ) && !cursor.dedup.linked.is_empty()
         {
             saw_dedup_cursor = true;
         }
-        if !harness.dirs.maintain_cursor().exists() && report.pressure.complete {
+        if !harness
+            .dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe)
+            .exists()
+            && report.pressure.complete
+        {
             completed = Some(report);
             break;
         }
@@ -1390,8 +1448,12 @@ fn incomplete_checkout_dedup_stays_active_for_same_slice_without_persisting_to_c
         "incomplete checkout hardlink leaked into same-slice sibling: {} > {full_total}",
         report.pressure.usage_bytes
     );
-    let cursor = suds_core::state::read_maintain_cursor(&harness.dirs.maintain_cursor())
-        .expect("partial observe must persist cursor");
+    let cursor = suds_core::state::read_maintain_cursor(
+        &harness
+            .dirs
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+    )
+    .expect("partial observe must persist cursor");
     assert!(
         cursor.dedup.linked.is_empty(),
         "uncommitted hardlink from incomplete checkout must not persist to cursor"

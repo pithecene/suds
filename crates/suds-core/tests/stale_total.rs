@@ -88,9 +88,13 @@ impl Workspace {
 
     /// The checkouts that the cursor records as completed, or none without a cursor.
     fn completed(&self) -> Vec<PathBuf> {
-        read_maintain_cursor(&self.directories.maintain_cursor())
-            .map(|cursor| cursor.completed_checkouts)
-            .unwrap_or_default()
+        read_maintain_cursor(
+            &self
+                .directories
+                .maintain_cursor(suds_core::state::MaintainCursorMode::Observe),
+        )
+        .map(|cursor| cursor.completed_checkouts)
+        .unwrap_or_default()
     }
 
     fn clear_state(&self) {

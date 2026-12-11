@@ -73,9 +73,13 @@ impl Directories {
 
     /// Bounded-progress cursor persisting completed checkouts across partial
     /// maintenance slices so successive runs advance instead of repeating the
-    /// same prefix.
-    pub fn maintain_cursor(&self) -> PathBuf {
-        self.state.join("maintain-cursor.json")
+    /// same prefix. Each mode keeps its own pass, so an observation and a
+    /// reclaiming run that alternate keep each other's progress.
+    pub fn maintain_cursor(&self, mode: MaintainCursorMode) -> PathBuf {
+        match mode {
+            MaintainCursorMode::Observe => self.state.join("maintain-cursor-observe.json"),
+            MaintainCursorMode::Reclaim => self.state.join("maintain-cursor-reclaim.json"),
+        }
     }
 
     /// The evictions that a maintenance run measured and left for the next run. The pass's cursor ends with its
@@ -354,8 +358,12 @@ pub fn write_pending_evictions(path: &Path, stores: &[PendingEviction]) -> Resul
 /// Reads the maintenance progress cursor at `path`, returning `None` if absent
 /// or unreadable so a damaged cursor resets to a fresh pass.
 pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
-    let text = fs::read(path).ok()?;
-    let cursor: MaintainCursor = serde_json::from_slice(&text).ok()?;
+    parse_maintain_cursor(&fs::read(path).ok()?)
+}
+
+/// The cursor that `text` holds, or `None` for a damaged one, which resets to a fresh pass.
+fn parse_maintain_cursor(text: &[u8]) -> Option<MaintainCursor> {
+    let cursor: MaintainCursor = serde_json::from_slice(text).ok()?;
     // A store states a size or the reason it has none, never both and never neither, so a cursor that breaks
     // that rule resets like any damaged cursor.
     let consistent = cursor
@@ -363,6 +371,29 @@ pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
         .iter()
         .all(|measure| measure.allocated_bytes.is_some() != measure.unmeasured_reason.is_some());
     (cursor.schema == MAINTAIN_CURSOR_SCHEMA && consistent).then_some(cursor)
+}
+
+/// Reads the cursor at `path` before a removal, which the cursor's answer may authorize. A missing or damaged cursor
+/// holds no pass that a later run resumes, so it reads as none. Any other failure, a link, a FIFO, or another file
+/// that is no regular file is an error, since a pass that Suds cannot read now could resume once Suds reads it.
+pub fn read_maintain_cursor_before_removal(path: &Path) -> Result<Option<MaintainCursor>, String> {
+    let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
+    let mut file = match OpenOptions::new()
+        .read(true)
+        // A FIFO in place of the cursor would hold the maintenance lock open, so the open never waits for a writer.
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failed(err)),
+    };
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).map_err(failed)?;
+    Ok(parse_maintain_cursor(&text))
 }
 
 /// Atomically writes `cursor` to `path`.

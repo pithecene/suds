@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use suds_core::go_cache::{Eviction, inside_checkout};
+use suds_core::go_cache::{Eviction, EvictionFailure, inside_checkout};
 use suds_core::organize::native::NativePath;
 use tempfile::TempDir;
 
@@ -51,7 +51,7 @@ impl Cache {
     }
 
     /// The eviction that keeps what Go used within two hours.
-    fn evict_to(&self, budget_bytes: u64) -> Result<(), String> {
+    fn eviction(&self, budget_bytes: u64) -> Eviction {
         let since = self.now - Duration::from_secs(2 * HOUR);
         let since = since.duration_since(SystemTime::UNIX_EPOCH).unwrap();
         Eviction::of(
@@ -60,7 +60,10 @@ impl Cache {
             i64::try_from(since.as_secs()).unwrap(),
         )
         .unwrap()
-        .run()
+    }
+
+    fn evict_to(&self, budget_bytes: u64) -> Result<(), String> {
+        self.eviction(budget_bytes).run()
     }
 }
 
@@ -291,4 +294,57 @@ fn go_builds_from_an_evicted_cache_and_during_an_eviction() {
         }
         evicting.join().unwrap();
     });
+}
+
+/// The call before the first removal runs once, while every entry still stands, so a caller may record the coming
+/// removal first.
+#[test]
+fn calls_the_gate_once_before_its_first_removal() {
+    let cache = Cache::new();
+    let stale = [cache.entry("20", "d", 50), cache.entry("21", "d", 40)];
+    let mut calls = 0;
+    cache
+        .eviction(0)
+        .run_gated(&mut || {
+            calls += 1;
+            assert!(stale.iter().all(|path| path.exists()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert!(stale.iter().all(|path| !path.exists()));
+}
+
+/// A gate that fails refuses the eviction before any removal.
+#[test]
+fn removes_nothing_when_the_gate_fails() {
+    let cache = Cache::new();
+    let stale = [cache.entry("30", "d", 50), cache.entry("31", "d", 40)];
+    let outcome = cache
+        .eviction(0)
+        .run_gated(&mut || Err("the mark could not be saved".to_owned()));
+    assert_eq!(
+        outcome,
+        Err(EvictionFailure::Refused(
+            "the mark could not be saved".to_owned()
+        ))
+    );
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// An eviction that finds no entry to remove never calls the gate.
+#[test]
+fn calls_no_gate_when_no_entry_reaches_its_removal() {
+    let cache = Cache::new();
+    let recent = cache.entry("40", "d", 1);
+    let mut calls = 0;
+    cache
+        .eviction(0)
+        .run_gated(&mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls, 0);
+    assert!(recent.exists());
 }

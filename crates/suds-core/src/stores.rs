@@ -2402,6 +2402,28 @@ pub fn apply_with_tracker(
     allow_external_trims: bool,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
+    apply_gated(
+        journal,
+        plan,
+        authority,
+        tracker,
+        allow_external_trims,
+        measure,
+        &mut |_| Ok(()),
+    )
+}
+
+/// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal. A
+/// failure of that call refuses the eviction, which then removes nothing.
+pub fn apply_gated(
+    journal: &mut Journal,
+    plan: &StoresPlan,
+    authority: Authority,
+    tracker: &Arc<BudgetTracker>,
+    allow_external_trims: bool,
+    measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
+    before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
+) -> Result<StoresReport, JournalError> {
     let run = new_id("run");
     journal.append(Event::StoresStarted {
         run: run.clone(),
@@ -2432,7 +2454,8 @@ pub fn apply_with_tracker(
                 Some("this run trims no store through a program outside Suds".to_owned()),
             ),
             Decision::Trim { .. } | Decision::Evict { .. } => {
-                let (trim, outcome) = run_trim(journal, &run, entry, tracker, measure)?;
+                let (trim, outcome) =
+                    run_trim(journal, &run, entry, tracker, measure, before_removal)?;
                 trims.push(trim);
                 stores.push(store_outcome(entry, outcome.0, outcome.1, outcome.2));
                 continue;
@@ -2473,6 +2496,7 @@ fn run_trim(
     entry: &Entry,
     tracker: &Arc<BudgetTracker>,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
+    before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
 ) -> Result<(TrimOutcome, Attempt), JournalError> {
     let command = match &entry.decision {
         Decision::Trim { trim } => trim.display(),
@@ -2501,14 +2525,19 @@ fn run_trim(
         store: entry.id.clone(),
         command: command.clone(),
     })?;
-    let ran = match &entry.decision {
-        Decision::Evict { eviction } => eviction.run_checked().map_err(|failure| match failure {
-            crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
-            crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
-        }),
-        Decision::Trim { trim } => trim.run(tracker),
-        _ => Ok(()),
-    };
+    let ran =
+        match &entry.decision {
+            Decision::Evict { eviction } => eviction
+                .run_gated(&mut || before_removal(entry))
+                .map_err(|failure| match failure {
+                    crate::go_cache::EvictionFailure::Refused(reason) => {
+                        TrimFailure::Refused(reason)
+                    }
+                    crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
+                }),
+            Decision::Trim { trim } => trim.run(tracker),
+            _ => Ok(()),
+        };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.
     let outcome = ran.and_then(|()| measure(entry).map_err(TrimFailure::Run));
     journal.append(match &outcome {

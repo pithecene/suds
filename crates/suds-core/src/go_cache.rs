@@ -82,8 +82,21 @@ impl Eviction {
     /// [`Eviction::run`], which states whether the checks before any removal refused the cache or a removal failed.
     /// The eviction removes from the directory that its checks opened.
     pub fn run_checked(&self) -> Result<(), EvictionFailure> {
+        self.run_gated(&mut || Ok(()))
+    }
+
+    /// [`Eviction::run_checked`], which calls `before_first_removal` once, immediately before its first removal. A
+    /// failure of that call refuses the eviction, and the eviction then removes nothing.
+    pub fn run_gated(
+        &self,
+        before_first_removal: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), EvictionFailure> {
         let root = self.checked_root().map_err(EvictionFailure::Refused)?;
-        self.evict_from(&root).map_err(EvictionFailure::Failed)
+        let mut gate = Gate {
+            before_first_removal,
+            passed: false,
+        };
+        self.evict_from(&root, &mut gate)
     }
 
     /// Opens the planned cache and checks that it is still the directory, the layout, and the place that the plan
@@ -123,13 +136,19 @@ impl Eviction {
     }
 
     /// Evicts from the checked cache `root` until it meets its budget.
-    fn evict_from(&self, root: &OwnedFd) -> Result<(), String> {
-        let root = root.try_clone().map_err(|err| err.to_string())?;
+    fn evict_from(&self, root: &OwnedFd, gate: &mut Gate<'_>) -> Result<(), EvictionFailure> {
+        let root = root
+            .try_clone()
+            .map_err(|err| EvictionFailure::Failed(err.to_string()))?;
         let mut candidates = Vec::new();
         let mut total = 0u64;
         for subdirectory in 0..=u8::MAX {
-            if let Some(directory) = open_subdirectory(&root, subdirectory)? {
-                total += self.collect(&directory, subdirectory, &mut candidates)?;
+            if let Some(directory) =
+                open_subdirectory(&root, subdirectory).map_err(EvictionFailure::Failed)?
+            {
+                total += self
+                    .collect(&directory, subdirectory, &mut candidates)
+                    .map_err(EvictionFailure::Failed)?;
             }
         }
         candidates.sort_by(|a, b| (a.used, &a.name).cmp(&(b.used, &b.name)));
@@ -141,10 +160,12 @@ impl Eviction {
             if excess == 0 {
                 break;
             }
-            match evict(&root, candidate) {
+            match evict(&root, candidate, gate) {
                 Ok(Outcome::Gone) => excess = excess.saturating_sub(candidate.bytes),
                 Ok(Outcome::Kept) => {}
-                Err(reason) => {
+                // The call precedes the first removal, so the eviction removed nothing.
+                Err(Stay::Gate(reason)) => return Err(EvictionFailure::Refused(reason)),
+                Err(Stay::Removal(reason)) => {
                     failures += 1;
                     first_failure.get_or_insert(reason);
                 }
@@ -152,9 +173,9 @@ impl Eviction {
         }
         match first_failure {
             None => Ok(()),
-            Some(reason) => Err(format!(
+            Some(reason) => Err(EvictionFailure::Failed(format!(
                 "{failures} entries stayed, and the first: {reason}"
-            )),
+            ))),
         }
     }
 
@@ -229,29 +250,58 @@ enum Outcome {
     Kept,
 }
 
+/// The call that must succeed once, immediately before the first removal of an eviction.
+struct Gate<'a> {
+    before_first_removal: &'a mut dyn FnMut() -> Result<(), String>,
+    passed: bool,
+}
+
+/// Why an entry stayed in the cache.
+#[derive(Debug, PartialEq, Eq)]
+enum Stay {
+    /// The call before the first removal failed, so the eviction removes nothing.
+    Gate(String),
+    /// Suds could not read or remove the entry.
+    Removal(String),
+}
+
 /// Removes one entry, unless something used or replaced it since Suds read it.
-fn evict(root: &OwnedFd, candidate: &Candidate) -> Result<Outcome, String> {
-    let Some(directory) = open_subdirectory(root, candidate.subdirectory)? else {
+fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<Outcome, Stay> {
+    let Some(directory) = open_subdirectory(root, candidate.subdirectory).map_err(Stay::Removal)?
+    else {
         return Ok(Outcome::Kept);
     };
-    let Some(stat) = entry_stat(&directory, &candidate.name)? else {
+    let Some(stat) = entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? else {
         let absent = rustix::fs::statat(&directory, &candidate.name, AtFlags::SYMLINK_NOFOLLOW)
             .is_err_and(|err| err == rustix::io::Errno::NOENT);
         return Ok(if absent { Outcome::Gone } else { Outcome::Kept });
     };
-    let unchanged = used(&stat) == candidate.used
-        && stat.st_ino == candidate.inode
-        && i128::from(stat.st_dev) == candidate.device;
-    if !unchanged {
+    if !unchanged(&stat, candidate) {
         return Ok(Outcome::Kept);
+    }
+    if !gate.passed {
+        (gate.before_first_removal)().map_err(Stay::Gate)?;
+        gate.passed = true;
+        // A build may have used the entry during the call, so the entry must still be the one that the read found.
+        match entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? {
+            Some(stat) if unchanged(&stat, candidate) => {}
+            _ => return Ok(Outcome::Kept),
+        }
     }
     match rustix::fs::unlinkat(&directory, &candidate.name, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(Outcome::Gone),
-        Err(err) => Err(format!(
+        Err(err) => Err(Stay::Removal(format!(
             "could not remove {}: {err}",
             candidate.name.to_string_lossy()
-        )),
+        ))),
     }
+}
+
+/// Whether `stat` describes the entry that the read found, unused since.
+fn unchanged(stat: &Stat, candidate: &Candidate) -> bool {
+    used(stat) == candidate.used
+        && stat.st_ino == candidate.inode
+        && i128::from(stat.st_dev) == candidate.device
 }
 
 /// The time at which Go last recorded a use.
@@ -325,6 +375,14 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
+    /// A gate whose call already succeeded, so each removal proceeds at once.
+    fn passed_gate() -> Gate<'static> {
+        Gate {
+            before_first_removal: Box::leak(Box::new(|| Ok(()))),
+            passed: true,
+        }
+    }
+
     /// The one entry of a cache as a run collects it, and the entry's path.
     fn collected(root: &Path) -> (OwnedFd, Candidate, PathBuf) {
         let directory = root.join("0c");
@@ -347,10 +405,16 @@ mod tests {
     fn evicts_an_entry_that_nothing_touched_since_the_read() {
         let dir = tempfile::TempDir::new().unwrap();
         let (root, candidate, path) = collected(dir.path());
-        assert_eq!(evict(&root, &candidate), Ok(Outcome::Gone));
+        assert_eq!(
+            evict(&root, &candidate, &mut passed_gate()),
+            Ok(Outcome::Gone)
+        );
         assert!(!path.exists());
         // Go may remove the entry first, which frees its space as well.
-        assert_eq!(evict(&root, &candidate), Ok(Outcome::Gone));
+        assert_eq!(
+            evict(&root, &candidate, &mut passed_gate()),
+            Ok(Outcome::Gone)
+        );
     }
 
     #[test]
@@ -366,7 +430,7 @@ mod tests {
         // A directory that a process may list and not search names entries
         // whose status the process cannot read.
         fs::set_permissions(parent, fs::Permissions::from_mode(0o400)).unwrap();
-        let outcome = evict(&root, &candidate);
+        let outcome = evict(&root, &candidate, &mut passed_gate());
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(outcome.is_err(), "{outcome:?}");
         assert!(path.exists());
@@ -394,14 +458,20 @@ mod tests {
         let file = fs::File::open(&path).unwrap();
         let read = file.metadata().unwrap().modified().unwrap();
         file.set_modified(SystemTime::now()).unwrap();
-        assert_eq!(evict(&root, &candidate), Ok(Outcome::Kept));
+        assert_eq!(
+            evict(&root, &candidate, &mut passed_gate()),
+            Ok(Outcome::Kept)
+        );
 
         // A new file of the same name and time is another entry.
         let staged = path.with_file_name("staged");
         fs::write(&staged, "another").unwrap();
         fs::File::open(&staged).unwrap().set_modified(read).unwrap();
         fs::rename(&staged, &path).unwrap();
-        assert_eq!(evict(&root, &candidate), Ok(Outcome::Kept));
+        assert_eq!(
+            evict(&root, &candidate, &mut passed_gate()),
+            Ok(Outcome::Kept)
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "another");
     }
 }
@@ -409,7 +479,8 @@ mod tests {
 /// Why an eviction did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvictionFailure {
-    /// A check before any removal found the cache other than the plan named it.
+    /// A check before any removal found the cache other than the plan named it, or the call before the first
+    /// removal failed.
     Refused(String),
     /// A removal failed after the checks passed.
     Failed(String),

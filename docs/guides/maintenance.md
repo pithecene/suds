@@ -135,12 +135,11 @@ A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its
 stores phase. A run that measures Go's build cache whole above its budget,
 and that skips its stores phase, records the cache in
-`maintain-evictions.json` in the state directory. The first run of the
-next pass with the standing approval evicts it before its scan, as
-`pending_stores` in its report shows. The eviction waits for that run,
-since an eviction during a pass would change a cache that the pass had
-already counted. That run measures the cache again first, and it keeps the
-entries that a build used within the idle time. The record binds the
+`maintain-evictions.json` in the state directory. The next run with the
+standing approval evicts it before its scan, as `pending_stores` in its
+report shows, although the pass that the run continues stays unfinished.
+That run measures the cache again first, and it keeps the entries that a
+build used within the idle time. The record binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the cache, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a cache that outgrew
@@ -148,8 +147,15 @@ the budget cannot spend every later run's budget before its scan. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. A link, a FIFO, or another file that Suds
-cannot read in place of the record fails the run.
+own measure of the cache succeeds. A removal from a cache that the pass in
+progress already counted leaves the pass's total stale. Immediately before
+its first removal, the run saves that mark in the pass's cursor, and it
+removes nothing when the save fails. The pass still finishes its traversal,
+but its readings count only each run's own bytes and never pass for
+complete, so the next pass measures the storage again. An eviction that
+removes nothing saves no mark. A link, a FIFO, or another file that Suds
+cannot read in place of the record fails a run with the standing approval,
+which reads the record.
 
 Suds reads its settings from the file `settings.json`. On Linux the file
 lies in `~/.config/suds`, and on macOS it lies in

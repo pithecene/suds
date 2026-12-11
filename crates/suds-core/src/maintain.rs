@@ -1033,17 +1033,23 @@ fn maintain_locked(
     let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
     let available_before = Some(audited.available_bytes);
     // The evictions that an earlier slice measured run before the scan, which could otherwise spend the budget of
-    // every run in a pass that no single run completes. They wait for a pass to start, since an eviction in a pass in
-    // progress would change a cache that the pass already counted.
+    // every run in a pass that no single run completes.
     let evictions_path = context.directories.maintain_evictions();
     // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree.
     let existing_cursor = state::read_maintain_cursor(&cursor_path)
         .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
-    let pending_stores = if cursor_mode == MaintainCursorMode::Reclaim && existing_cursor.is_none()
-    {
-        run_pending_evictions(settings, context, &tracker, &evictions_path)?
+    let (pending_stores, evicted_counted_store) = if cursor_mode == MaintainCursorMode::Reclaim {
+        run_pending_evictions(
+            settings,
+            context,
+            &tracker,
+            &evictions_path,
+            existing_cursor
+                .as_ref()
+                .map(|cursor| (cursor_path.as_path(), cursor)),
+        )?
     } else {
-        None
+        (None, false)
     };
     let stopped_before_scan = tracker.stop_cause().is_some();
     // A pending eviction changed the free space, so the reading after maintenance starts from a sample taken after it.
@@ -1073,9 +1079,10 @@ fn maintain_locked(
     let prior_had_errors = existing_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.had_errors);
-    let prior_invalidated = existing_cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.measurement_invalidated);
+    let prior_invalidated = evicted_counted_store
+        || existing_cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.measurement_invalidated);
     let prior_dedup = existing_cursor
         .as_ref()
         .map(|cursor| dedup_from_cursor(&cursor.dedup));
@@ -1199,7 +1206,10 @@ fn maintain_locked(
         &empty_reclaimed,
         count_workspaces,
     );
-    let accumulated_usage = prior_usage.saturating_add(slice_completed_bytes);
+    // The total of an invalidated pass may count state that is gone, so its reading counts only this slice's bytes,
+    // which remain a lower bound.
+    let counted_prior_usage = if prior_invalidated { 0 } else { prior_usage };
+    let accumulated_usage = counted_prior_usage.saturating_add(slice_completed_bytes);
     let measured_usage = if full_scan_complete {
         accumulated_usage
     } else {
@@ -1679,10 +1689,11 @@ fn run_pending_evictions(
     context: &Context<'_>,
     tracker: &Arc<BudgetTracker>,
     path: &Path,
-) -> Result<Option<StoresReport>, String> {
+    pass: Option<(&Path, &MaintainCursor)>,
+) -> Result<(Option<StoresReport>, bool), String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     let budgets = budgets_of(settings);
     let engine = Err("a pending eviction reads no container engine".to_owned());
@@ -1743,13 +1754,34 @@ fn run_pending_evictions(
     plan.entries = planned;
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
-    let mut report = stores::apply_with_tracker(
+    // A removal from a cache that the pass in progress counted leaves the pass's total stale. The mark is saved once,
+    // before the first removal, so a crash cannot leave a removal without it, and an eviction that removes nothing
+    // leaves the pass whole. A pass that is invalidated already needs no mark.
+    let mut marked = false;
+    let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
+        let Some((cursor_path, cursor)) = pass else {
+            return Ok(());
+        };
+        if marked || cursor.measurement_invalidated || !cursor.completed_stores.contains(&entry.id)
+        {
+            return Ok(());
+        }
+        let stale = MaintainCursor {
+            measurement_invalidated: true,
+            ..cursor.clone()
+        };
+        state::write_maintain_cursor(cursor_path, &stale)?;
+        marked = true;
+        Ok(())
+    };
+    let mut report = stores::apply_gated(
         &mut journal,
         &plan,
         Authority::StandingApproval,
         tracker,
         false,
         &mut |entry| stores::measure_after_with_tracker(entry, docker, tracker),
+        &mut before_removal,
     )
     .map_err(|err| err.to_string())?;
     // The positions rise, so each insertion leaves the earlier ones in place.
@@ -1757,7 +1789,7 @@ fn run_pending_evictions(
         report.stores.insert(position, outcome);
     }
     state::write_pending_evictions(path, &[])?;
-    Ok(Some(report))
+    Ok((Some(report), marked))
 }
 
 /// Records at `path` each Go build cache in `measured` above its budget, for the next run to evict. A store that the

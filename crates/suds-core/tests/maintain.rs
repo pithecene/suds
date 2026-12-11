@@ -1765,8 +1765,8 @@ fn a_pending_cache_that_the_run_cannot_measure_reads_as_not_measured() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
-/// A FIFO in place of the pending evictions fails the run at once, rather than holding the maintenance lock while it
-/// waits for a writer.
+/// A FIFO in place of the pending evictions fails the run before any wait, so the run never holds the maintenance
+/// lock for a writer.
 #[test]
 fn a_fifo_in_place_of_the_pending_evictions_fails_the_run_without_waiting() {
     let fixture = Fixture::new();

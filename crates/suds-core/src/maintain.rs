@@ -1791,7 +1791,7 @@ fn run_pending_evictions(
             if !cursor.measurement_invalidated {
                 let stale = MaintainCursor {
                     measurement_invalidated: true,
-                    ..cursor.clone()
+                    ..(*cursor).clone()
                 };
                 state::write_maintain_cursor(cursor_path, &stale)?;
             }

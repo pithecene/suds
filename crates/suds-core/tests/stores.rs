@@ -2994,10 +2994,7 @@ fn a_stop_ends_a_trims_program_and_its_workers() {
     let root = fs::canonicalize(dir.path()).unwrap();
     // The program names its marker beside itself, so the marker's path passes through no text.
     let begun = root.join("begun");
-    let plan = ccache_trim(
-        &root,
-        "/bin/sleep 60 &\n: > \"$(dirname \"$0\")/begun\"\nwait",
-    );
+    let plan = ccache_trim(&root, "/bin/sleep 60 &\n: > \"${0%/*}/begun\"\nwait");
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let stopping = Arc::clone(&tracker);
     let stopper = std::thread::spawn(move || {
@@ -3029,7 +3026,7 @@ fn a_stop_during_the_gate_holds_the_trims_program() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let ran = root.join("ran");
-    let plan = ccache_trim(&root, ": > \"$(dirname \"$0\")/ran\"");
+    let plan = ccache_trim(&root, ": > \"${0%/*}/ran\"");
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let mut journal = Journal::open(&root.join("journal")).unwrap();
     let report = apply_gated(
@@ -3079,9 +3076,9 @@ fn a_worker_outside_the_trims_group_holds_the_run_only_briefly() {
     // The worker records its own process once it leaves the group, and the program exits only after that.
     let plan = ccache_trim(
         &root,
-        "worker=\"$(dirname \"$0\")/worker\"\n\
+        "worker=\"${0%/*}/worker\"\n\
          /usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", $ARGV[0]) or die; print $f $$; close $f; sleep 60' \"$worker\" &\n\
-         while [ ! -s \"$worker\" ]\ndo\n  sleep 0.1\ndone",
+         waited=0\nwhile [ ! -s \"$worker\" ] && [ $waited -lt 200 ]\ndo\n  /bin/sleep 0.1\n  waited=$((waited + 1))\ndone",
     );
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let (ccache, elapsed) = trim_outcome(&root, &plan, &tracker);

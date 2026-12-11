@@ -4,6 +4,8 @@
 //! for five days. Suds evicts the entries that Go used least recently until
 //! the cache meets its budget (docs/decisions/0007-go-cache-eviction.md).
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ffi::{CStr, CString};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
@@ -32,7 +34,8 @@ pub struct Eviction {
     pub used_since: i64,
 }
 
-/// One entry of the cache that Suds may evict.
+/// One entry of the cache that Suds may evict. Entries order by their last use, then by name.
+#[derive(PartialEq, Eq)]
 struct Candidate {
     used: (i64, i64),
     subdirectory: u8,
@@ -40,6 +43,18 @@ struct Candidate {
     device: i128,
     inode: u64,
     bytes: u64,
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.used, &self.name).cmp(&(other.used, &other.name))
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Eviction {
@@ -173,28 +188,27 @@ impl Eviction {
                 }
             }
         }
-        candidates.sort_by(|a, b| (a.used, &a.name).cmp(&(b.used, &b.name)));
+        if stopped() {
+            return Err(stopped_before_removal());
+        }
+        // A heap yields the least recently used entry first. Building it takes linear time, and each entry leaves
+        // it between two checks of the run's budget, where a full sort would order the whole cache before either.
+        let mut order: BinaryHeap<Reverse<Candidate>> =
+            candidates.into_iter().map(Reverse).collect();
 
         let mut excess = total.saturating_sub(self.budget_bytes);
         let mut failures = 0u64;
         let mut first_failure = None;
         let mut gone = 0u64;
-        for candidate in &candidates {
-            if excess == 0 {
-                break;
-            }
+        while excess > 0 {
             if stopped() {
-                if gone == 0 && first_failure.is_none() {
-                    return Err(stopped_before_removal());
-                }
-                let mut reason =
-                    format!("the run's budget stopped the eviction after {gone} entries went");
-                if let Some(first) = first_failure {
-                    reason = format!("{reason}, and {failures} entries stayed, the first: {first}");
-                }
-                return Err(EvictionFailure::Failed(reason));
+                return Err(stopped_after(gone, failures, first_failure));
             }
-            match evict(&root, candidate, gate) {
+            let Some(Reverse(candidate)) = order.pop() else {
+                break;
+            };
+            match evict(&root, &candidate, gate, stopped) {
+                Err(Stay::Stopped) => return Err(stopped_after(gone, failures, first_failure)),
                 Ok(Outcome::Gone) => {
                     gone += 1;
                     excess = excess.saturating_sub(candidate.bytes);
@@ -239,10 +253,16 @@ impl Eviction {
         };
         let mut total = 0u64;
         #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
-        for entry in Dir::read_from(directory).map_err(failed)? {
+        let mut entries = Dir::read_from(directory).map_err(failed)?;
+        loop {
+            // The check precedes each read of the directory, so a stop admits no further read, and a read that the
+            // check admitted keeps its error.
             if stopped() {
                 return Ok(None);
             }
+            let Some(entry) = entries.next() else {
+                break;
+            };
             let entry = entry.map_err(failed)?;
             let name = entry.file_name();
             if !is_entry_name(name, subdirectory) {
@@ -277,9 +297,25 @@ impl Eviction {
 /// The failure of an eviction that the run's budget stopped before its first removal, so the cache stands as the plan
 /// measured it.
 fn stopped_before_removal() -> EvictionFailure {
-    EvictionFailure::Stopped(
-        "the run's budget stopped the eviction before its first removal".to_owned(),
-    )
+    stopped_after(0, 0, None)
+}
+
+/// The failure of an eviction that the run's budget stopped once `gone` entries went and `failures` stayed, the first
+/// for the reason `first_failure`. With no entry gone, the cache stands as the plan measured it, so the eviction reads
+/// as stopped. Otherwise its size is unknown, so the eviction fails.
+fn stopped_after(gone: u64, failures: u64, first_failure: Option<String>) -> EvictionFailure {
+    let stayed = match first_failure {
+        Some(first) => format!(", and {failures} entries stayed, the first: {first}"),
+        None => String::new(),
+    };
+    if gone == 0 {
+        return EvictionFailure::Stopped(format!(
+            "the run's budget stopped the eviction before any entry went{stayed}"
+        ));
+    }
+    EvictionFailure::Failed(format!(
+        "the run's budget stopped the eviction after {gone} entries went{stayed}"
+    ))
 }
 
 /// Whether a checkout contains `directory`, wherever its path leads. A client
@@ -321,10 +357,17 @@ enum Stay {
     Gate(String),
     /// Suds could not read or remove the entry.
     Removal(String),
+    /// The run's budget stopped the eviction after the entry's checks and before its removal.
+    Stopped,
 }
 
 /// Removes one entry, unless something used or replaced it since Suds read it.
-fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<Outcome, Stay> {
+fn evict(
+    root: &OwnedFd,
+    candidate: &Candidate,
+    gate: &mut Gate<'_>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Outcome, Stay> {
     let Some(directory) = open_subdirectory(root, candidate.subdirectory).map_err(Stay::Removal)?
     else {
         return Ok(Outcome::Kept);
@@ -346,6 +389,10 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
             Found::Absent => return Ok(Outcome::Gone),
             Found::Entry(_) | Found::Other => return Ok(Outcome::Kept),
         }
+    }
+    // The call before the first removal may take long enough for the run's budget to stop, so the check comes last.
+    if stopped() {
+        return Err(Stay::Stopped);
     }
     match rustix::fs::unlinkat(&directory, &candidate.name, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(Outcome::Gone),
@@ -479,13 +526,13 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (root, candidate, path) = collected(dir.path());
         assert_eq!(
-            evict(&root, &candidate, &mut passed_gate()),
+            evict(&root, &candidate, &mut passed_gate(), &|| false),
             Ok(Outcome::Gone)
         );
         assert!(!path.exists());
         // Go may remove the entry first, which frees its space as well.
         assert_eq!(
-            evict(&root, &candidate, &mut passed_gate()),
+            evict(&root, &candidate, &mut passed_gate(), &|| false),
             Ok(Outcome::Gone)
         );
     }
@@ -503,7 +550,7 @@ mod tests {
         // A directory that a process may list and not search names entries
         // whose status the process cannot read.
         fs::set_permissions(parent, fs::Permissions::from_mode(0o400)).unwrap();
-        let outcome = evict(&root, &candidate, &mut passed_gate());
+        let outcome = evict(&root, &candidate, &mut passed_gate(), &|| false);
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(outcome.is_err(), "{outcome:?}");
         assert!(path.exists());
@@ -532,7 +579,7 @@ mod tests {
         let read = file.metadata().unwrap().modified().unwrap();
         file.set_modified(SystemTime::now()).unwrap();
         assert_eq!(
-            evict(&root, &candidate, &mut passed_gate()),
+            evict(&root, &candidate, &mut passed_gate(), &|| false),
             Ok(Outcome::Kept)
         );
 
@@ -542,7 +589,7 @@ mod tests {
         fs::File::open(&staged).unwrap().set_modified(read).unwrap();
         fs::rename(&staged, &path).unwrap();
         assert_eq!(
-            evict(&root, &candidate, &mut passed_gate()),
+            evict(&root, &candidate, &mut passed_gate(), &|| false),
             Ok(Outcome::Kept)
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "another");

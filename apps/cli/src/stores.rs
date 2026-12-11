@@ -237,7 +237,13 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
             vec![
                 label(store),
                 state_label(store.state).to_owned(),
-                size(store.after_bytes.or(store.measured_bytes)),
+                // A trim that ran and failed may have changed the store, so its size is unknown, and the column shows
+                // no figure rather than the measure from before the trim.
+                size(if store.state == TrimState::Failed {
+                    None
+                } else {
+                    store.after_bytes.or(store.measured_bytes)
+                }),
                 size(store.budget_bytes),
                 size(store.deficit_bytes),
                 escape(store.reason.as_deref().unwrap_or("")),

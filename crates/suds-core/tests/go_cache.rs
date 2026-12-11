@@ -427,6 +427,23 @@ fn a_stop_during_the_read_removes_nothing() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
+/// A stop that arrives during the call before the first removal removes nothing, although the call succeeded.
+#[test]
+fn a_stop_during_the_gate_removes_nothing() {
+    let cache = Cache::new();
+    let stale = [cache.entry("76", "d", 50), cache.entry("77", "d", 40)];
+    let stopping = std::cell::Cell::new(false);
+    let outcome = cache.eviction(0).run_bounded(&|| stopping.get(), &mut || {
+        stopping.set(true);
+        Ok(())
+    });
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
 /// A stop after a removal ends the eviction there. The cache no longer stands as the plan measured it, so the eviction
 /// fails and names the entries that went.
 #[test]
@@ -434,11 +451,9 @@ fn a_stop_after_a_removal_fails_and_counts_what_went() {
     let cache = Cache::new();
     let oldest = cache.entry("74", "d", 50);
     let next = cache.entry("75", "d", 40);
-    let removing = std::cell::Cell::new(false);
-    let outcome = cache.eviction(0).run_bounded(&|| removing.get(), &mut || {
-        removing.set(true);
-        Ok(())
-    });
+    let outcome = cache
+        .eviction(0)
+        .run_bounded(&|| !oldest.exists(), &mut || Ok(()));
     assert_eq!(
         outcome,
         Err(EvictionFailure::Failed(

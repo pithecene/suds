@@ -2678,10 +2678,11 @@ fn the_real_node_questions_write_no_file() {
     assert!(!coverage.exists(), "the coverage directory holds a file");
 }
 
-/// The run's budget bounds an eviction of Go's build cache as it bounds every trim. Here the gate cancels the run at
-/// the eviction's first removal, so the eviction stops after that entry, and the store's size reads as unknown.
+/// The run's budget bounds an eviction of Go's build cache as it bounds every trim. Here the gate cancels the run just
+/// before the eviction's first removal, so no entry goes and the store reads as stopped. The eviction charges no entry
+/// to the budget of the scan that follows it.
 #[test]
-fn a_cancelled_run_stops_an_eviction_after_its_current_entry() {
+fn a_run_cancelled_at_the_first_removal_stops_its_eviction() {
     use std::os::unix::fs::MetadataExt;
     use suds_core::go_cache::Eviction;
     use suds_core::organize::native::NativePath;
@@ -2731,13 +2732,7 @@ fn a_cancelled_run_stops_an_eviction_after_its_current_entry() {
     )
     .unwrap();
     let outcome = outcome(&report, "go.build-cache");
-    assert_eq!(outcome.state, TrimState::Failed, "{outcome:?}");
-    assert!(
-        outcome
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("stopped the eviction after 1 entries")),
-        "{outcome:?}"
-    );
-    assert_eq!(entries.iter().filter(|path| path.exists()).count(), 2);
+    assert_eq!(outcome.state, TrimState::Stopped, "{outcome:?}");
+    assert!(entries.iter().all(|path| path.exists()));
+    assert_eq!(tracker.entries_visited(), 0);
 }

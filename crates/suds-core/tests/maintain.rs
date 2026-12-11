@@ -2638,3 +2638,35 @@ fn a_fifo_in_place_of_the_observation_keeps_the_build_state() {
         "{refusals:?}"
     );
 }
+
+/// A Go build cache that `GOCACHE` names through a linked parent is still the cache beneath the workspace, so an
+/// observation that counted the workspaces counted it, and its eviction marks the pass.
+#[test]
+fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let mut fixture = Fixture::new();
+    let workspace = fixture.repo.parent().unwrap().to_path_buf();
+    let (stale, mut pending) = pending_cache_in(&mut fixture, &workspace);
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+    let through_alias = alias.join("go-build");
+    fixture
+        .environment
+        .variables
+        .insert("GOCACHE".to_owned(), through_alias.clone().into());
+    pending.path = suds_core::organize::native::NativePath::new(through_alias);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let cursor = suds_core::state::MaintainCursor {
+        mode: Observe,
+        workspaces_counted: true,
+        ..cursor_of_stores(settings.roots.clone(), Vec::new(), 50 * GIB, Vec::new())
+    };
+    suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(Observe), &cursor)
+        .unwrap();
+    let report = run_over_pending(&fixture, &pending, true, 0).unwrap();
+    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+}

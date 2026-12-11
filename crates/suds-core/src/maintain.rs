@@ -1874,16 +1874,31 @@ impl ObservationGuard {
 }
 
 /// Whether the pass of `cursor` counted the store `entry`. A configured store counts once the pass completes it. A
-/// store beneath a root and outside every checkout also counts in the workspace's own bytes, once the pass counted
+/// store that overlaps a root outside every checkout also counts in the workspace's own bytes, once the pass counted
 /// the workspaces.
 fn counted_store(cursor: &MaintainCursor, entry: &stores::Entry) -> bool {
-    let beneath_a_root = entry.path.as_ref().is_some_and(|path| {
-        cursor
-            .roots
-            .iter()
-            .any(|root| path.as_path().starts_with(root))
-    });
-    cursor.completed_stores.contains(&entry.id) || (cursor.workspaces_counted && beneath_a_root)
+    if cursor.completed_stores.contains(&entry.id) {
+        return true;
+    }
+    cursor.workspaces_counted
+        && entry
+            .path
+            .as_ref()
+            .is_some_and(|path| overlaps_a_root(path.as_path(), &cursor.roots))
+}
+
+/// Whether `store` and one of `roots` overlap on the disk, either one beneath the other. An alias, such as a linked
+/// parent, names one directory by another spelling, so the comparison resolves each side first. That resolution
+/// reads metadata alone and acts on nothing it reaches. A side that does not resolve counts as an overlap, since its
+/// bytes may lie in a workspace.
+fn overlaps_a_root(store: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(store) = std::fs::canonicalize(store) else {
+        return true;
+    };
+    roots.iter().any(|root| match std::fs::canonicalize(root) {
+        Ok(root) => store.starts_with(&root) || root.starts_with(&store),
+        Err(_) => true,
+    })
 }
 
 /// Records at `path` each Go build cache in `measured` above its budget, for the next run to evict. A store that the
@@ -2054,5 +2069,77 @@ mod tests {
             serde_json::json!([{"reason": "helper_limit_reached", "refused": 1}])
         );
         assert_eq!(serialized["budget"]["helper_launches_refused"], 1);
+    }
+
+    /// A state directory under a mode that lets a writer create and rename its files but not open the directory to
+    /// sync it. The superuser opens every directory, so a test holds only for an ordinary user.
+    fn unsyncable(state: &Path) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::fs::symlink_metadata(state).unwrap().uid() == 0 {
+            return false;
+        }
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o300)).unwrap();
+        true
+    }
+
+    /// A removal after the run changed a cursor syncs the state directory again, although an earlier removal of the
+    /// run synced it already.
+    #[test]
+    fn a_changed_cursor_needs_another_sync_before_the_next_removal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut guard = ObservationGuard::new(dir.path().join("maintain-cursor-observe.json"));
+        guard.before_removal(&|_| true).unwrap();
+        if !unsyncable(dir.path()) {
+            return;
+        }
+        let unchanged = guard.before_removal(&|_| true);
+        guard.directory_changed();
+        let changed = guard.before_removal(&|_| true);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unchanged, Ok(()));
+        assert!(
+            changed
+                .as_ref()
+                .is_err_and(|failure| failure.contains("could not sync")),
+            "{changed:?}"
+        );
+    }
+
+    /// A failed reading of the observation refuses every later removal of the run, even once the cursor reads.
+    #[test]
+    fn a_failed_reading_of_the_observation_holds_for_the_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("maintain-cursor-observe.json");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.json"), &path).unwrap();
+        let mut guard = ObservationGuard::new(path.clone());
+        let first = guard.before_removal(&|_| true);
+        std::fs::remove_file(&path).unwrap();
+        let second = guard.before_removal(&|_| true);
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(second, first);
+    }
+
+    /// A store and a root overlap in either orientation, and through a linked spelling of either one.
+    #[test]
+    fn a_store_overlaps_a_root_beneath_above_or_through_a_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = base.join("workspace");
+        let cache = workspace.join("go-build");
+        let shard = cache.join("00");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        assert!(overlaps_a_root(&cache, std::slice::from_ref(&workspace)));
+        assert!(overlaps_a_root(&cache, std::slice::from_ref(&shard)));
+        assert!(overlaps_a_root(
+            &alias.join("go-build"),
+            std::slice::from_ref(&workspace)
+        ));
+        assert!(overlaps_a_root(&cache, &[alias]));
+        assert!(!overlaps_a_root(&cache, &[elsewhere]));
     }
 }

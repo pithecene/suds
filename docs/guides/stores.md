@@ -112,7 +112,13 @@ measures while it trims. Immediately before each program starts, and before
 the first entry of Go's build cache goes, it marks each maintenance pass in
 progress that counted the store, in either mode, and syncs the state
 directory. It refuses the store when it cannot read a pass, write its mark,
-or sync the directory.
+or sync the directory. The mark comes only after the program passes its own
+checks, so a trim that Suds refuses marks nothing.
+
+Each program runs in a process group of its own. An interrupt ends the
+whole group, and the trim then reports no size, since the store may have
+changed. When the program exits, Suds also ends each process that it left
+in its group.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

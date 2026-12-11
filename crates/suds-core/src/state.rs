@@ -362,7 +362,7 @@ pub fn clear_maintain_cursor(path: &Path) -> Result<(), String> {
     remove_if_present(path)
 }
 
-/// Removes the file at `path`, which may already be gone.
+/// Removes the file at `path`, and succeeds where no file stands.
 fn remove_if_present(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),

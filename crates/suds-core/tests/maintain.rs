@@ -1473,9 +1473,9 @@ fn stale_go_cache(root: &Path) -> (PathBuf, Vec<PathBuf>, PathBuf) {
     (cache, stale, recent)
 }
 
-/// Bounded runs over a workspace whose every pass spans several slices still evict Go's build cache: the slice that
-/// measures the cache above its budget leaves the eviction pending, and the next approved run reaches it before its
-/// own scan. The entry that a build used within the idle time stays.
+/// Bounded runs still evict Go's build cache from a workspace whose every pass spans several slices. The slice that
+/// measures the cache above its budget leaves its eviction pending. The next approved run performs it before its own
+/// scan, and the entry that a build used within the idle time stays.
 #[test]
 fn bounded_runs_over_passes_of_several_slices_reach_the_eviction() {
     let mut fixture = Fixture::new();
@@ -1539,57 +1539,54 @@ fn bounded_runs_over_passes_of_several_slices_reach_the_eviction() {
     assert!(stale.iter().all(|path| !path.exists()));
 }
 
-/// The pending eviction of the Go build cache at `cache` under the directory identity `inode`.
-fn pending_eviction(cache: &Path, inode: u64) -> suds_core::state::PendingEviction {
+/// A stale Go build cache beneath the fixture whose eviction is pending, under the cache's own inode plus
+/// `inode_offset`, with settings that give the cache no room.
+fn pending_cache(
+    fixture: &Fixture,
+    standing_approval: bool,
+    inode_offset: u64,
+) -> (Vec<PathBuf>, PathBuf, Settings) {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(cache).unwrap();
-    suds_core::state::PendingEviction {
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let (cache, stale, _) = stale_go_cache(&root);
+    let meta = fs::symlink_metadata(&cache).unwrap();
+    let pending = suds_core::state::PendingEviction {
         id: "go.build-cache".to_owned(),
-        path: suds_core::organize::native::NativePath::new(cache.to_path_buf()),
+        path: suds_core::organize::native::NativePath::new(cache),
         device: meta.dev(),
-        inode,
+        inode: meta.ino() + inode_offset,
         measured_bytes: 4 * 65536,
         measured_at: "2096-10-02T07:06:40Z".to_owned(),
-    }
+    };
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, &[pending]).unwrap();
+    let mut settings = fixture.settings(standing_approval);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    (stale, path, settings)
 }
 
 /// A run without the standing approval runs no pending eviction and keeps it for an approved run.
 #[test]
 fn a_run_without_the_standing_approval_runs_no_pending_eviction() {
-    use std::os::unix::fs::MetadataExt;
     let fixture = Fixture::new();
-    let root = fs::canonicalize(fixture._dir.path()).unwrap();
-    let (cache, stale, _) = stale_go_cache(&root);
-    let path = fixture.directories.maintain_evictions();
-    let inode = fs::symlink_metadata(&cache).unwrap().ino();
-    let pending = vec![pending_eviction(&cache, inode)];
-    suds_core::state::write_pending_evictions(&path, &pending).unwrap();
-    let mut settings = fixture.settings(false);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, path, settings) = pending_cache(&fixture, false, 0);
+    let before = suds_core::state::read_pending_evictions(&path);
     let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
     assert!(report.pending_stores.is_none());
     assert!(stale.iter().all(|path| path.exists()));
-    assert_eq!(suds_core::state::read_pending_evictions(&path), pending);
+    assert_eq!(before.len(), 1);
+    assert_eq!(suds_core::state::read_pending_evictions(&path), before);
 }
 
 /// A pending eviction whose directory another one replaced removes nothing, and ends, so the next slice that measures
 /// the cache decides again.
 #[test]
 fn a_pending_eviction_of_a_replaced_directory_removes_nothing() {
-    use std::os::unix::fs::MetadataExt;
     let fixture = Fixture::new();
-    let root = fs::canonicalize(fixture._dir.path()).unwrap();
-    let (cache, stale, _) = stale_go_cache(&root);
-    let path = fixture.directories.maintain_evictions();
-    let inode = fs::symlink_metadata(&cache).unwrap().ino();
-    let pending = vec![pending_eviction(&cache, inode + 1)];
-    suds_core::state::write_pending_evictions(&path, &pending).unwrap();
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let (stale, path, settings) = pending_cache(&fixture, true, 1);
     let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
     let outcome = &report.pending_stores.unwrap().stores[0];
     assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
     assert!(stale.iter().all(|path| path.exists()));
-    assert!(suds_core::state::read_pending_evictions(&path).is_empty());
     assert!(!path.exists());
 }

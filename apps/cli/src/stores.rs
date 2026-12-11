@@ -262,6 +262,7 @@ mod tests {
     use crate::table::format_bytes;
 
     const MEASURED: u64 = 3 * 1024 * 1024 * 1024;
+    const BUDGET: u64 = 1024 * 1024 * 1024;
 
     fn outcome(store: &str, state: TrimState) -> StoreOutcome {
         StoreOutcome {
@@ -271,7 +272,7 @@ mod tests {
             reason: None,
             measured_bytes: Some(MEASURED),
             after_bytes: None,
-            budget_bytes: None,
+            budget_bytes: Some(BUDGET),
             deficit_bytes: None,
         }
     }
@@ -287,15 +288,25 @@ mod tests {
         let mut out = Vec::new();
         write_store_outcomes(&mut out, &stores).unwrap();
         let printed = String::from_utf8(out).unwrap();
-        let row = |store: &str| {
-            printed
+        // The table parts its cells with two spaces at least, and no cell here holds two spaces in a row.
+        let cells = |start: &str| -> Vec<String> {
+            let line = printed
                 .lines()
-                .find(|line| line.starts_with(store))
-                .unwrap()
-                .to_owned()
+                .find(|line| line.starts_with(start))
+                .unwrap();
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .map(str::to_owned)
+                .collect()
         };
-        let measure = format_bytes(MEASURED);
-        assert!(!row("failed-store").contains(&measure), "{printed}");
-        assert!(row("stopped-store").contains(&measure), "{printed}");
+        assert_eq!(cells("STORE")[2], "MEASURED", "{printed}");
+        assert_eq!(cells("failed-store")[2], "-", "{printed}");
+        assert_eq!(
+            cells("stopped-store")[2],
+            format_bytes(MEASURED),
+            "{printed}"
+        );
+        assert_eq!(cells("failed-store")[3], format_bytes(BUDGET), "{printed}");
     }
 }

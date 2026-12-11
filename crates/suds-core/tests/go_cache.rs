@@ -469,6 +469,10 @@ fn a_stop_after_a_removal_fails_and_counts_what_went() {
 #[test]
 fn a_stop_after_a_failed_removal_reads_as_stopped_and_keeps_the_failure() {
     use std::os::unix::fs::PermissionsExt;
+    // A privileged process removes an entry from a directory that it cannot write, so the fixture fails no removal.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
     let cache = Cache::new();
     let locked = cache.entry("78", "d", 50);
     let directory = cache.path.join("78");
@@ -492,6 +496,11 @@ fn a_stop_after_a_failed_removal_reads_as_stopped_and_keeps_the_failure() {
     let Err(EvictionFailure::Stopped(reason)) = outcome else {
         panic!("{outcome:?}");
     };
+    let name = locked.file_name().unwrap().to_string_lossy().into_owned();
     assert!(reason.contains("1 entries stayed"), "{reason}");
+    assert!(
+        reason.contains(&format!("could not remove {name}")),
+        "{reason}"
+    );
     assert!(locked.exists());
 }

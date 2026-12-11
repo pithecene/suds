@@ -198,7 +198,10 @@ impl Eviction {
                 }
             }
         }
-
+        // A stop during the last read leaves no removal loop to notice it where the cache already fits its budget.
+        if stopped() {
+            return Err(stopped_before_removal());
+        }
         let mut excess = total.saturating_sub(self.budget_bytes);
         let mut failures = 0u64;
         let mut first_failure = None;
@@ -597,6 +600,36 @@ mod tests {
             Ok(Outcome::Kept)
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "another");
+    }
+
+    /// A stop that arrives once the read ends reads as stopped, also where the cache already fits its budget and no
+    /// removal would ask again. The checks of the read alone come first, so the stop arrives at the check after them.
+    #[test]
+    fn a_stop_after_the_read_of_a_cache_within_its_budget_reads_as_stopped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (root, _, path) = collected(dir.path());
+        let eviction = Eviction::of(dir.path(), u64::MAX, i64::MAX).unwrap();
+        let reads = std::cell::Cell::new(0u32);
+        let mut candidates = BinaryHeap::new();
+        for subdirectory in 0..=u8::MAX {
+            if let Some(directory) = open_subdirectory(&root, subdirectory).unwrap() {
+                let read = eviction.collect(&directory, subdirectory, &mut candidates, &|| {
+                    reads.set(reads.get() + 1);
+                    false
+                });
+                assert_eq!(read.map(|total| total.is_some()), Ok(true));
+            }
+        }
+        let checks = std::cell::Cell::new(0u32);
+        let outcome = eviction.evict_from(&root, &mut passed_gate(), &|| {
+            checks.set(checks.get() + 1);
+            checks.get() > reads.get()
+        });
+        assert!(
+            matches!(outcome, Err(EvictionFailure::Stopped(_))),
+            "{outcome:?}"
+        );
+        assert!(path.exists());
     }
 }
 

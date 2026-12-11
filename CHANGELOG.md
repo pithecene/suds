@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A build-state release binds only the checkout that its client verified**: `suds release --build-state --expect-entry DEVICE:INODE:SIZE:SECONDS:NANOSECONDS` names the revision of the `.git` entry that the client verified and holds open. For a linked worktree, `--expect-gitdir POINTER` names the pointer that the client checked. Suds refuses the release and records nothing when the entry or its pointer differs. Without the options, a release binds the checkout that stands at the path, as before.
+
 ## [0.1.14] - 2026-12-10
 
 ### Added

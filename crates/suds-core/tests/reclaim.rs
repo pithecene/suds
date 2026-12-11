@@ -667,6 +667,7 @@ fn removes_build_state_that_each_claimant_released_and_keeps_the_claimed_checkou
         &fixture.linked,
         "bosun",
         Some("wf-1"),
+        None,
         0,
     )
     .unwrap();
@@ -1813,6 +1814,7 @@ fn released_build_state(fixture: &Fixture) {
         &fixture.linked,
         "bosun",
         Some("wf-1"),
+        None,
         0,
     )
     .unwrap();

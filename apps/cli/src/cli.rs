@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use suds_core::registry::ExpectedEntry;
 
 /// Local-first environment manager for developer workstations.
 ///
@@ -121,6 +122,27 @@ pub struct HoldArgs {
     /// build state again.
     #[arg(long, conflicts_with_all = ["claim_ended", "landed"])]
     pub build_state: bool,
+
+    /// With `release --build-state`, the revision of the `.git` entry that the
+    /// client checked and holds open until the release returns. Suds refuses
+    /// the release when the entry at the checkout's `.git` differs in any field.
+    #[arg(
+        long,
+        value_name = "DEVICE:INODE:SIZE:SECONDS:NANOSECONDS",
+        requires = "build_state"
+    )]
+    pub expect_entry: Option<ExpectedEntry>,
+
+    /// With `--expect-entry`, the bytes after `gitdir: ` that the client read
+    /// from the open `.git` file. Suds refuses the release when the file holds
+    /// another pointer.
+    #[arg(
+        long,
+        value_name = "POINTER",
+        requires = "expect_entry",
+        allow_hyphen_values = true
+    )]
+    pub expect_gitdir: Option<OsString>,
 }
 
 #[derive(Debug, Args)]

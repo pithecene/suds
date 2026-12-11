@@ -202,6 +202,151 @@ fn a_release_of_the_build_state_binds_the_checkout_and_states_nothing_else() {
 }
 
 #[test]
+fn a_release_of_the_build_state_binds_only_the_expected_entry() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
+    fs::create_dir_all(fixture.root.join("workspace/.git")).unwrap();
+    let meta = fs::symlink_metadata(fixture.root.join("workspace/.git")).unwrap();
+    let revision = |inode: u64| {
+        format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            inode,
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        )
+    };
+    let entry = revision(meta.ino());
+    let other = revision(meta.ino() + 1);
+    let two_fields = format!("{}:{}", meta.dev(), meta.ino());
+    for refused in [
+        &["release", "--expect-entry", &entry][..],
+        &["release", "--build-state", "--expect-entry", "1"],
+        &["release", "--build-state", "--expect-entry", &two_fields],
+        &["release", "--build-state", "--expect-entry", &other],
+    ] {
+        assert!(!hold(refused).status.success(), "{refused:?}");
+    }
+    let mismatch = hold(&["release", "--build-state", "--expect-entry", &other]);
+    assert!(text(&mismatch.stderr).contains("changed after its check"));
+    let released = hold(&["release", "--build-state", "--expect-entry", &entry]);
+    assert!(released.status.success(), "{}", text(&released.stderr));
+    let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();
+    assert_eq!(record["build_state"]["inode"], meta.ino());
+}
+
+#[test]
+fn a_release_of_a_linked_worktree_binds_only_the_expected_pointer() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let hold = |arguments: &[&str]| client(&fixture.root, arguments, "workspace");
+    fs::create_dir_all(fixture.root.join("workspace")).unwrap();
+    let git = fixture.root.join("workspace/.git");
+    fs::write(&git, "gitdir: /main/.git/worktrees/workspace\n").unwrap();
+    let meta = fs::symlink_metadata(&git).unwrap();
+    let entry = format!(
+        "{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    let pointer = "/main/.git/worktrees/workspace";
+    for refused in [
+        &["release", "--build-state", "--expect-gitdir", pointer][..],
+        &[
+            "release",
+            "--build-state",
+            "--expect-entry",
+            &entry,
+            "--expect-gitdir",
+            "/main/.git/worktrees/another",
+        ],
+    ] {
+        assert!(!hold(refused).status.success(), "{refused:?}");
+    }
+    let released = hold(&[
+        "release",
+        "--build-state",
+        "--expect-entry",
+        &entry,
+        "--expect-gitdir",
+        pointer,
+    ]);
+    assert!(released.status.success(), "{}", text(&released.stderr));
+    let record: serde_json::Value = serde_json::from_slice(&released.stdout).unwrap();
+    assert_eq!(record["build_state"]["inode"], meta.ino());
+}
+
+#[test]
+fn a_pointer_may_lead_with_a_hyphen_or_hold_any_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.join("workspace")).unwrap();
+    let git = fixture.root.join("workspace/.git");
+    let pointers: [&[u8]; 2] = [b"-repo/.git/worktrees/w", b"/main/\xff/.git/worktrees/w"];
+    for pointer in pointers {
+        let mut content = b"gitdir: ".to_vec();
+        content.extend_from_slice(pointer);
+        content.push(b'\n');
+        fs::write(&git, &content).unwrap();
+        let meta = fs::symlink_metadata(&git).unwrap();
+        let entry = format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        );
+        let release = |pointer: &[u8]| {
+            Command::new(env!("CARGO_BIN_EXE_suds"))
+                .args(["release", "--build-state", "--expect-entry", &entry])
+                .arg("--expect-gitdir")
+                .arg(OsStr::from_bytes(pointer))
+                .args(["--checkout", "workspace", "--client", "session"])
+                .current_dir(&fixture.root)
+                .env("HOME", fixture.root.join("home"))
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap()
+        };
+        if pointer.contains(&0xff) {
+            // The bytes 0xfe and 0xff read alike once converted lossily, yet
+            // name different native paths, so the comparison must keep the bytes.
+            let other: Vec<u8> = pointer
+                .iter()
+                .map(|&byte| if byte == 0xff { 0xfe } else { byte })
+                .collect();
+            let refused = release(&other);
+            assert!(!refused.status.success());
+            let message = text(&refused.stderr);
+            assert!(
+                message.contains("\"/main/\\xfe/.git/worktrees/w\""),
+                "{message}"
+            );
+            assert!(refused.stdout.is_empty());
+        }
+        let released = release(pointer);
+        assert!(
+            released.status.success(),
+            "{}: {}",
+            String::from_utf8_lossy(pointer),
+            text(&released.stderr)
+        );
+    }
+}
+
+#[test]
 fn prints_the_claim_on_each_candidate() {
     let fixture = Fixture::new();
     fixture.project("named");

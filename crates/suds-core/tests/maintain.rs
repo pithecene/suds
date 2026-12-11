@@ -291,7 +291,7 @@ fn reclaims_under_the_standing_approval_and_records_that_authority() {
     let reclaim = report.reclaim.unwrap();
     assert_eq!(reclaim.authority, Authority::StandingApproval);
     assert_eq!(reclaim.removals.len(), 1);
-    assert!(reclaim.removals[0].removed);
+    assert!(reclaim.removals[0].removed, "{:?}", reclaim.removals);
     assert!(!fixture.repo.join("target").exists());
     assert!(fixture.repo.join("Cargo.toml").exists());
     assert!(report.stores.unwrap().trims.is_empty());
@@ -2367,19 +2367,105 @@ fn a_failed_sync_of_a_marked_observation_keeps_the_build_state() {
     assert!(refused, "{result:?}");
 }
 
-/// A crash after the mark and before the removal leaves the observation's pass marked and the cache whole. That pass
-/// ends without a complete reading, and the next pass measures the cache and completes.
+/// A removal interrupted after the mark reached the observation's pass, here by a sync that fails, leaves the pass
+/// marked and the build state whole. The observation then resumes that pass, which ends without a complete reading,
+/// and its next pass completes.
 #[test]
-fn a_mark_whose_removal_never_ran_holds_only_its_own_pass() {
-    let mut fixture = Fixture::new();
-    unfinished_pass_workspace(&mut fixture);
+fn an_interrupted_removal_leaves_its_mark_and_the_next_pass_completes() {
+    use std::os::unix::fs::MetadataExt;
+    use suds_core::state::MaintainCursorMode::Observe;
+    let fixture = Fixture::new();
     let settings = fixture.settings(true);
-    counted_observation(&fixture, &settings, Vec::new(), Vec::new(), true);
+    counted_observation(
+        &fixture,
+        &settings,
+        Vec::new(),
+        vec![fixture.repo.clone()],
+        false,
+    );
+    let state = fixture.directories.state.clone();
+    // The superuser opens every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
+    // Without the right to read the state directory, the mark's write succeeds and the sync after it fails.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = maintain(&settings, &fixture.context(&Git::default()));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(fixture.repo.join("target").exists(), "{result:?}");
+    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
     let marked = observe_to_the_pass_end(&fixture, &settings);
     assert!(marked.iter().all(|complete| !complete), "{marked:?}");
-    observe_one_slice(&fixture, &settings);
-    let next = observe_to_the_pass_end(&fixture, &settings);
-    assert_eq!(next.last(), Some(&true), "{next:?}");
+    assert!(observe_one_slice(&fixture, &settings).pressure.complete);
+}
+
+/// A run that completes its pass alone reaches its stores phase, and its eviction there marks the observation's pass
+/// that counted the cache before the first removal.
+#[test]
+fn the_stores_phase_marks_an_observation_that_counted_the_cache() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let mut fixture = Fixture::new();
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let (cache, stale, _) = stale_go_cache(&root);
+    fixture
+        .environment
+        .variables
+        .insert("GOCACHE".to_owned(), cache.into());
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    counted_observation(
+        &fixture,
+        &settings,
+        vec!["go.build-cache".to_owned()],
+        Vec::new(),
+        false,
+    );
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    assert!(report.pending_stores.is_none());
+    let stores = report.stores.unwrap();
+    let outcome = stores
+        .stores
+        .iter()
+        .find(|outcome| outcome.store == "go.build-cache")
+        .unwrap();
+    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+}
+
+/// An observation's pass that Suds cannot read could resume once it can, so a reclaiming run removes nothing that the
+/// pass might have counted.
+#[test]
+fn an_unreadable_observation_keeps_the_build_state() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    counted_observation(
+        &fixture,
+        &settings,
+        Vec::new(),
+        vec![fixture.repo.clone()],
+        false,
+    );
+    let path = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
+    // The superuser reads every file, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&path).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = maintain(&settings, &fixture.context(&Git::default()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(fixture.repo.join("target").exists(), "{result:?}");
+    let refused = read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .any(|record| {
+            matches!(record.event, Event::RemovalRefused { ref reason, .. }
+                if reason.contains("could not read"))
+        });
+    assert!(refused, "{result:?}");
 }
 
 /// Reclaiming runs whose pending eviction removes nothing leave the observation's pass unmarked, so the observation
@@ -2413,4 +2499,32 @@ fn reclaiming_runs_that_remove_nothing_let_an_observation_finish_complete() {
     assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
     let readings = observe_to_the_pass_end(&fixture, &settings);
     assert_eq!(readings.last(), Some(&true), "{readings:?}");
+}
+
+/// A run that finds no pass that counted its removal still syncs the state directory first, so an earlier run's
+/// retirement of a pass cannot turn back after a power loss that keeps the removal. A failed sync keeps the build
+/// state.
+#[test]
+fn a_removal_waits_until_the_state_directory_syncs() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(true);
+    fs::create_dir_all(&fixture.directories.state).unwrap();
+    let state = fixture.directories.state.clone();
+    // The superuser opens every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = maintain(&settings, &fixture.context(&Git::default()));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(fixture.repo.join("target").exists(), "{result:?}");
+    let refused = read(&fixture.directories.journal())
+        .unwrap()
+        .into_iter()
+        .any(|record| {
+            matches!(record.event, Event::RemovalRefused { ref reason, .. }
+                if reason.contains("could not sync"))
+        });
+    assert!(refused, "{result:?}");
 }

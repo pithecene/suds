@@ -1023,9 +1023,11 @@ fn maintain_locked(
     let cursor_path = context.directories.maintain_cursor(cursor_mode);
     // Only a reclaiming run removes anything, and each of its removals first marks the observation's pass stale when
     // that pass counted what the removal changes.
-    let observation_path = context
-        .directories
-        .maintain_cursor(MaintainCursorMode::Observe);
+    let mut observation = ObservationGuard::new(
+        context
+            .directories
+            .maintain_cursor(MaintainCursorMode::Observe),
+    );
     // The pressure counts every root and every store, so the audit covers each of them. The audit refuses a root that
     // left its place before any removal, and it reads the free space before this run changed it.
     let others: Vec<_> = settings
@@ -1052,7 +1054,7 @@ fn maintain_locked(
             existing_cursor
                 .as_ref()
                 .map(|cursor| (cursor_path.as_path(), cursor)),
-            &observation_path,
+            &mut observation,
         )?
     } else {
         (None, false)
@@ -1493,9 +1495,8 @@ fn maintain_locked(
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
     let mut observe_bounded = || Liveness::observe_with_runner(&helper_runner);
-    let mut observation_marked = false;
     let mut before_removal = |candidate: &Candidate| {
-        mark_observation(&observation_path, &mut observation_marked, &|cursor| {
+        observation.before_removal(&|cursor| {
             cursor
                 .completed_checkouts
                 .iter()
@@ -1598,7 +1599,6 @@ fn maintain_locked(
         };
         let stores_plan = stores::plan_stores(&scan, &inputs);
         let docker = &context.programs.docker;
-        let mut stores_marked = false;
         report.stores = Some(
             stores::apply_gated(
                 &mut journal,
@@ -1608,9 +1608,8 @@ fn maintain_locked(
                 false,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
                 &mut |entry| {
-                    mark_observation(&observation_path, &mut stores_marked, &|cursor| {
-                        cursor.completed_stores.contains(&entry.id)
-                    })
+                    observation
+                        .before_removal(&|cursor| cursor.completed_stores.contains(&entry.id))
                 },
             )
             .map_err(|err| err.to_string())?,
@@ -1714,7 +1713,7 @@ fn run_pending_evictions(
     tracker: &Arc<BudgetTracker>,
     path: &Path,
     pass: Option<(&Path, &MaintainCursor)>,
-    observation_path: &Path,
+    observation: &mut ObservationGuard,
 ) -> Result<(Option<StoresReport>, bool), String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
@@ -1784,7 +1783,6 @@ fn run_pending_evictions(
     // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark. The
     // run's own pass and the observation's pass each take the mark where they counted the cache.
     let mut marked = false;
-    let mut observation_marked = false;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
         if let Some((cursor_path, cursor)) = pass
             && !marked
@@ -1800,9 +1798,7 @@ fn run_pending_evictions(
             state::sync_parent(cursor_path)?;
             marked = true;
         }
-        mark_observation(observation_path, &mut observation_marked, &|cursor| {
-            cursor.completed_stores.contains(&entry.id)
-        })
+        observation.before_removal(&|cursor| cursor.completed_stores.contains(&entry.id))
     };
     let mut report = stores::apply_gated(
         &mut journal,
@@ -1822,17 +1818,51 @@ fn run_pending_evictions(
     Ok((Some(report), marked))
 }
 
-/// Marks the observation's pass at `path` stale before a reclaiming run's removal, where `counted` shows that the pass
-/// counted what the removal changes. One mark serves the rest of the run, and a failure refuses the removal.
-fn mark_observation(
-    path: &Path,
-    marked: &mut bool,
-    counted: &dyn Fn(&MaintainCursor) -> bool,
-) -> Result<(), String> {
-    if !*marked {
-        *marked = state::mark_pass_stale(path, counted)?;
+/// The observation's pass as a reclaiming run's removals find it. The maintenance lock keeps every other run from
+/// changing the pass, so one reading serves the whole run.
+struct ObservationGuard {
+    path: PathBuf,
+    /// The pass, once a removal read it, or none where no pass stands.
+    pass: Option<Option<MaintainCursor>>,
+    /// Whether the state directory holds every change to the cursors durably.
+    synced: bool,
+}
+
+impl ObservationGuard {
+    fn new(path: PathBuf) -> Self {
+        ObservationGuard {
+            path,
+            pass: None,
+            synced: false,
+        }
     }
-    Ok(())
+
+    /// Runs immediately before a removal. Where `counted` shows that the observation's pass counted what the removal
+    /// changes, the pass takes the stale mark. The state directory then syncs, so neither that mark nor an earlier
+    /// run's unsynced retirement or replacement of a cursor can turn back after a power loss that keeps the removal.
+    /// A failure refuses the removal.
+    fn before_removal(&mut self, counted: &dyn Fn(&MaintainCursor) -> bool) -> Result<(), String> {
+        if self.pass.is_none() {
+            self.pass = Some(state::read_maintain_cursor_before_removal(&self.path)?);
+        }
+        if let Some(Some(cursor)) = self.pass.as_mut()
+            && !cursor.measurement_invalidated
+            && counted(cursor)
+        {
+            let stale = MaintainCursor {
+                measurement_invalidated: true,
+                ..cursor.clone()
+            };
+            state::write_maintain_cursor(&self.path, &stale)?;
+            *cursor = stale;
+            self.synced = false;
+        }
+        if !self.synced {
+            state::sync_parent(&self.path)?;
+            self.synced = true;
+        }
+        Ok(())
+    }
 }
 
 /// Records at `path` each Go build cache in `measured` above its budget, for the next run to evict. A store that the

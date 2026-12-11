@@ -358,8 +358,12 @@ pub fn write_pending_evictions(path: &Path, stores: &[PendingEviction]) -> Resul
 /// Reads the maintenance progress cursor at `path`, returning `None` if absent
 /// or unreadable so a damaged cursor resets to a fresh pass.
 pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
-    let text = fs::read(path).ok()?;
-    let cursor: MaintainCursor = serde_json::from_slice(&text).ok()?;
+    parse_maintain_cursor(&fs::read(path).ok()?)
+}
+
+/// The cursor that `text` holds, or `None` for a damaged one, which resets to a fresh pass.
+fn parse_maintain_cursor(text: &[u8]) -> Option<MaintainCursor> {
+    let cursor: MaintainCursor = serde_json::from_slice(text).ok()?;
     // A store states a size or the reason it has none, never both and never neither, so a cursor that breaks
     // that rule resets like any damaged cursor.
     let consistent = cursor
@@ -367,6 +371,29 @@ pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
         .iter()
         .all(|measure| measure.allocated_bytes.is_some() != measure.unmeasured_reason.is_some());
     (cursor.schema == MAINTAIN_CURSOR_SCHEMA && consistent).then_some(cursor)
+}
+
+/// Reads the cursor at `path` before a removal, which the cursor's answer may authorize. A missing or damaged cursor
+/// holds no pass that a later run resumes, so it reads as none. Any other failure, a link, a FIFO, or another file
+/// that is no regular file is an error, since a pass that Suds cannot read now could resume once it can.
+pub fn read_maintain_cursor_before_removal(path: &Path) -> Result<Option<MaintainCursor>, String> {
+    let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
+    let mut file = match OpenOptions::new()
+        .read(true)
+        // A FIFO in place of the cursor would hold the maintenance lock open, so the open never waits for a writer.
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failed(err)),
+    };
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).map_err(failed)?;
+    Ok(parse_maintain_cursor(&text))
 }
 
 /// Atomically writes `cursor` to `path`.
@@ -388,30 +415,6 @@ pub fn sync_parent(path: &Path) -> Result<(), String> {
         .open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|err| format!("could not sync {}: {err}", parent.display()))
-}
-
-/// Marks the pass at `path` stale when `counted` holds for it, before a removal changes what the pass counted. The
-/// mark and a sync of its directory both precede the removal, so a power loss cannot keep the removal without the mark.
-/// The sync also covers a mark that an earlier run saved without one. Returns whether a pass at `path` counted it.
-pub fn mark_pass_stale(
-    path: &Path,
-    counted: &dyn Fn(&MaintainCursor) -> bool,
-) -> Result<bool, String> {
-    let Some(cursor) = read_maintain_cursor(path) else {
-        return Ok(false);
-    };
-    if !counted(&cursor) {
-        return Ok(false);
-    }
-    if !cursor.measurement_invalidated {
-        let stale = MaintainCursor {
-            measurement_invalidated: true,
-            ..cursor
-        };
-        write_maintain_cursor(path, &stale)?;
-    }
-    sync_parent(path)?;
-    Ok(true)
 }
 
 /// Removes any maintenance progress cursor at `path`.

@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::arena;
 use crate::budget::{self, Budget, BudgetTracker, ExecutionOutcome, StopCause};
 use crate::clones::Counted;
-use crate::coordination::{self, ObservationGuard, counted_checkout, counted_store};
+use crate::coordination::{self, ObservationGuard, Pass, counted_removal, counted_store};
 use crate::development::{self, DevelopmentScan, Environment, SliceResume, Store, StoreStatus};
 use crate::model::{ReportStatus, TraversalError};
 use crate::organize::journal::Journal;
@@ -1497,7 +1497,13 @@ fn maintain_locked(
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
     let mut observe_bounded = || Liveness::observe_with_runner(&helper_runner);
     let mut before_removal = |candidate: &Candidate| {
-        observation.before_removal(&|cursor| counted_checkout(cursor, candidate.checkout.as_path()))
+        observation.before_removal(&|pass| {
+            counted_removal(
+                pass,
+                candidate.path.as_path(),
+                &[candidate.checkout.as_path()],
+            )
+        })
     };
     let conditions = Conditions {
         authority: Authority::StandingApproval,
@@ -1603,7 +1609,7 @@ fn maintain_locked(
                 &tracker,
                 false,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
-                &mut |entry| observation.before_removal(&|cursor| counted_entry(cursor, entry)),
+                &mut |entry| observation.before_removal(&|pass| counted_entry(pass, entry)),
             )
             .map_err(|err| err.to_string())?,
         );
@@ -1776,10 +1782,11 @@ fn run_pending_evictions(
     // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark. The
     // run's own pass and the observation's pass each take the mark where they counted the cache.
     let mut marked = false;
+    let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        if let Some((cursor_path, cursor)) = pass
+        if let Some((cursor_path, cursor, judged)) = &own
             && !marked
-            && counted_entry(cursor, entry)?
+            && counted_entry(judged, entry)?
         {
             if !cursor.measurement_invalidated {
                 let stale = MaintainCursor {
@@ -1791,7 +1798,7 @@ fn run_pending_evictions(
             state::sync_parent(cursor_path)?;
             marked = true;
         }
-        observation.before_removal(&|cursor| counted_entry(cursor, entry))
+        observation.before_removal(&|judged| counted_entry(judged, entry))
     };
     let mut report = stores::apply_gated(
         &mut journal,
@@ -1811,10 +1818,10 @@ fn run_pending_evictions(
     Ok((Some(report), marked))
 }
 
-/// Whether the pass of `cursor` counted the store of the plan's `entry`.
-fn counted_entry(cursor: &MaintainCursor, entry: &stores::Entry) -> Result<bool, String> {
+/// Whether `pass` counted the store of the plan's `entry`.
+fn counted_entry(pass: &Pass, entry: &stores::Entry) -> Result<bool, String> {
     counted_store(
-        cursor,
+        pass,
         &entry.id,
         entry.path.as_ref().map(|path| path.as_path()),
         entry.identity,

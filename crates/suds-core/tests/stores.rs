@@ -2834,13 +2834,21 @@ fn coordinated() -> Coordinated {
 /// A store of ccache at its own directory, and the ccache whose trim copies the observation's pass to `copied` as
 /// the trim starts.
 fn ccache_trim_copying(root: &Path, observation: &Path, copied: &Path) -> StoresPlan {
+    let body = format!(
+        "/bin/cat \"{}\" > \"{}\"",
+        observation.display(),
+        copied.display()
+    );
+    ccache_trim(root, &body)
+}
+
+/// A store of ccache at its own directory, and the ccache whose trim runs the shell commands `body`.
+fn ccache_trim(root: &Path, body: &str) -> StoresPlan {
     let store_path = root.join("ccache-store");
     fs::create_dir_all(&store_path).unwrap();
     let ccache = root.join("ccache");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\n/bin/cat \"{}\" > \"{}\"\n",
-        observation.display(),
-        copied.display()
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\n{body}\n"
     );
     program(&ccache, &script, "755");
     let mut scanned = scan(vec![store(
@@ -2946,4 +2954,70 @@ fn a_persons_trim_refuses_its_store_while_the_observation_cannot_be_read() {
     assert!(ccache.reason.is_some(), "{ccache:?}");
     assert_ne!(ccache.state, TrimState::Freed);
     assert!(!copied.exists());
+}
+
+/// A trim that its own checks refuse changes nothing, so it leaves the pass that counted its store unmarked.
+#[test]
+fn a_trim_that_its_checks_refuse_leaves_the_pass_unmarked() {
+    use suds_core::state::MaintainCursorMode::Observe;
+    let dir = TempDir::new().unwrap();
+    let (root, state) = root_and_state(&dir);
+    suds_core::state::write_maintain_cursor(
+        &state.maintain_cursor(Observe),
+        &pass_through_ccache(Observe),
+    )
+    .unwrap();
+    let copied = root.join("copied");
+    let plan = ccache_trim_copying(&root, &state.maintain_cursor(Observe), &copied);
+    // Another file takes the place of the program that the plan bound.
+    fs::remove_file(root.join("ccache")).unwrap();
+    program(&root.join("ccache"), "#!/bin/sh\nexit 0\n", "755");
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut Mutation::begin(&state).unwrap(),
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    assert_ne!(outcome(&report, "ccache.cache").state, TrimState::Freed);
+    let pass = suds_core::state::read_maintain_cursor(&state.maintain_cursor(Observe)).unwrap();
+    assert!(!pass.measurement_invalidated);
+}
+
+/// A trim's program holds the maintenance lock while it runs, so a stop of the run ends a program that would run on.
+#[test]
+fn a_stop_ends_a_trims_program() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let plan = ccache_trim(&root, "exec /bin/sleep 60");
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let stopping = Arc::clone(&tracker);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stopping.cancel();
+    });
+    let started = std::time::Instant::now();
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    stopper.join().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    let ccache = outcome(&report, "ccache.cache");
+    assert_eq!(ccache.state, TrimState::Failed, "{ccache:?}");
+    assert!(
+        ccache
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("stopped")),
+        "{ccache:?}"
+    );
 }

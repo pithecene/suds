@@ -564,7 +564,11 @@ impl Trim {
             .any(|line| line.trim_end().ends_with(&refusal))
     }
 
-    fn run(&self, tracker: &Arc<BudgetTracker>) -> Result<(), TrimFailure> {
+    fn run(
+        &self,
+        tracker: &Arc<BudgetTracker>,
+        before_start: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), TrimFailure> {
         // The plan checked the directories, and a link may have appeared
         // since, so the run checks them again before the program starts.
         if let Some(reason) = self.refusal() {
@@ -598,12 +602,22 @@ impl Trim {
                 "the plan bound no program to the trim, so the run starts none".to_owned(),
             ));
         };
+        // Every check passed, so the trim will start its program. Only now may a pass in progress take the mark, which
+        // a trim that Suds refused would spend for nothing.
+        before_start().map_err(TrimFailure::Refused)?;
         let program = PathBuf::from(command.get_program());
-        let output = command.output().map_err(|err| {
-            TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
-        })?;
-        let errors = String::from_utf8_lossy(&output.stderr);
-        if output.status.success() {
+        let (status, errors) =
+            run_until_stopped(&mut command, tracker).map_err(|failure| match failure {
+                Waited::Launch(err) => {
+                    TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
+                }
+                Waited::Stopped => TrimFailure::Run(format!(
+                    "the run's budget stopped {} while it ran, so the store's size is unknown",
+                    self.display()
+                )),
+            })?;
+        let errors = String::from_utf8_lossy(&errors);
+        if status.success() {
             Ok(())
         } else if self.shim_refused(&errors) {
             // The shim of a version manager refused to start the program, so the program itself never ran.
@@ -620,6 +634,58 @@ impl Trim {
             )))
         }
     }
+}
+
+/// Why the wait for a trim's program ended without the program's own exit.
+enum Waited {
+    /// The program could not start.
+    Launch(std::io::Error),
+    /// The run's budget stopped, and Suds ended the program.
+    Stopped,
+}
+
+/// Runs `command` until it exits or `tracker` stops, and returns its status and what it wrote to standard error. A
+/// trim may run long, so the wait asks the run's budget again and again, and a stop ends the program. The program
+/// holds the maintenance lock while it runs, so a program that never exits must not hold it past a stop.
+fn run_until_stopped(
+    command: &mut Command,
+    tracker: &BudgetTracker,
+) -> Result<(std::process::ExitStatus, Vec<u8>), Waited> {
+    use std::io::Read;
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(Waited::Launch)?;
+    // A reader drains standard error as the program writes it, since a full pipe would stall the program.
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut errors = Vec::new();
+        if let Some(stream) = stderr.as_mut() {
+            let _ = stream.read_to_end(&mut errors);
+        }
+        errors
+    });
+    let status = loop {
+        if tracker.is_stopped() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(Waited::Stopped);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(Waited::Launch(err));
+            }
+        }
+    };
+    let errors = reader.join().unwrap_or_default();
+    Ok((status, errors))
 }
 
 /// What the shim that mise writes prints when it names no version of its program outside a project.
@@ -2550,9 +2616,7 @@ fn run_trim(
                 crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
                 crate::go_cache::EvictionFailure::Stopped(reason) => TrimFailure::Stopped(reason),
             }),
-        Decision::Trim { trim } => before_removal(entry)
-            .map_err(TrimFailure::Refused)
-            .and_then(|()| trim.run(tracker)),
+        Decision::Trim { trim } => trim.run(tracker, &mut || before_removal(entry)),
         _ => Ok(()),
     };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.

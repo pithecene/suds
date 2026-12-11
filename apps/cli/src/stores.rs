@@ -71,11 +71,11 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         return planned(emit(args.format, &plan, write_plan));
     }
 
+    // A trim changes what a maintenance pass measures, so it waits for any maintenance run and marks each pass that
+    // counted its store. Maintenance takes its lock before the journal, and the trim takes the two in the same order.
+    let mut mutation = Mutation::begin(&crate::state_directories()?)?;
     let directory = journal_directory(&args.journal)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
-    // A trim changes what a maintenance pass measures, so it waits for any maintenance run and marks each pass that
-    // counted its store.
-    let mut mutation = Mutation::begin(&crate::state_directories()?)?;
     let report = stores::apply(
         &mut journal,
         &plan,

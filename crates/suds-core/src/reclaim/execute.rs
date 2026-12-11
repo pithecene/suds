@@ -121,8 +121,16 @@ pub fn apply(
     conditions: Conditions<'_>,
     mutation: &mut Mutation,
 ) -> Result<ReclaimReport, JournalError> {
-    let mut before_removal =
-        |candidate: &Candidate| mutation.before_checkout_removal(candidate.checkout.as_path());
+    // Git removes a linked checkout's own record from its main checkout too, so that removal changes both.
+    let mut before_removal = |candidate: &Candidate| {
+        let mut checkouts = vec![candidate.checkout.as_path()];
+        if candidate.subject == Subject::LinkedCheckout
+            && let Some(repository) = &candidate.repository
+        {
+            checkouts.push(repository.as_path());
+        }
+        mutation.before_checkout_removal(candidate.path.as_path(), &checkouts)
+    };
     let hooks = ApplyHooks {
         before_removal: Some(&mut before_removal),
         ..ApplyHooks::default()
@@ -353,6 +361,10 @@ pub fn apply_with_bounds(
                     }
                     if let Some(gate) = hooks.before_removal.as_deref_mut() {
                         gate(candidate)?;
+                    }
+                    // The gate may write and sync a cursor, and a stop during that work holds the removal.
+                    if bounds.is_some_and(|b| b.tracker.is_stopped()) {
+                        return Err("stopped by execution budget".to_owned());
                     }
                     remove(candidate, git, _coord).map(|()| checked.evidence)
                 })

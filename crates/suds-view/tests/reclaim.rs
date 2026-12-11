@@ -304,3 +304,36 @@ fn a_repository_whose_path_is_no_text_keeps_its_own_project() {
         "team/odd"
     );
 }
+
+/// A reclaim waits for a maintenance run before it opens the journal, as maintenance takes its lock first. The
+/// maintenance run that holds the lock therefore opens the journal while the reclaim waits.
+#[test]
+fn a_reclaim_waits_for_maintenance_before_it_opens_the_journal() {
+    use suds_core::coordination::Mutation;
+    use suds_core::organize::journal::Journal;
+    use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan};
+    let temp = TempDir::new().unwrap();
+    let environment = Environment {
+        home: Some(temp.path().canonicalize().unwrap()),
+        variables: HashMap::new(),
+    };
+    let directories = Directories::of(&environment).unwrap();
+    // A run of removals takes the lock that a maintenance run takes, so it stands in for one.
+    let maintenance = Mutation::begin(&directories).unwrap();
+    let plan = ReclaimPlan {
+        schema: RECLAIM_SCHEMA.to_owned(),
+        id: "plan-waits".to_owned(),
+        created_at: "2096-10-02T07:06:40Z".to_owned(),
+        idle_seconds: 0,
+        tolerate_unreadable_processes: false,
+        candidates: Vec::new(),
+    };
+    let waiting = environment.clone();
+    let reclaim = std::thread::spawn(move || apply(&waiting, &plan, 0));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let journal = Journal::open(&directories.journal());
+    assert!(journal.is_ok(), "{:?}", journal.err());
+    drop(journal);
+    drop(maintenance);
+    assert!(reclaim.join().unwrap().is_ok());
+}

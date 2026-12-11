@@ -266,6 +266,8 @@ pub fn apply(
     now: i64,
 ) -> Result<execute::ReclaimReport, String> {
     let directories = directories(environment)?;
+    // Maintenance takes its lock before the journal, and the reclaim takes the two in the same order.
+    let mut mutation = Mutation::begin(&directories)?;
     let mut journal = Journal::open(&directories.journal()).map_err(|err| err.to_string())?;
     let git = Git::default();
     let registry_path = directories.registry();
@@ -277,6 +279,5 @@ pub fn apply(
         git: &git,
         now,
     };
-    let mut mutation = Mutation::begin(&directories)?;
     execute::apply(&mut journal, plan, conditions, &mut mutation).map_err(|err| err.to_string())
 }

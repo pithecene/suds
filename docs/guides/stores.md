@@ -117,10 +117,10 @@ checks, so a trim that its checks refuse marks nothing. A refusal by the
 mark itself, as when Suds marks one pass and cannot mark the other, keeps
 the mark that it wrote, which costs that pass only a new measurement.
 
-Each program runs in a process group of its own. An interrupt ends the
-whole group, and the trim then reports no size, since the store may have
-changed. When the program exits, Suds also ends each process that it left
-in its group.
+The apply holds the lock until each program exits. Each program runs in
+the process group of Suds, so an interrupt from the terminal reaches the
+program and every process that it started, and the apply then ends. No
+scheduled run starts a program of this kind.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

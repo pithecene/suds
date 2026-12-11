@@ -19,7 +19,7 @@ use crate::budget::{Budget, BudgetTracker};
 use crate::coordination::Mutation;
 use crate::development::{self, DevelopmentScan, Environment, Store, StoreClass, StoreStatus};
 use crate::go_cache::{Eviction, USE_PRECISION_SECONDS, inside_checkout};
-use crate::helper::{GroupFailure, HelperPolicy, HelperRunner, HelperSpec};
+use crate::helper::{HelperPolicy, HelperRunner, HelperSpec};
 use crate::installed::{self, Executable};
 use crate::organize::journal::{Event, Journal, JournalError, RunStatus};
 use crate::organize::native::NativePath;
@@ -612,21 +612,11 @@ impl Trim {
             ));
         }
         let program = PathBuf::from(command.get_program());
-        // The trim reads only the program's status and its errors, and a program may list each entry that it removes.
-        let output = crate::helper::run_in_group(&mut command, false, &|| tracker.is_stopped())
-            .map_err(|failure| match failure {
-                GroupFailure::Launch(err) => {
-                    TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
-                }
-                GroupFailure::Stopped => TrimFailure::Run(format!(
-                    "the run's budget stopped {} while it ran, so the store's size is unknown",
-                    self.display()
-                )),
-                GroupFailure::Unfollowed(err) => TrimFailure::Run(format!(
-                    "{} started, but Suds could not follow it and ended it, so the store's size is unknown: {err}",
-                    self.display()
-                )),
-            })?;
+        // The program shares the process group of Suds, so a terminal's interrupt reaches it and its workers, and
+        // the hold on the maintenance lock ends with them.
+        let output = command.output().map_err(|err| {
+            TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
+        })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())
@@ -882,24 +872,12 @@ pub struct EngineUsage {
 }
 
 /// Asks the container engine for its disk usage. The engine reports each
-/// size as a decimal figure with a unit. A trim's run asks it while the run
-/// holds the maintenance lock, so a termination signal ends the query.
+/// size as a decimal figure with a unit.
 pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
-    let mut command = Command::new(docker);
-    command.args(["system", "df", "--verbose", "--format", "{{json .}}"]);
-    let output =
-        crate::helper::run_in_group(&mut command, true, &|| false).map_err(
-            |failure| match failure {
-                GroupFailure::Launch(err) => format!("could not run {}: {err}", docker.display()),
-                GroupFailure::Stopped => format!(
-                    "a termination signal stopped {} system df",
-                    docker.display()
-                ),
-                GroupFailure::Unfollowed(err) => {
-                    format!("could not follow {} system df: {err}", docker.display())
-                }
-            },
-        )?;
+    let output = Command::new(docker)
+        .args(["system", "df", "--verbose", "--format", "{{json .}}"])
+        .output()
+        .map_err(|err| format!("could not run {}: {err}", docker.display()))?;
     if !output.status.success() {
         // The first line names the failure, and a table shows one line.
         let stderr = String::from_utf8_lossy(&output.stderr);

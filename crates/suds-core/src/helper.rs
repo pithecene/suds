@@ -39,13 +39,14 @@ pub fn request_global_cancel() {
 }
 
 fn kill_all_active_groups() {
-    // The signals go out under the lock, so a group that leaves the set waits for each signal already meant for it,
-    // and no signal reaches a group that takes its number later.
-    let guard = active_groups()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    for raw in guard.iter() {
-        if let Some(pgid) = rustix::process::Pid::from_raw(*raw) {
+    let groups: Vec<i32> = {
+        let guard = active_groups()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.iter().copied().collect()
+    };
+    for raw in groups {
+        if let Some(pgid) = rustix::process::Pid::from_raw(raw) {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
     }
@@ -605,143 +606,6 @@ fn terminate_group(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
-}
-
-/// What a program that ran in its own process group returned.
-pub(crate) struct GroupOutput {
-    pub(crate) status: ExitStatus,
-    pub(crate) stdout: Vec<u8>,
-    pub(crate) stderr: Vec<u8>,
-}
-
-/// Why a program that ran in its own process group returned no output of its own.
-pub(crate) enum GroupFailure {
-    /// The program could not start.
-    Launch(io::Error),
-    /// A stop of the run, or a termination signal of the process, ended the group.
-    Stopped,
-    /// The program started, but Suds could not follow it, so Suds ended it.
-    Unfollowed(io::Error),
-}
-
-/// Runs `command` in a process group of its own until it exits or `stopped` holds, and returns its status, its standard
-/// output where `capture_stdout` asks for it, and its standard error. A caller may hold a lock, so a stop or a
-/// termination signal ends the whole group, as does the program's exit. The program writes to unnamed files, so a
-/// process that holds its output cannot hold the run.
-pub(crate) fn run_in_group(
-    command: &mut Command,
-    capture_stdout: bool,
-    stopped: &dyn Fn() -> bool,
-) -> Result<GroupOutput, GroupFailure> {
-    let stdout = if capture_stdout {
-        Some(unnamed_file().map_err(GroupFailure::Launch)?)
-    } else {
-        None
-    };
-    let stderr = unnamed_file().map_err(GroupFailure::Launch)?;
-    let stdout_target = match &stdout {
-        Some(file) => Stdio::from(file.try_clone().map_err(GroupFailure::Launch)?),
-        None => Stdio::null(),
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(stdout_target)
-        .stderr(Stdio::from(
-            stderr.try_clone().map_err(GroupFailure::Launch)?,
-        ))
-        .process_group(0);
-    let mut child = command.spawn().map_err(GroupFailure::Launch)?;
-    let pid = rustix::process::Pid::from_child(&child);
-    let group = ActiveGroupGuard::register(pid.as_raw_nonzero().get());
-    let waited = wait_unreaped(pid, stopped);
-    // Suds has not reaped the leader yet, so its process ID still names it and its group, and no other process can
-    // take the ID. A leader that Suds no longer holds, as where the process ignores the signal of a child's exit,
-    // receives no signal by its group.
-    if leader_unreaped(pid) {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-    // The program may have joined another group, or its leader may lie beyond Suds's own check, and its own ID still
-    // reaches it until `child.wait` reaps it.
-    let _ = child.kill();
-    drop(group);
-    let status = child.wait();
-    waited?;
-    let status = status.map_err(GroupFailure::Unfollowed)?;
-    let stdout = match stdout {
-        Some(file) => read_from_start(file, None).map_err(GroupFailure::Unfollowed)?,
-        None => Vec::new(),
-    };
-    let stderr = read_from_start(stderr, Some(DEFAULT_MAX_OUTPUT_BYTES))
-        .map_err(GroupFailure::Unfollowed)?;
-    Ok(GroupOutput {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-/// Whether the process `pid` is a child of Suds that no one has reaped, running or exited, so that its ID names no
-/// other process.
-fn leader_unreaped(pid: rustix::process::Pid) -> bool {
-    use rustix::process::{WaitId, WaitIdOptions};
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-    rustix::process::waitid(WaitId::Pid(pid), options).is_ok()
-}
-
-/// Waits until the process `pid` exits or `stopped` holds, and leaves the process unreaped.
-fn wait_unreaped(
-    pid: rustix::process::Pid,
-    stopped: &dyn Fn() -> bool,
-) -> Result<(), GroupFailure> {
-    use rustix::process::{WaitId, WaitIdOptions};
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-    loop {
-        if stopped() || is_globally_cancelled() {
-            return Err(GroupFailure::Stopped);
-        }
-        match rustix::process::waitid(WaitId::Pid(pid), options) {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => return Err(GroupFailure::Unfollowed(err.into())),
-        }
-    }
-}
-
-/// A file for a program's output that no directory names once it opens, which only Suds and the program hold. The
-/// creation refuses a path that already names anything, a link included, and only its owner may read the file.
-fn unnamed_file() -> io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "suds-output-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    std::fs::remove_file(&path)?;
-    Ok(file)
-}
-
-/// What `file` holds from its start, up to `limit` bytes where a limit applies.
-fn read_from_start(mut file: std::fs::File, limit: Option<usize>) -> io::Result<Vec<u8>> {
-    use std::io::Seek;
-    file.seek(io::SeekFrom::Start(0))?;
-    let mut out = Vec::new();
-    match limit {
-        Some(limit) => {
-            let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-            file.take(limit).read_to_end(&mut out)?;
-        }
-        None => {
-            file.read_to_end(&mut out)?;
-        }
-    }
-    Ok(out)
 }
 
 fn read_bounded(mut stream: impl Read, limit: usize) -> Result<Vec<u8>, io::Error> {

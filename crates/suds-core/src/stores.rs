@@ -612,8 +612,9 @@ impl Trim {
             ));
         }
         let program = PathBuf::from(command.get_program());
-        let output = crate::helper::run_in_group(&mut command, &|| tracker.is_stopped()).map_err(
-            |failure| match failure {
+        // The trim reads only the program's status and its errors, and a program may list each entry that it removes.
+        let output = crate::helper::run_in_group(&mut command, false, &|| tracker.is_stopped())
+            .map_err(|failure| match failure {
                 GroupFailure::Launch(err) => {
                     TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
                 }
@@ -621,8 +622,15 @@ impl Trim {
                     "the run's budget stopped {} while it ran, so the store's size is unknown",
                     self.display()
                 )),
-            },
-        )?;
+                GroupFailure::Unfollowed(err) => TrimFailure::Run(format!(
+                    "{} started, but Suds could not follow it and ended it, so the store's size is unknown: {err}",
+                    self.display()
+                )),
+                GroupFailure::Escaped => TrimFailure::Run(format!(
+                    "{} left a process outside its group that holds its output, so the store's size is unknown",
+                    self.display()
+                )),
+            })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())
@@ -884,13 +892,22 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
     let mut command = Command::new(docker);
     command.args(["system", "df", "--verbose", "--format", "{{json .}}"]);
     let output =
-        crate::helper::run_in_group(&mut command, &|| false).map_err(|failure| match failure {
-            GroupFailure::Launch(err) => format!("could not run {}: {err}", docker.display()),
-            GroupFailure::Stopped => format!(
-                "a termination signal stopped {} system df",
-                docker.display()
-            ),
-        })?;
+        crate::helper::run_in_group(&mut command, true, &|| false).map_err(
+            |failure| match failure {
+                GroupFailure::Launch(err) => format!("could not run {}: {err}", docker.display()),
+                GroupFailure::Stopped => format!(
+                    "a termination signal stopped {} system df",
+                    docker.display()
+                ),
+                GroupFailure::Unfollowed(err) => {
+                    format!("could not follow {} system df: {err}", docker.display())
+                }
+                GroupFailure::Escaped => format!(
+                    "{} system df left a process that holds its output",
+                    docker.display()
+                ),
+            },
+        )?;
     if !output.status.success() {
         // The first line names the failure, and a table shows one line.
         let stderr = String::from_utf8_lossy(&output.stderr);

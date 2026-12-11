@@ -113,7 +113,9 @@ the first entry of Go's build cache goes, it marks each maintenance pass in
 progress that counted the store, in either mode, and syncs the state
 directory. It refuses the store when it cannot read a pass, write its mark,
 or sync the directory. The mark comes only after the program passes its own
-checks, so a trim that Suds refuses marks nothing.
+checks, so a trim that its checks refuse marks nothing. A refusal by the
+mark itself, as when Suds marks one pass and cannot mark the other, keeps
+the mark that it wrote, which costs that pass only a new measurement.
 
 Each program runs in a process group of its own. An interrupt ends the
 whole group, and the trim then reports no size, since the store may have

@@ -1793,6 +1793,23 @@ fn apply_before_lock(
     plan: &ReclaimPlan,
     hook: &mut dyn FnMut(&suds_core::reclaim::plan::Candidate),
 ) -> ReclaimReport {
+    apply_hooked(
+        fixture,
+        plan,
+        suds_core::reclaim::execute::ApplyHooks {
+            before_lock: Some(hook),
+            under_lock_before_remove: None,
+            before_removal: None,
+        },
+    )
+}
+
+/// Applies `plan` as a person's run, with `hooks`.
+fn apply_hooked(
+    fixture: &Fixture,
+    plan: &ReclaimPlan,
+    hooks: suds_core::reclaim::execute::ApplyHooks<'_>,
+) -> ReclaimReport {
     let registry_path = fixture.registry();
     let mut journal = open_journal(&fixture.journal);
     suds_core::reclaim::execute::apply_with_hooks(
@@ -1806,11 +1823,7 @@ fn apply_before_lock(
             git: &Git::default(),
             now: now() + 2 * IDLE_SECONDS,
         },
-        suds_core::reclaim::execute::ApplyHooks {
-            before_lock: Some(hook),
-            under_lock_before_remove: None,
-            before_removal: None,
-        },
+        hooks,
     )
     .unwrap()
 }
@@ -2361,4 +2374,58 @@ fn a_persons_removal_refuses_each_candidate_while_the_observation_cannot_be_read
     assert!(report.removals.iter().all(|removal| !removal.removed));
     assert!(fixture.repo.join("target").exists());
     assert!(fixture.linked.join("target").exists());
+}
+
+/// The variable that admits a test which must run alone in a process of its own.
+const ALONE: &str = "SUDS_TEST_ALONE";
+
+/// A termination signal while the gate marks the passes holds a person's removal, though a person's reclaim sets no
+/// budget. The signal's flag is process-wide and would stop every other test's removals, so the scenario runs alone
+/// in a process of its own.
+#[test]
+fn a_termination_signal_during_the_gate_holds_a_persons_removal() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_termination_signal_during_the_gate_alone",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+}
+
+#[test]
+#[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
+fn a_termination_signal_during_the_gate_alone() {
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let plan = fixture.plan_derived();
+    let mut gate = |_: &Candidate| {
+        suds_core::helper::request_global_cancel();
+        Ok(())
+    };
+    let report = apply_hooked(
+        &fixture,
+        &plan,
+        suds_core::reclaim::execute::ApplyHooks {
+            before_lock: None,
+            under_lock_before_remove: None,
+            before_removal: Some(&mut gate),
+        },
+    );
+    let first = &report.removals[0];
+    assert!(!first.removed, "{first:?}");
+    assert_eq!(
+        first.refusal.as_deref(),
+        Some("stopped by a termination signal")
+    );
+    assert!(first.path.as_path().exists());
+    assert!(report.removals.iter().all(|removal| !removal.removed));
 }

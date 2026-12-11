@@ -73,10 +73,12 @@ impl Mutation {
     }
 }
 
-/// A pass in progress, with the paths and the identities of the checkouts that it completed, which one run reads
-/// once.
+/// A pass in progress, with the roots that it walks and the paths and the identities of the checkouts that it
+/// completed, which one run reads once.
 pub(crate) struct Pass {
     cursor: MaintainCursor,
+    /// The roots that lie beneath no other root, which alone the pass walks.
+    roots: Vec<PathBuf>,
     completed_paths: HashSet<PathBuf>,
     completed: OnceCell<Result<HashSet<(u64, u64)>, String>>,
 }
@@ -84,6 +86,7 @@ pub(crate) struct Pass {
 impl Pass {
     pub(crate) fn of(cursor: MaintainCursor) -> Pass {
         Pass {
+            roots: outermost(&cursor.roots).into_iter().cloned().collect(),
             completed_paths: cursor.completed_checkouts.iter().cloned().collect(),
             cursor,
             completed: OnceCell::new(),
@@ -199,7 +202,7 @@ pub(crate) fn counted_removal(
     let removed_lineage = lineage(removed)
         .map_err(|err| format!("could not resolve {}: {err}", removed.display()))?;
     if pass.cursor.workspaces_counted {
-        for root in outermost(&pass.cursor.roots) {
+        for root in &pass.roots {
             let root_lineage = match lineage(root) {
                 Ok(root_lineage) => root_lineage,
                 // A root that no longer stands may have moved, with the bytes that the pass counted beneath it.
@@ -239,9 +242,7 @@ pub(crate) fn counted_store(
         return Ok(false);
     };
     let store_lineage = bound_lineage(path, identity)?;
-    if pass.cursor.workspaces_counted
-        && overlaps_a_root(&store_lineage, &outermost(&pass.cursor.roots))?
-    {
+    if pass.cursor.workspaces_counted && overlaps_a_root(&store_lineage, &pass.roots)? {
         return Ok(true);
     }
     let completed = pass.completed_checkouts()?;
@@ -284,7 +285,7 @@ fn bound_lineage(store: &Path, bound: Option<(u64, u64)>) -> Result<Vec<(u64, u6
 /// Whether the store of lineage `store_lineage` and one of `roots` overlap, either one beneath the other. The check
 /// compares device and inode along each side's ancestry, so a linked parent or a firmlink cannot hide an overlap. A
 /// missing root counts as an overlap, since it may have moved with what the pass counted.
-fn overlaps_a_root(store_lineage: &[(u64, u64)], roots: &[&PathBuf]) -> Result<bool, String> {
+fn overlaps_a_root(store_lineage: &[(u64, u64)], roots: &[PathBuf]) -> Result<bool, String> {
     for root in roots {
         let root_lineage = match lineage(root) {
             Ok(root_lineage) => root_lineage,
@@ -365,7 +366,7 @@ mod tests {
         bound: Option<(u64, u64)>,
         roots: &[PathBuf],
     ) -> Result<bool, String> {
-        overlaps_a_root(&bound_lineage(store, bound)?, &outermost(roots))
+        overlaps_a_root(&bound_lineage(store, bound)?, roots)
     }
 
     /// The resolved base of `dir`, with each directory of `paths` beneath it, and a link named `alias` to `target`.

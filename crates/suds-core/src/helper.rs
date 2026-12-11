@@ -617,60 +617,105 @@ pub(crate) struct GroupOutput {
 
 /// Why a program that ran in its own process group returned no output of its own.
 pub(crate) enum GroupFailure {
-    /// The program could not start, or Suds could not wait for it.
+    /// The program could not start.
     Launch(io::Error),
     /// A stop of the run, or a termination signal of the process, ended the group.
     Stopped,
+    /// The program started, but Suds could not follow it, so Suds ended its group.
+    Unfollowed(io::Error),
+    /// The group ended, but a process that the program moved out of its group still holds the program's output.
+    Escaped,
 }
 
-/// Runs `command` in a process group of its own until it exits or `stopped` holds, and returns its status and both of
-/// its streams. A caller may hold a lock while the program runs, so a stop, or a termination signal of the process,
-/// ends the whole group rather than wait on it. The program's own exit ends the rest of its group as well, since a
-/// process that it left behind could hold its streams open or go on changing what it changed.
+/// How long the readers of a program's streams may run on once its group ends. A process that left the group may
+/// hold a stream open, and the caller may hold a lock that must not wait on it.
+const STREAM_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs `command` in a process group of its own until it exits or `stopped` holds, and returns its status, its standard
+/// output where `capture_stdout` asks for it, and its standard error. A caller may hold a lock, so a stop or a
+/// termination signal ends the whole group. The program's exit ends the rest of its group too, since a process left
+/// behind could hold its streams open or go on changing what it changed.
 pub(crate) fn run_in_group(
     command: &mut Command,
+    capture_stdout: bool,
     stopped: &dyn Fn() -> bool,
 ) -> Result<GroupOutput, GroupFailure> {
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = command.spawn().map_err(GroupFailure::Launch)?;
-    let raw_pgid = i32::try_from(child.id()).unwrap_or(0);
-    let _active_group = ActiveGroupGuard::register(raw_pgid);
+    let pid = rustix::process::Pid::from_child(&child);
+    let group = ActiveGroupGuard::register(pid.as_raw_nonzero().get());
     // A reader drains each stream as the program writes it, since a full pipe would stall the program.
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let waited = loop {
-        if stopped() || is_globally_cancelled() {
-            break Err(GroupFailure::Stopped);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => break Err(GroupFailure::Launch(err)),
-        }
+    let readers = drain(child.stdout.take()).and_then(|stdout| {
+        let stderr = drain(child.stderr.take())?;
+        Ok((stdout, stderr))
+    });
+    let waited = match &readers {
+        Err(_) => Ok(()),
+        Ok(_) => wait_unreaped(pid, stopped),
     };
-    terminate_group(&mut child);
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    waited.map(|status| GroupOutput {
+    // The leader stays unreaped until here, so its process ID still names the group, which no other process can take.
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    drop(group);
+    let status = child.wait();
+    let (stdout, stderr) = readers.map_err(GroupFailure::Unfollowed)?;
+    waited?;
+    let status = status.map_err(GroupFailure::Unfollowed)?;
+    let (Ok(stdout), Ok(stderr)) = (
+        stdout.recv_timeout(STREAM_GRACE),
+        stderr.recv_timeout(STREAM_GRACE),
+    ) else {
+        return Err(GroupFailure::Escaped);
+    };
+    Ok(GroupOutput {
         status,
         stdout,
         stderr,
     })
 }
 
-/// A thread that reads `stream` to its end.
-fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut stream) = stream {
-            let _ = stream.read_to_end(&mut out);
+/// Waits until the process `pid` exits or `stopped` holds, and leaves the process unreaped.
+fn wait_unreaped(
+    pid: rustix::process::Pid,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), GroupFailure> {
+    use rustix::process::{WaitId, WaitIdOptions};
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    loop {
+        if stopped() || is_globally_cancelled() {
+            return Err(GroupFailure::Stopped);
         }
-        out
-    })
+        match rustix::process::waitid(WaitId::Pid(pid), options) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => return Err(GroupFailure::Unfollowed(err.into())),
+        }
+    }
+}
+
+/// A reader that sends what `stream` holds once it ends. For a program with no such stream, it sends an empty
+/// reading before it returns.
+fn drain(stream: Option<impl Read + Send + 'static>) -> io::Result<mpsc::Receiver<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    let Some(mut stream) = stream else {
+        let _ = sender.send(Vec::new());
+        return Ok(receiver);
+    };
+    std::thread::Builder::new()
+        .name("suds-stream".to_owned())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out);
+            let _ = sender.send(out);
+        })?;
+    Ok(receiver)
 }
 
 fn read_bounded(mut stream: impl Read, limit: usize) -> Result<Vec<u8>, io::Error> {

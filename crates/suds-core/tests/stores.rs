@@ -2992,10 +2992,11 @@ fn a_trim_that_its_checks_refuse_leaves_the_pass_unmarked() {
 fn a_stop_ends_a_trims_program_and_its_workers() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
+    // The program names its marker beside itself, so the marker's path passes through no text.
     let begun = root.join("begun");
     let plan = ccache_trim(
         &root,
-        &format!("/bin/sleep 60 &\n: > \"{}\"\nwait", begun.display()),
+        "/bin/sleep 60 &\n: > \"$(dirname \"$0\")/begun\"\nwait",
     );
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let stopping = Arc::clone(&tracker);
@@ -3005,22 +3006,13 @@ fn a_stop_ends_a_trims_program_and_its_workers() {
         while !begun.exists() && waited.elapsed() < std::time::Duration::from_secs(20) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let observed = begun.exists();
         stopping.cancel();
+        observed
     });
-    let started = std::time::Instant::now();
-    let mut journal = Journal::open(&root.join("journal")).unwrap();
-    let report = apply_with_tracker(
-        &mut journal,
-        &plan,
-        Authority::Person,
-        &tracker,
-        true,
-        &mut |_| Ok(0),
-    )
-    .unwrap();
-    stopper.join().unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
-    let ccache = outcome(&report, "ccache.cache");
+    let (ccache, elapsed) = trim_outcome(&root, &plan, &tracker);
+    assert!(stopper.join().unwrap(), "the program never began");
+    assert!(elapsed < std::time::Duration::from_secs(30));
     assert_eq!(ccache.state, TrimState::Failed, "{ccache:?}");
     assert!(
         ccache
@@ -3037,7 +3029,7 @@ fn a_stop_during_the_gate_holds_the_trims_program() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let ran = root.join("ran");
-    let plan = ccache_trim(&root, &format!(": > \"{}\"", ran.display()));
+    let plan = ccache_trim(&root, ": > \"$(dirname \"$0\")/ran\"");
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let mut journal = Journal::open(&root.join("journal")).unwrap();
     let report = apply_gated(
@@ -3056,4 +3048,56 @@ fn a_stop_during_the_gate_holds_the_trims_program() {
     let ccache = outcome(&report, "ccache.cache");
     assert_eq!(ccache.state, TrimState::Stopped, "{ccache:?}");
     assert!(!ran.exists());
+}
+
+/// The outcome of the store `ccache.cache` once a person applies `plan` under `tracker`, with the time the apply took.
+fn trim_outcome(
+    root: &Path,
+    plan: &StoresPlan,
+    tracker: &Arc<BudgetTracker>,
+) -> (StoreOutcome, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply_with_tracker(
+        &mut journal,
+        plan,
+        Authority::Person,
+        tracker,
+        true,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    (outcome(&report, "ccache.cache").clone(), started.elapsed())
+}
+
+/// A trim's program may move a worker out of its group, where no stop reaches it. Once the program exits, the run
+/// waits only briefly for the worker to let go of the program's output, and it reports the store's size as unknown.
+#[test]
+fn a_worker_outside_the_trims_group_holds_the_run_only_briefly() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    // The worker records its own process once it leaves the group, and the program exits only after that.
+    let plan = ccache_trim(
+        &root,
+        "worker=\"$(dirname \"$0\")/worker\"\n\
+         /usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", $ARGV[0]) or die; print $f $$; close $f; sleep 60' \"$worker\" &\n\
+         while [ ! -s \"$worker\" ]\ndo\n  sleep 0.1\ndone",
+    );
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let (ccache, elapsed) = trim_outcome(&root, &plan, &tracker);
+    let worker = fs::read_to_string(root.join("worker")).unwrap();
+    let ended = std::process::Command::new("/bin/kill")
+        .args(["-KILL", worker.trim()])
+        .status()
+        .unwrap();
+    assert!(ended.success());
+    assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+    assert_eq!(ccache.state, TrimState::Failed, "{ccache:?}");
+    assert!(
+        ccache
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("outside its group")),
+        "{ccache:?}"
+    );
 }

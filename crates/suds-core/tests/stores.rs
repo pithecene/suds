@@ -17,7 +17,7 @@ use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
     DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, ProgramSelection, Programs, StoreOutcome,
     StoresPlan, StoresReport, TrimState, apply, apply_gated, apply_with_tracker, bind_programs,
-    builder_budget_option, measure_after, plan_stores,
+    builder_budget_option, engine_usage, measure_after, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -3090,10 +3090,10 @@ fn trim_outcome(
     (outcome(&report, "ccache.cache").clone(), started.elapsed())
 }
 
-/// A trim's program may move a worker out of its group, where no stop reaches it. Once the program exits, the run
-/// waits only briefly for the worker to let go of the program's output, and it reports the store's size as unknown.
+/// A trim's program may move a worker out of its group, where no stop reaches it, and the worker may hold the program's
+/// output. The program writes its output to files, so the run ends once the program exits.
 #[test]
-fn a_worker_outside_the_trims_group_holds_the_run_only_briefly() {
+fn a_worker_outside_the_trims_group_holds_no_run() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     // The worker marks that it left the group, and the program exits only after that. The worker ends once the test
@@ -3110,12 +3110,32 @@ fn a_worker_outside_the_trims_group_holds_the_run_only_briefly() {
     fs::remove_file(root.join("hold")).unwrap();
     assert_eq!(fs::read_to_string(root.join("worker")).unwrap(), "left");
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
-    assert_eq!(ccache.state, TrimState::Failed, "{ccache:?}");
-    assert!(
-        ccache
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("outside its group")),
-        "{ccache:?}"
+    assert_eq!(ccache.state, TrimState::Freed, "{ccache:?}");
+}
+
+/// The engine's report of its usage reaches the parser whole, however long it runs, since a report cut short would
+/// read as no report.
+#[test]
+fn an_engine_report_beyond_four_mebibytes_reads_whole() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let images = 250_000;
+    let mut report = String::from("{\"Images\": [");
+    for index in 0..images {
+        if index > 0 {
+            report.push(',');
+        }
+        report.push_str("{\"UniqueSize\": \"1B\"}");
+    }
+    report.push_str("], \"BuildCache\": [], \"Volumes\": [], \"Containers\": []}");
+    assert!(report.len() > 4 << 20);
+    fs::write(root.join("report.json"), &report).unwrap();
+    let docker = root.join("docker");
+    program(
+        &docker,
+        "#!/bin/sh\n/bin/cat \"${0%/*}/report.json\"\n",
+        "755",
     );
+    let usage = engine_usage(&docker).unwrap();
+    assert_eq!(usage.images, images);
 }

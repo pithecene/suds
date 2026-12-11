@@ -620,67 +620,59 @@ pub(crate) enum GroupFailure {
     Launch(io::Error),
     /// A stop of the run, or a termination signal of the process, ended the group.
     Stopped,
-    /// The program started, but Suds could not follow it, so Suds ended its group.
+    /// The program started, but Suds could not follow it, so Suds ended it.
     Unfollowed(io::Error),
-    /// The group ended, but a process that the program moved out of its group still holds the program's output.
-    Escaped,
 }
-
-/// How long the readers of a program's streams may run on once its group ends. A process that left the group may
-/// hold a stream open, and the caller may hold a lock that must not wait on it.
-const STREAM_GRACE: Duration = Duration::from_secs(2);
 
 /// Runs `command` in a process group of its own until it exits or `stopped` holds, and returns its status, its standard
 /// output where `capture_stdout` asks for it, and its standard error. A caller may hold a lock, so a stop or a
-/// termination signal ends the whole group. The program's exit ends the rest of its group too, since a process left
-/// behind could hold its streams open or go on changing what it changed.
+/// termination signal ends the whole group, as does the program's exit. The program writes to unnamed files, so a
+/// process that holds its output cannot hold the run.
 pub(crate) fn run_in_group(
     command: &mut Command,
     capture_stdout: bool,
     stopped: &dyn Fn() -> bool,
 ) -> Result<GroupOutput, GroupFailure> {
+    let stdout = if capture_stdout {
+        Some(unnamed_file().map_err(GroupFailure::Launch)?)
+    } else {
+        None
+    };
+    let stderr = unnamed_file().map_err(GroupFailure::Launch)?;
+    let stdout_target = match &stdout {
+        Some(file) => Stdio::from(file.try_clone().map_err(GroupFailure::Launch)?),
+        None => Stdio::null(),
+    };
     command
         .stdin(Stdio::null())
-        .stdout(if capture_stdout {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::piped())
+        .stdout(stdout_target)
+        .stderr(Stdio::from(
+            stderr.try_clone().map_err(GroupFailure::Launch)?,
+        ))
         .process_group(0);
     let mut child = command.spawn().map_err(GroupFailure::Launch)?;
     let pid = rustix::process::Pid::from_child(&child);
     let group = ActiveGroupGuard::register(pid.as_raw_nonzero().get());
-    // A reader drains each stream as the program writes it, since a full pipe would stall the program.
-    let readers = drain(child.stdout.take()).and_then(|stdout| {
-        let stderr = drain(child.stderr.take())?;
-        Ok((stdout, stderr))
-    });
-    let waited = match &readers {
-        Err(_) => Ok(()),
-        Ok(_) => wait_unreaped(pid, stopped),
-    };
+    let waited = wait_unreaped(pid, stopped);
     // Suds has not reaped the leader yet, so its process ID still names it and its group, and no other process can
     // take the ID. A leader that Suds no longer holds, as where the process ignores the signal of a child's exit,
-    // receives no signal.
+    // receives no signal by its group.
     if leader_unreaped(pid) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        // The program may have joined another group, where only its own ID reaches it.
-        let _ = child.kill();
     }
+    // The program may have joined another group, or its leader may lie beyond Suds's own check, and its own ID still
+    // reaches it until `child.wait` reaps it.
+    let _ = child.kill();
     drop(group);
     let status = child.wait();
-    let (stdout, stderr) = readers.map_err(GroupFailure::Unfollowed)?;
     waited?;
     let status = status.map_err(GroupFailure::Unfollowed)?;
-    // Both streams share one grace, so the wait after the group ends stays within it.
-    let deadline = Instant::now() + STREAM_GRACE;
-    let stdout = stdout
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| GroupFailure::Escaped)?;
-    let stderr = stderr
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| GroupFailure::Escaped)?;
+    let stdout = match stdout {
+        Some(file) => read_from_start(file, None).map_err(GroupFailure::Unfollowed)?,
+        None => Vec::new(),
+    };
+    let stderr = read_from_start(stderr, Some(DEFAULT_MAX_OUTPUT_BYTES))
+        .map_err(GroupFailure::Unfollowed)?;
     Ok(GroupOutput {
         status,
         stdout,
@@ -715,35 +707,41 @@ fn wait_unreaped(
     }
 }
 
-/// A reader that sends what `stream` holds once it ends. For a program with no such stream, it sends an empty
-/// reading before it returns.
-fn drain(stream: Option<impl Read + Send + 'static>) -> io::Result<mpsc::Receiver<Vec<u8>>> {
-    let (sender, receiver) = mpsc::channel();
-    let Some(mut stream) = stream else {
-        let _ = sender.send(Vec::new());
-        return Ok(receiver);
-    };
-    std::thread::Builder::new()
-        .name("suds-stream".to_owned())
-        .spawn(move || {
-            // A process that left the group may write on without end, so the reader keeps a bounded share and
-            // discards the rest.
-            let mut out = Vec::new();
-            let mut chunk = [0_u8; 8192];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let room = DEFAULT_MAX_OUTPUT_BYTES.saturating_sub(out.len());
-                        out.extend_from_slice(&chunk[..read.min(room)]);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-            let _ = sender.send(out);
-        })?;
-    Ok(receiver)
+/// A file for a program's output that no directory names once it opens, which only Suds and the program hold. The
+/// creation refuses a path that already names anything, a link included, and only its owner may read the file.
+fn unnamed_file() -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "suds-output-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// What `file` holds from its start, up to `limit` bytes where a limit applies.
+fn read_from_start(mut file: std::fs::File, limit: Option<usize>) -> io::Result<Vec<u8>> {
+    use std::io::Seek;
+    file.seek(io::SeekFrom::Start(0))?;
+    let mut out = Vec::new();
+    match limit {
+        Some(limit) => {
+            let limit = u64::try_from(limit).unwrap_or(u64::MAX);
+            file.take(limit).read_to_end(&mut out)?;
+        }
+        None => {
+            file.read_to_end(&mut out)?;
+        }
+    }
+    Ok(out)
 }
 
 fn read_bounded(mut stream: impl Read, limit: usize) -> Result<Vec<u8>, io::Error> {

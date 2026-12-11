@@ -626,10 +626,6 @@ impl Trim {
                     "{} started, but Suds could not follow it and ended it, so the store's size is unknown: {err}",
                     self.display()
                 )),
-                GroupFailure::Escaped => TrimFailure::Run(format!(
-                    "{} left a process outside its group that holds its output, so the store's size is unknown",
-                    self.display()
-                )),
             })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
@@ -902,10 +898,6 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
                 GroupFailure::Unfollowed(err) => {
                     format!("could not follow {} system df: {err}", docker.display())
                 }
-                GroupFailure::Escaped => format!(
-                    "{} system df left a process that holds its output",
-                    docker.display()
-                ),
             },
         )?;
     if !output.status.success() {

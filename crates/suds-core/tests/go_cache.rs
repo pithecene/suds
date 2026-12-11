@@ -463,3 +463,35 @@ fn a_stop_after_a_removal_fails_and_counts_what_went() {
     assert!(!oldest.exists());
     assert!(next.exists());
 }
+
+/// A stop after a removal that failed, with no entry gone, leaves the cache as the plan measured it. The eviction
+/// reads as stopped and keeps the failure's reason.
+#[test]
+fn a_stop_after_a_failed_removal_reads_as_stopped_and_keeps_the_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let cache = Cache::new();
+    let locked = cache.entry("78", "d", 50);
+    let directory = cache.path.join("78");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+    // The first check after the gate admits the failing removal, and the next check stops the eviction.
+    let gated = std::cell::Cell::new(false);
+    let checks = std::cell::Cell::new(0u32);
+    let outcome = cache.eviction(0).run_bounded(
+        &|| {
+            if gated.get() {
+                checks.set(checks.get() + 1);
+            }
+            checks.get() > 1
+        },
+        &mut || {
+            gated.set(true);
+            Ok(())
+        },
+    );
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let Err(EvictionFailure::Stopped(reason)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.contains("1 entries stayed"), "{reason}");
+    assert!(locked.exists());
+}

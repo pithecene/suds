@@ -253,3 +253,49 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
     writeln!(out)?;
     write_rows(out, "", &rows, &[false, false, true, true, true, false])
 }
+
+#[cfg(test)]
+mod tests {
+    use suds_core::stores::{StoreOutcome, TrimState};
+
+    use super::write_store_outcomes;
+    use crate::table::format_bytes;
+
+    const MEASURED: u64 = 3 * 1024 * 1024 * 1024;
+
+    fn outcome(store: &str, state: TrimState) -> StoreOutcome {
+        StoreOutcome {
+            store: store.to_owned(),
+            path: None,
+            state,
+            reason: None,
+            measured_bytes: Some(MEASURED),
+            after_bytes: None,
+            budget_bytes: None,
+            deficit_bytes: None,
+        }
+    }
+
+    /// A trim that failed may have changed its store, so its row shows no size, while a trim that stopped before it
+    /// changed anything keeps the plan's measure.
+    #[test]
+    fn a_failed_trim_shows_no_size_and_a_stopped_trim_keeps_its_measure() {
+        let stores = [
+            outcome("failed-store", TrimState::Failed),
+            outcome("stopped-store", TrimState::Stopped),
+        ];
+        let mut out = Vec::new();
+        write_store_outcomes(&mut out, &stores).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        let row = |store: &str| {
+            printed
+                .lines()
+                .find(|line| line.starts_with(store))
+                .unwrap()
+                .to_owned()
+        };
+        let measure = format_bytes(MEASURED);
+        assert!(!row("failed-store").contains(&measure), "{printed}");
+        assert!(row("stopped-store").contains(&measure), "{printed}");
+    }
+}

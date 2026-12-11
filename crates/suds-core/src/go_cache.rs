@@ -34,8 +34,8 @@ pub struct Eviction {
     pub used_since: i64,
 }
 
-/// One entry of the cache that Suds may evict. Entries order by their last use, then by name.
-#[derive(PartialEq, Eq)]
+/// One entry of the cache that Suds may evict. Entries order by their last use, then by name, and the name tells
+/// apart any two entries of one cache, so two candidates are equal where that order finds them equal.
 struct Candidate {
     used: (i64, i64),
     subdirectory: u8,
@@ -50,6 +50,14 @@ impl Ord for Candidate {
         (self.used, &self.name).cmp(&(other.used, &other.name))
     }
 }
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Candidate {}
 
 impl PartialOrd for Candidate {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -173,7 +181,9 @@ impl Eviction {
         let root = root
             .try_clone()
             .map_err(|err| EvictionFailure::Failed(err.to_string()))?;
-        let mut candidates = Vec::new();
+        // A heap yields the least recently used entry first. Each entry joins it as the read finds it and leaves it
+        // when its removal comes, so the ordering takes place between two checks of the run's budget.
+        let mut candidates: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
         let mut total = 0u64;
         for subdirectory in 0..=u8::MAX {
             if let Some(directory) =
@@ -188,13 +198,6 @@ impl Eviction {
                 }
             }
         }
-        if stopped() {
-            return Err(stopped_before_removal());
-        }
-        // A heap yields the least recently used entry first. Building it takes linear time, and each entry leaves
-        // it between two checks of the run's budget, where a full sort would order the whole cache before either.
-        let mut order: BinaryHeap<Reverse<Candidate>> =
-            candidates.into_iter().map(Reverse).collect();
 
         let mut excess = total.saturating_sub(self.budget_bytes);
         let mut failures = 0u64;
@@ -204,7 +207,7 @@ impl Eviction {
             if stopped() {
                 return Err(stopped_after(gone, failures, first_failure));
             }
-            let Some(Reverse(candidate)) = order.pop() else {
+            let Some(Reverse(candidate)) = candidates.pop() else {
                 break;
             };
             match evict(&root, &candidate, gate, stopped) {
@@ -241,18 +244,19 @@ impl Eviction {
     /// Adds each entry of `directory` that stood unused since the cutoff, and
     /// returns the allocated bytes of every entry that Suds may ever evict, or
     /// none where `stopped` ended the read.
+    // The type of a stat field differs between systems, so a conversion that one system needs is useless on another.
+    #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
     fn collect(
         &self,
         directory: &OwnedFd,
         subdirectory: u8,
-        candidates: &mut Vec<Candidate>,
+        candidates: &mut BinaryHeap<Reverse<Candidate>>,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<u64>, String> {
         let failed = |err: rustix::io::Errno| {
             format!("could not read the directory {subdirectory:02x} of the cache: {err}")
         };
         let mut total = 0u64;
-        #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
         let mut entries = Dir::read_from(directory).map_err(failed)?;
         loop {
             // The check precedes each read of the directory, so a stop admits no further read, and a read that the
@@ -280,14 +284,14 @@ impl Eviction {
             let bytes = u64::try_from(stat.st_blocks).unwrap_or(0) * 512;
             total += bytes;
             if used(&stat).0 < self.used_since {
-                candidates.push(Candidate {
+                candidates.push(Reverse(Candidate {
                     used: used(&stat),
                     subdirectory,
                     name: name.to_owned(),
                     device: i128::from(stat.st_dev),
                     inode: stat.st_ino,
                     bytes,
-                });
+                }));
             }
         }
         Ok(Some(total))
@@ -513,12 +517,12 @@ mod tests {
         fs::File::open(&path).unwrap().set_modified(used).unwrap();
         let eviction = Eviction::of(root, 0, i64::MAX).unwrap();
         let root = open_directory(rustix::fs::CWD, root).unwrap();
-        let mut candidates = Vec::new();
+        let mut candidates = BinaryHeap::new();
         let subdirectory = open_subdirectory(&root, 0x0c).unwrap().unwrap();
         eviction
             .collect(&subdirectory, 0x0c, &mut candidates, &|| false)
             .unwrap();
-        (root, candidates.remove(0), path)
+        (root, candidates.pop().unwrap().0, path)
     }
 
     #[test]
@@ -564,7 +568,7 @@ mod tests {
             device: u64::MAX,
             ..Eviction::of(dir.path(), 0, i64::MAX).unwrap()
         };
-        let mut candidates = Vec::new();
+        let mut candidates = BinaryHeap::new();
         let subdirectory = open_subdirectory(&root, 0x0c).unwrap().unwrap();
         let total = eviction.collect(&subdirectory, 0x0c, &mut candidates, &|| false);
         assert_eq!(total, Ok(Some(0)));

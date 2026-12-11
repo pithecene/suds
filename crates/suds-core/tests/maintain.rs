@@ -19,7 +19,7 @@ use suds_core::reclaim::plan::{
 };
 use suds_core::registry::{self, Event as RegistryEvent};
 use suds_core::state::{Directories, Settings};
-use suds_core::stores::Programs;
+use suds_core::stores::{Programs, TrimState};
 use tempfile::TempDir;
 
 mod support;
@@ -1448,4 +1448,148 @@ fn unscheduled<'a>(
         .iter()
         .find(|store| store.store == id)
         .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores))
+}
+
+/// A Go build cache beneath `root` with three entries that no build used since long before `LATER`, and one that a
+/// build used a minute before it.
+fn stale_go_cache(root: &Path) -> (PathBuf, Vec<PathBuf>, PathBuf) {
+    let cache = root.join("go-build");
+    for n in 0..256 {
+        fs::create_dir_all(cache.join(format!("{n:02x}"))).unwrap();
+    }
+    fs::write(cache.join("README"), "cache").unwrap();
+    fs::write(cache.join("trim.txt"), "0").unwrap();
+    let entry = |first: &str| {
+        let path = cache
+            .join(first)
+            .join(format!("{first}{}-d", "b".repeat(62)));
+        fs::write(&path, vec![1u8; 65536]).unwrap();
+        path
+    };
+    let stale: Vec<PathBuf> = ["0a", "1c", "7f"].into_iter().map(entry).collect();
+    let recent = entry("0b");
+    let used = SystemTime::UNIX_EPOCH + Duration::from_secs(LATER as u64 - 60);
+    fs::File::open(&recent).unwrap().set_modified(used).unwrap();
+    (cache, stale, recent)
+}
+
+/// Bounded runs over a workspace whose every pass spans several slices still evict Go's build cache: the slice that
+/// measures the cache above its budget leaves the eviction pending, and the next approved run reaches it before its
+/// own scan. The entry that a build used within the idle time stays.
+#[test]
+fn bounded_runs_over_passes_of_several_slices_reach_the_eviction() {
+    let mut fixture = Fixture::new();
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let (cache, stale, recent) = stale_go_cache(&root);
+    fixture
+        .environment
+        .variables
+        .insert("GOCACHE".to_owned(), cache.into());
+    // Every checkout tracks these files, so no slice measures every checkout.
+    for index in 0..200 {
+        fs::write(fixture.repo.join(format!("source-{index}.txt")), "s").unwrap();
+    }
+    git(&fixture.repo, &["add", "."]);
+    git(&fixture.repo, &["commit", "-m", "sources"]);
+    for branch in ["one", "two", "three", "four"] {
+        fixture.linked(branch);
+    }
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    // A slice measures at most 600 entries, so each pass over this workspace spans several runs.
+    let budget = suds_core::budget::Budget {
+        max_entries: Some(1000),
+        pace_every: 0,
+        background_priority: false,
+        ..suds_core::budget::Budget::for_maintenance()
+    };
+    let git = Git::default();
+    let mut evictions = Vec::new();
+    for run in 0..8 {
+        let mut clock = || LATER;
+        let report = suds_core::maintain::maintain_with_budget(
+            &settings,
+            &fixture.context(&git),
+            &budget,
+            &mut clock,
+        )
+        .unwrap();
+        // No run completes a pass alone, so no run reaches its own stores phase.
+        assert!(report.stores.is_none(), "run {run}");
+        let reason = report.stores_skipped.as_deref().unwrap();
+        assert!(
+            reason.contains("more than one slice"),
+            "run {run}: {reason}"
+        );
+        if let Some(pending) = &report.pending_stores {
+            assert_eq!(pending.authority, Authority::StandingApproval);
+            let outcome = &pending.stores[0];
+            assert_eq!(outcome.store, "go.build-cache");
+            evictions.push((run, outcome.state));
+        }
+        assert!(recent.exists(), "run {run}");
+    }
+    // A later pass measures the cache again above its budget, since the entry that a build used stays.
+    let states: Vec<TrimState> = evictions.iter().map(|(_, state)| *state).collect();
+    assert_eq!(
+        states,
+        [TrimState::Freed, TrimState::FreedNothing],
+        "{evictions:?}"
+    );
+    assert!(stale.iter().all(|path| !path.exists()));
+}
+
+/// The pending eviction of the Go build cache at `cache` under the directory identity `inode`.
+fn pending_eviction(cache: &Path, inode: u64) -> suds_core::state::PendingEviction {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(cache).unwrap();
+    suds_core::state::PendingEviction {
+        id: "go.build-cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(cache.to_path_buf()),
+        device: meta.dev(),
+        inode,
+        measured_bytes: 4 * 65536,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    }
+}
+
+/// A run without the standing approval runs no pending eviction and keeps it for an approved run.
+#[test]
+fn a_run_without_the_standing_approval_runs_no_pending_eviction() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let (cache, stale, _) = stale_go_cache(&root);
+    let path = fixture.directories.maintain_evictions();
+    let inode = fs::symlink_metadata(&cache).unwrap().ino();
+    let pending = vec![pending_eviction(&cache, inode)];
+    suds_core::state::write_pending_evictions(&path, &pending).unwrap();
+    let mut settings = fixture.settings(false);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    assert!(report.pending_stores.is_none());
+    assert!(stale.iter().all(|path| path.exists()));
+    assert_eq!(suds_core::state::read_pending_evictions(&path), pending);
+}
+
+/// A pending eviction whose directory another one replaced removes nothing, and ends, so the next slice that measures
+/// the cache decides again.
+#[test]
+fn a_pending_eviction_of_a_replaced_directory_removes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let (cache, stale, _) = stale_go_cache(&root);
+    let path = fixture.directories.maintain_evictions();
+    let inode = fs::symlink_metadata(&cache).unwrap().ino();
+    let pending = vec![pending_eviction(&cache, inode + 1)];
+    suds_core::state::write_pending_evictions(&path, &pending).unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    let outcome = &report.pending_stores.unwrap().stores[0];
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(suds_core::state::read_pending_evictions(&path).is_empty());
+    assert!(!path.exists());
 }

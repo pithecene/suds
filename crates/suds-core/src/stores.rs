@@ -25,6 +25,7 @@ use crate::organize::native::NativePath;
 use crate::organize::plan::new_id;
 use crate::reclaim::execute::Authority;
 use crate::scan::SharedScan;
+use crate::state::PendingEviction;
 use crate::timestamp;
 
 /// The schema tag of every stores plan.
@@ -1021,35 +1022,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             // A build in progress keeps the entries that it uses, so a recent
             // change elsewhere in the cache keeps nothing else.
             (StoreStatus::Present, Some(budget)) if store.id == GO_BUILD_CACHE => {
-                let kept = inputs.idle_seconds.saturating_add(USE_PRECISION_SECONDS);
-                let since = inputs
-                    .now
-                    .saturating_sub(i64::try_from(kept).unwrap_or(i64::MAX));
-                // The eviction binds the directory that the scan measured, so a store whose identity the scan could
-                // not record, or that another directory replaced since, plans no removal.
-                let measured_identity = |eviction: Eviction| {
-                    if store.identity == Some((eviction.device, eviction.inode)) {
-                        Ok(eviction)
-                    } else {
-                        Err(format!(
-                            "{} is not the directory that the scan measured, or the scan recorded no identity of it",
-                            store.path.display()
-                        ))
-                    }
-                };
-                match Eviction::of(&store.path, budget, since)
-                    .and_then(measured_identity)
-                    .and_then(|eviction| {
-                        inside_checkout(&store.path).map(|inside| (eviction, inside))
-                    }) {
-                    // A trim removes nothing beneath a checkout that a client
-                    // may hold.
-                    Ok((_, true)) => Decision::Keep {
-                        reason: "the cache lies inside a checkout".to_owned(),
-                    },
-                    Ok((eviction, false)) => Decision::Evict { eviction },
-                    Err(reason) => Decision::Blocked { reason },
-                }
+                go_eviction(&store.path, store.identity, budget, inputs)
             }
             (StoreStatus::Present, Some(budget)) => {
                 let recent = store
@@ -1101,6 +1074,83 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             },
         }),
     }
+    StoresPlan {
+        schema: STORES_SCHEMA.to_owned(),
+        id: new_id("stores"),
+        created_at: timestamp::format_utc(inputs.now),
+        entries,
+    }
+}
+
+/// The eviction of Go's build cache at `path` to `budget`, bound to the directory `identity` that a scan measured.
+fn go_eviction(
+    path: &Path,
+    identity: Option<(u64, u64)>,
+    budget: u64,
+    inputs: &Inputs<'_>,
+) -> Decision {
+    let kept = inputs.idle_seconds.saturating_add(USE_PRECISION_SECONDS);
+    let since = inputs
+        .now
+        .saturating_sub(i64::try_from(kept).unwrap_or(i64::MAX));
+    // The eviction binds the directory that the scan measured, so a store whose identity the scan could not record,
+    // or that another directory replaced since, plans no removal.
+    let measured_identity = |eviction: Eviction| {
+        if identity == Some((eviction.device, eviction.inode)) {
+            Ok(eviction)
+        } else {
+            Err(format!(
+                "{} is not the directory that the scan measured, or the scan recorded no identity of it",
+                path.display()
+            ))
+        }
+    };
+    match Eviction::of(path, budget, since)
+        .and_then(measured_identity)
+        .and_then(|eviction| inside_checkout(path).map(|inside| (eviction, inside)))
+    {
+        // A trim removes nothing beneath a checkout that a client may hold.
+        Ok((_, true)) => Decision::Keep {
+            reason: "the cache lies inside a checkout".to_owned(),
+        },
+        Ok((eviction, false)) => Decision::Evict { eviction },
+        Err(reason) => Decision::Blocked { reason },
+    }
+}
+
+/// Plans the evictions that an earlier maintenance run measured and left pending, under the budgets of `inputs`.
+/// Each binds the directory that its slice measured, and the eviction reads the cache again before any removal.
+pub fn plan_pending(pending: &[PendingEviction], inputs: &Inputs<'_>) -> StoresPlan {
+    let entries = pending
+        .iter()
+        .map(|store| {
+            let budget = inputs.budgets.of(&store.id);
+            let decision = match budget {
+                _ if store.id != GO_BUILD_CACHE => Decision::Audit {
+                    reason: "maintenance evicts no other store".to_owned(),
+                },
+                None => Decision::Audit {
+                    reason: "the store has no budget".to_owned(),
+                },
+                Some(budget) if store.measured_bytes <= budget => Decision::Within,
+                Some(budget) => go_eviction(
+                    store.path.as_path(),
+                    Some((store.device, store.inode)),
+                    budget,
+                    inputs,
+                ),
+            };
+            Entry {
+                id: store.id.clone(),
+                path: Some(store.path.clone()),
+                measured_bytes: Some(store.measured_bytes),
+                budget_bytes: budget,
+                identity: Some((store.device, store.inode)),
+                marker_identity: None,
+                decision,
+            }
+        })
+        .collect();
     StoresPlan {
         schema: STORES_SCHEMA.to_owned(),
         id: new_id("stores"),

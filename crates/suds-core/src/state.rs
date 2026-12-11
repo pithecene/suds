@@ -76,6 +76,12 @@ impl Directories {
         self.state.join("maintain-cursor.json")
     }
 
+    /// The evictions that a maintenance run measured and left for the next run. The pass's cursor ends with its
+    /// pass, so these outlive it.
+    pub fn maintain_evictions(&self) -> PathBuf {
+        self.state.join("maintain-evictions.json")
+    }
+
     /// The report of the last maintenance run. A scheduled run prints only a
     /// summary, so the reason for a partial run survives only here.
     pub fn maintain_last(&self) -> PathBuf {
@@ -279,6 +285,57 @@ pub struct StoreMeasure {
     pub measured_at: String,
 }
 
+/// Schema tag of the evictions that a maintenance run left for the next run.
+pub const MAINTAIN_EVICTIONS_SCHEMA: &str = "suds.maintain-evictions/v1";
+
+/// The evictions that maintenance runs measured and left for a later run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingEvictions {
+    pub schema: String,
+    pub stores: Vec<PendingEviction>,
+}
+
+/// A store that a slice measured whole above its budget, and whose eviction that slice's run did not reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingEviction {
+    pub id: String,
+    pub path: crate::organize::native::NativePath,
+    /// The device and the inode of the directory that the slice measured, so an eviction binds that directory alone.
+    pub device: u64,
+    pub inode: u64,
+    pub measured_bytes: u64,
+    /// When the slice measured the store, in RFC 3339 form and UTC.
+    pub measured_at: String,
+}
+
+/// Reads the pending evictions at `path`. A missing or damaged file holds none, and the next slice that measures a
+/// store above its budget records it again.
+pub fn read_pending_evictions(path: &Path) -> Vec<PendingEviction> {
+    let Ok(text) = fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<PendingEvictions>(&text)
+        .ok()
+        .filter(|pending| pending.schema == MAINTAIN_EVICTIONS_SCHEMA)
+        .map_or_else(Vec::new, |pending| pending.stores)
+}
+
+/// Writes `stores` to `path` atomically, or removes the file when none remains.
+pub fn write_pending_evictions(path: &Path, stores: &[PendingEviction]) -> Result<(), String> {
+    if stores.is_empty() {
+        return remove_if_present(path);
+    }
+    let failed = |err: io::Error| format!("could not write {}: {err}", path.display());
+    let pending = PendingEvictions {
+        schema: MAINTAIN_EVICTIONS_SCHEMA.to_owned(),
+        stores: stores.to_vec(),
+    };
+    let text = serde_json::to_vec_pretty(&pending).map_err(|err| failed(err.into()))?;
+    write_staged(path, &text).map_err(failed)
+}
+
 /// Reads the maintenance progress cursor at `path`, returning `None` if absent
 /// or unreadable so a damaged cursor resets to a fresh pass.
 pub fn read_maintain_cursor(path: &Path) -> Option<MaintainCursor> {
@@ -302,6 +359,11 @@ pub fn write_maintain_cursor(path: &Path, cursor: &MaintainCursor) -> Result<(),
 
 /// Removes any maintenance progress cursor at `path`.
 pub fn clear_maintain_cursor(path: &Path) -> Result<(), String> {
+    remove_if_present(path)
+}
+
+/// Removes the file at `path`, which may already be gone.
+fn remove_if_present(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),

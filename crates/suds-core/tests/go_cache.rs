@@ -1,7 +1,7 @@
 //! Tests of the eviction from Go's build cache, in temporary directories.
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -355,8 +355,11 @@ fn counts_an_entry_that_go_removed_during_the_gate() {
     let cache = Cache::new();
     let oldest = cache.entry("50", "d", 50);
     let next = cache.entry("51", "d", 40);
+    // The eviction counts allocated blocks, so the budget holds the second entry's blocks exactly.
+    let allocated = |path: &Path| fs::symlink_metadata(path).unwrap().blocks() * 512;
+    assert!(allocated(&oldest) > 0);
     cache
-        .eviction(64 * KIB)
+        .eviction(allocated(&next))
         .run_gated(&mut || {
             fs::remove_file(&oldest).unwrap();
             Ok(())

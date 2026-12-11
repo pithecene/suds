@@ -207,7 +207,7 @@ impl Eviction {
                 continue;
             }
             // Go may remove an entry during the read.
-            let Some(stat) = entry_stat(directory, name)? else {
+            let Found::Entry(stat) = entry_stat(directory, name)? else {
                 continue;
             };
             // A directory of another filesystem, mounted here, is no part of
@@ -279,8 +279,10 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
     else {
         return Ok(Outcome::Kept);
     };
-    let Some(stat) = entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? else {
-        return Ok(absent_or_kept(&directory, candidate));
+    let stat = match entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? {
+        Found::Entry(stat) => stat,
+        Found::Absent => return Ok(Outcome::Gone),
+        Found::Other => return Ok(Outcome::Kept),
     };
     if !unchanged(&stat, candidate) {
         return Ok(Outcome::Kept);
@@ -290,9 +292,9 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
         gate.passed = true;
         // A build may have used the entry during the call, so the entry must still be the one that the read found.
         match entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? {
-            Some(stat) if unchanged(&stat, candidate) => {}
-            Some(_) => return Ok(Outcome::Kept),
-            None => return Ok(absent_or_kept(&directory, candidate)),
+            Found::Entry(stat) if unchanged(&stat, candidate) => {}
+            Found::Absent => return Ok(Outcome::Gone),
+            Found::Entry(_) | Found::Other => return Ok(Outcome::Kept),
         }
     }
     match rustix::fs::unlinkat(&directory, &candidate.name, AtFlags::empty()) {
@@ -302,13 +304,6 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
             candidate.name.to_string_lossy()
         ))),
     }
-}
-
-/// What became of an entry that Suds found no entry of Go in place of: Go removed it, or something else stands there.
-fn absent_or_kept(directory: &OwnedFd, candidate: &Candidate) -> Outcome {
-    let absent = rustix::fs::statat(directory, &candidate.name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_err_and(|err| err == rustix::io::Errno::NOENT);
-    if absent { Outcome::Gone } else { Outcome::Kept }
 }
 
 /// Whether `stat` describes the entry that the read found, unused since.
@@ -324,20 +319,34 @@ fn used(stat: &Stat) -> (i64, i64) {
     (stat.st_mtime as i64, stat.st_mtime_nsec as i64)
 }
 
-/// The status of a regular file that this user owns, or none. An entry of
-/// another kind, such as the directory of a cached executable, stays. So
-/// does a file with a second link, whose removal frees nothing.
-fn entry_stat(directory: &OwnedFd, name: &CStr) -> Result<Option<Stat>, String> {
+/// What Suds found at the name of an entry.
+enum Found {
+    /// Nothing stands at the name, since Go removed the entry, or Suds did.
+    Absent,
+    /// Something that Suds may not evict stands at the name.
+    Other,
+    /// A regular file that this user owns, with one link.
+    Entry(Stat),
+}
+
+/// The status of a regular file that this user owns. An entry of another
+/// kind, such as the directory of a cached executable, stays. So does a file
+/// with a second link, whose removal frees nothing.
+fn entry_stat(directory: &OwnedFd, name: &CStr) -> Result<Found, String> {
     let stat = match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::NOENT) => return Ok(Found::Absent),
         Err(err) => {
             return Err(format!("could not read {}: {err}", name.to_string_lossy()));
         }
     };
     let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
     let own = stat.st_uid == rustix::process::geteuid().as_raw();
-    Ok((regular && own && stat.st_nlink == 1).then_some(stat))
+    Ok(if regular && own && stat.st_nlink == 1 {
+        Found::Entry(stat)
+    } else {
+        Found::Other
+    })
 }
 
 /// Whether `name` is the name that Go gives an entry of this directory: the

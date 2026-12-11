@@ -7,7 +7,7 @@
 //! reads them.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -372,12 +372,16 @@ pub fn write_maintain_cursor(path: &Path, cursor: &MaintainCursor) -> Result<(),
     write_staged(path, &text).map_err(failed)
 }
 
-/// Syncs the directory that holds `path`, so that a rename into it survives a power loss.
+/// Syncs the directory that holds `path`, so that a rename into it survives a power loss. A link in place of the
+/// directory fails the sync, since the rename reached no directory through it.
 pub fn sync_parent(path: &Path) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    File::open(parent)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits().cast_signed())
+        .open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|err| format!("could not sync {}: {err}", parent.display()))
 }

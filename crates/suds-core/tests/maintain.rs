@@ -2044,3 +2044,40 @@ fn a_stale_mark_that_cannot_be_saved_removes_nothing() {
         });
     assert!(refused, "{result:?}");
 }
+
+/// A pass that carries the stale mark already still needs a sync of its cursor's directory before the first removal, so
+/// a failed sync refuses the eviction and the cache keeps every entry.
+#[test]
+fn a_failed_sync_of_a_marked_pass_removes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    unfinished_pass_workspace(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
+    let marked = suds_core::state::MaintainCursor {
+        measurement_invalidated: true,
+        ..suds_core::state::read_maintain_cursor(&cursor_path).unwrap()
+    };
+    suds_core::state::write_maintain_cursor(&cursor_path, &marked).unwrap();
+    let state = fixture.directories.state.clone();
+    // The superuser opens every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
+    // Without the right to read the state directory, Suds cannot open it to sync, and every path through it resolves.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+    let report = run_one_slice(&fixture, &settings);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stale.iter().all(|path| path.exists()));
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked);
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("could not sync")),
+        "{outcome:?}"
+    );
+}

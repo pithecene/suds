@@ -19,7 +19,7 @@ use crate::budget::{Budget, BudgetTracker};
 use crate::coordination::Mutation;
 use crate::development::{self, DevelopmentScan, Environment, Store, StoreClass, StoreStatus};
 use crate::go_cache::{Eviction, USE_PRECISION_SECONDS, inside_checkout};
-use crate::helper::{HelperPolicy, HelperRunner, HelperSpec};
+use crate::helper::{GroupFailure, HelperPolicy, HelperRunner, HelperSpec};
 use crate::installed::{self, Executable};
 use crate::organize::journal::{Event, Journal, JournalError, RunStatus};
 use crate::organize::native::NativePath;
@@ -605,19 +605,26 @@ impl Trim {
         // Every check passed, so the trim will start its program. Only now may a pass in progress take the mark, which
         // a trim that Suds refused would spend for nothing.
         before_start().map_err(TrimFailure::Refused)?;
+        // The gate read and wrote the cursors, and a stop during it holds the trim before its program starts.
+        if tracker.is_stopped() {
+            return Err(TrimFailure::Stopped(
+                "the run's budget stopped before the trim started".to_owned(),
+            ));
+        }
         let program = PathBuf::from(command.get_program());
-        let (status, errors) =
-            run_until_stopped(&mut command, tracker).map_err(|failure| match failure {
-                Waited::Launch(err) => {
+        let output = crate::helper::run_in_group(&mut command, &|| tracker.is_stopped()).map_err(
+            |failure| match failure {
+                GroupFailure::Launch(err) => {
                     TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
                 }
-                Waited::Stopped => TrimFailure::Run(format!(
+                GroupFailure::Stopped => TrimFailure::Run(format!(
                     "the run's budget stopped {} while it ran, so the store's size is unknown",
                     self.display()
                 )),
-            })?;
-        let errors = String::from_utf8_lossy(&errors);
-        if status.success() {
+            },
+        )?;
+        let errors = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
             Ok(())
         } else if self.shim_refused(&errors) {
             // The shim of a version manager refused to start the program, so the program itself never ran.
@@ -634,58 +641,6 @@ impl Trim {
             )))
         }
     }
-}
-
-/// Why the wait for a trim's program ended without the program's own exit.
-enum Waited {
-    /// The program could not start.
-    Launch(std::io::Error),
-    /// The run's budget stopped, and Suds ended the program.
-    Stopped,
-}
-
-/// Runs `command` until it exits or `tracker` stops, and returns its status and what it wrote to standard error. A
-/// trim may run long, so the wait asks the run's budget again and again, and a stop ends the program. The program
-/// holds the maintenance lock while it runs, so a program that never exits must not hold it past a stop.
-fn run_until_stopped(
-    command: &mut Command,
-    tracker: &BudgetTracker,
-) -> Result<(std::process::ExitStatus, Vec<u8>), Waited> {
-    use std::io::Read;
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().map_err(Waited::Launch)?;
-    // A reader drains standard error as the program writes it, since a full pipe would stall the program.
-    let mut stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut errors = Vec::new();
-        if let Some(stream) = stderr.as_mut() {
-            let _ = stream.read_to_end(&mut errors);
-        }
-        errors
-    });
-    let status = loop {
-        if tracker.is_stopped() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err(Waited::Stopped);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(Waited::Launch(err));
-            }
-        }
-    };
-    let errors = reader.join().unwrap_or_default();
-    Ok((status, errors))
 }
 
 /// What the shim that mise writes prints when it names no version of its program outside a project.
@@ -923,12 +878,19 @@ pub struct EngineUsage {
 }
 
 /// Asks the container engine for its disk usage. The engine reports each
-/// size as a decimal figure with a unit.
+/// size as a decimal figure with a unit. A trim's run asks it while the run
+/// holds the maintenance lock, so a termination signal ends the query.
 pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
-    let output = Command::new(docker)
-        .args(["system", "df", "--verbose", "--format", "{{json .}}"])
-        .output()
-        .map_err(|err| format!("could not run {}: {err}", docker.display()))?;
+    let mut command = Command::new(docker);
+    command.args(["system", "df", "--verbose", "--format", "{{json .}}"]);
+    let output =
+        crate::helper::run_in_group(&mut command, &|| false).map_err(|failure| match failure {
+            GroupFailure::Launch(err) => format!("could not run {}: {err}", docker.display()),
+            GroupFailure::Stopped => format!(
+                "a termination signal stopped {} system df",
+                docker.display()
+            ),
+        })?;
     if !output.status.success() {
         // The first line names the failure, and a table shows one line.
         let stderr = String::from_utf8_lossy(&output.stderr);

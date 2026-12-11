@@ -608,6 +608,71 @@ fn terminate_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// What a program that ran in its own process group returned.
+pub(crate) struct GroupOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Why a program that ran in its own process group returned no output of its own.
+pub(crate) enum GroupFailure {
+    /// The program could not start, or Suds could not wait for it.
+    Launch(io::Error),
+    /// A stop of the run, or a termination signal of the process, ended the group.
+    Stopped,
+}
+
+/// Runs `command` in a process group of its own until it exits or `stopped` holds, and returns its status and both of
+/// its streams. A caller may hold a lock while the program runs, so a stop, or a termination signal of the process,
+/// ends the whole group rather than wait on it. The program's own exit ends the rest of its group as well, since a
+/// process that it left behind could hold its streams open or go on changing what it changed.
+pub(crate) fn run_in_group(
+    command: &mut Command,
+    stopped: &dyn Fn() -> bool,
+) -> Result<GroupOutput, GroupFailure> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn().map_err(GroupFailure::Launch)?;
+    let raw_pgid = i32::try_from(child.id()).unwrap_or(0);
+    let _active_group = ActiveGroupGuard::register(raw_pgid);
+    // A reader drains each stream as the program writes it, since a full pipe would stall the program.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let waited = loop {
+        if stopped() || is_globally_cancelled() {
+            break Err(GroupFailure::Stopped);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => break Err(GroupFailure::Launch(err)),
+        }
+    };
+    terminate_group(&mut child);
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    waited.map(|status| GroupOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// A thread that reads `stream` to its end.
+fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut stream) = stream {
+            let _ = stream.read_to_end(&mut out);
+        }
+        out
+    })
+}
+
 fn read_bounded(mut stream: impl Read, limit: usize) -> Result<Vec<u8>, io::Error> {
     let mut out = Vec::new();
     let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);

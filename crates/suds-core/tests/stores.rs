@@ -16,7 +16,7 @@ use suds_core::state::Directories;
 use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
     DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, ProgramSelection, Programs, StoreOutcome,
-    StoresPlan, StoresReport, TrimState, apply, apply_with_tracker, bind_programs,
+    StoresPlan, StoresReport, TrimState, apply, apply_gated, apply_with_tracker, bind_programs,
     builder_budget_option, measure_after, plan_stores,
 };
 use tempfile::TempDir;
@@ -2986,16 +2986,25 @@ fn a_trim_that_its_checks_refuse_leaves_the_pass_unmarked() {
     assert!(!pass.measurement_invalidated);
 }
 
-/// A trim's program holds the maintenance lock while it runs, so a stop of the run ends a program that would run on.
+/// A trim's program holds the maintenance lock while it runs, so a stop of the run ends the program and every process
+/// that it started, which would otherwise run on and hold its streams open.
 #[test]
-fn a_stop_ends_a_trims_program() {
+fn a_stop_ends_a_trims_program_and_its_workers() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    let plan = ccache_trim(&root, "exec /bin/sleep 60");
+    let begun = root.join("begun");
+    let plan = ccache_trim(
+        &root,
+        &format!("/bin/sleep 60 &\n: > \"{}\"\nwait", begun.display()),
+    );
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let stopping = Arc::clone(&tracker);
     let stopper = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The stop comes once the program runs, since a stop before it starts holds the trim as a refusal.
+        let waited = std::time::Instant::now();
+        while !begun.exists() && waited.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         stopping.cancel();
     });
     let started = std::time::Instant::now();
@@ -3020,4 +3029,31 @@ fn a_stop_ends_a_trims_program() {
             .is_some_and(|reason| reason.contains("stopped")),
         "{ccache:?}"
     );
+}
+
+/// A stop while the gate marks the passes holds the trim before its program starts.
+#[test]
+fn a_stop_during_the_gate_holds_the_trims_program() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ran = root.join("ran");
+    let plan = ccache_trim(&root, &format!(": > \"{}\"", ran.display()));
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply_gated(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+        &mut |_| {
+            tracker.cancel();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let ccache = outcome(&report, "ccache.cache");
+    assert_eq!(ccache.state, TrimState::Stopped, "{ccache:?}");
+    assert!(!ran.exists());
 }

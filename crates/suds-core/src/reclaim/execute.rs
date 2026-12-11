@@ -366,6 +366,11 @@ pub fn apply_with_bounds(
                     if bounds.is_some_and(|b| b.tracker.is_stopped()) {
                         return Err("stopped by execution budget".to_owned());
                     }
+                    // A person's reclaim sets no budget, yet a termination signal during the gate holds its removal
+                    // too.
+                    if crate::helper::is_globally_cancelled() {
+                        return Err("stopped by a termination signal".to_owned());
+                    }
                     remove(candidate, git, _coord).map(|()| checked.evidence)
                 })
             }

@@ -305,11 +305,13 @@ fn a_repository_whose_path_is_no_text_keeps_its_own_project() {
     );
 }
 
-/// A reclaim waits for a maintenance run before it opens the journal, as maintenance takes its lock first. The
-/// maintenance run that holds the lock therefore opens the journal while the reclaim waits.
+/// A reclaim takes the maintenance lock before it opens the journal, in the order that maintenance takes the two, so
+/// neither run waits on the other in a circle. While the test holds the journal, a reclaim in that order holds the
+/// maintenance lock as it waits for the journal. A reclaim in the other order waits for the journal holding nothing.
 #[test]
-fn a_reclaim_waits_for_maintenance_before_it_opens_the_journal() {
-    use suds_core::coordination::Mutation;
+fn a_reclaim_takes_the_maintenance_lock_before_the_journal() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
     use suds_core::organize::journal::Journal;
     use suds_core::reclaim::plan::{RECLAIM_SCHEMA, ReclaimPlan};
     let temp = TempDir::new().unwrap();
@@ -318,11 +320,10 @@ fn a_reclaim_waits_for_maintenance_before_it_opens_the_journal() {
         variables: HashMap::new(),
     };
     let directories = Directories::of(&environment).unwrap();
-    // A run of removals takes the lock that a maintenance run takes, so it stands in for one.
-    let maintenance = Mutation::begin(&directories).unwrap();
+    let journal = Journal::open(&directories.journal()).unwrap();
     let plan = ReclaimPlan {
         schema: RECLAIM_SCHEMA.to_owned(),
-        id: "plan-waits".to_owned(),
+        id: "plan-in-order".to_owned(),
         created_at: "2096-10-02T07:06:40Z".to_owned(),
         idle_seconds: 0,
         tolerate_unreadable_processes: false,
@@ -330,10 +331,26 @@ fn a_reclaim_waits_for_maintenance_before_it_opens_the_journal() {
     };
     let waiting = environment.clone();
     let reclaim = std::thread::spawn(move || apply(&waiting, &plan, 0));
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let journal = Journal::open(&directories.journal());
-    assert!(journal.is_ok(), "{:?}", journal.err());
+    // The lock beside the pressure record is the maintenance lock, and a probe with no patience finds it held.
+    let maintenance = directories.pressure().with_extension("maintain");
+    let mut held = false;
+    let begun = Instant::now();
+    while !reclaim.is_finished() && begun.elapsed() < Duration::from_secs(20) {
+        match registry::lock_bounded(
+            &maintenance,
+            &AtomicBool::new(false),
+            Duration::ZERO,
+            "a probe",
+        ) {
+            Ok(probe) => drop(probe),
+            Err(_) => {
+                held = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     drop(journal);
-    drop(maintenance);
-    assert!(reclaim.join().unwrap().is_ok());
+    let _ = reclaim.join().unwrap();
+    assert!(held);
 }

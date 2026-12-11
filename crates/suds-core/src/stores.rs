@@ -25,6 +25,7 @@ use crate::organize::native::NativePath;
 use crate::organize::plan::new_id;
 use crate::reclaim::execute::Authority;
 use crate::scan::SharedScan;
+use crate::state::PendingEviction;
 use crate::timestamp;
 
 /// The schema tag of every stores plan.
@@ -1021,35 +1022,7 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             // A build in progress keeps the entries that it uses, so a recent
             // change elsewhere in the cache keeps nothing else.
             (StoreStatus::Present, Some(budget)) if store.id == GO_BUILD_CACHE => {
-                let kept = inputs.idle_seconds.saturating_add(USE_PRECISION_SECONDS);
-                let since = inputs
-                    .now
-                    .saturating_sub(i64::try_from(kept).unwrap_or(i64::MAX));
-                // The eviction binds the directory that the scan measured, so a store whose identity the scan could
-                // not record, or that another directory replaced since, plans no removal.
-                let measured_identity = |eviction: Eviction| {
-                    if store.identity == Some((eviction.device, eviction.inode)) {
-                        Ok(eviction)
-                    } else {
-                        Err(format!(
-                            "{} is not the directory that the scan measured, or the scan recorded no identity of it",
-                            store.path.display()
-                        ))
-                    }
-                };
-                match Eviction::of(&store.path, budget, since)
-                    .and_then(measured_identity)
-                    .and_then(|eviction| {
-                        inside_checkout(&store.path).map(|inside| (eviction, inside))
-                    }) {
-                    // A trim removes nothing beneath a checkout that a client
-                    // may hold.
-                    Ok((_, true)) => Decision::Keep {
-                        reason: "the cache lies inside a checkout".to_owned(),
-                    },
-                    Ok((eviction, false)) => Decision::Evict { eviction },
-                    Err(reason) => Decision::Blocked { reason },
-                }
+                go_eviction(&store.path, store.identity, budget, inputs)
             }
             (StoreStatus::Present, Some(budget)) => {
                 let recent = store
@@ -1101,6 +1074,109 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             },
         }),
     }
+    StoresPlan {
+        schema: STORES_SCHEMA.to_owned(),
+        id: new_id("stores"),
+        created_at: timestamp::format_utc(inputs.now),
+        entries,
+    }
+}
+
+/// The eviction of Go's build cache at `path` to `budget`, bound to the directory `identity` that a scan measured.
+fn go_eviction(
+    path: &Path,
+    identity: Option<(u64, u64)>,
+    budget: u64,
+    inputs: &Inputs<'_>,
+) -> Decision {
+    let kept = inputs.idle_seconds.saturating_add(USE_PRECISION_SECONDS);
+    let since = inputs
+        .now
+        .saturating_sub(i64::try_from(kept).unwrap_or(i64::MAX));
+    // The eviction binds the directory that the scan measured, so a store whose identity the scan could not record,
+    // or that another directory replaced since, plans no removal.
+    let measured_identity = |eviction: Eviction| {
+        if identity == Some((eviction.device, eviction.inode)) {
+            Ok(eviction)
+        } else {
+            Err(format!(
+                "{} is not the directory that the scan measured, or the scan recorded no identity of it",
+                path.display()
+            ))
+        }
+    };
+    match Eviction::of(path, budget, since)
+        .and_then(measured_identity)
+        .and_then(|eviction| inside_checkout(path).map(|inside| (eviction, inside)))
+    {
+        // A trim removes nothing beneath a checkout that a client may hold.
+        Ok((_, true)) => Decision::Keep {
+            reason: "the cache lies inside a checkout".to_owned(),
+        },
+        Ok((eviction, false)) => Decision::Evict { eviction },
+        Err(reason) => Decision::Blocked { reason },
+    }
+}
+
+/// Plans the evictions that an earlier maintenance run measured and left pending, under the budgets of `inputs`.
+/// Each binds the directory that its slice measured, which must still be the store that discovery names under
+/// `environment`, by a route that discovery accepts. The record's size only scheduled the eviction, so the caller
+/// measures the cache again before any removal.
+pub fn plan_pending(
+    pending: &[PendingEviction],
+    environment: &Environment,
+    inputs: &Inputs<'_>,
+) -> StoresPlan {
+    let entries = pending
+        .iter()
+        .map(|store| {
+            let budget = inputs.budgets.of(&store.id);
+            let current = development::store_path(environment, &store.id);
+            let decision = match budget {
+                _ if store.id != GO_BUILD_CACHE => Decision::Audit {
+                    reason: "maintenance evicts no other store".to_owned(),
+                },
+                // A record names no authority of its own, so a store that the settings no longer place there keeps
+                // its entries.
+                _ if current.as_deref() != Some(store.path.as_path()) => Decision::Blocked {
+                    reason: format!(
+                        "{} is no longer the directory that discovery names for the store",
+                        store.path.display()
+                    ),
+                },
+                None => Decision::Audit {
+                    reason: "the store has no budget".to_owned(),
+                },
+                // The path must still lead to the recorded directory by the route that discovery accepts, so a link
+                // that replaced a parent beneath the home directory refuses the eviction.
+                Some(budget) => {
+                    match development::store_identity(environment, store.path.as_path()) {
+                        Ok(Some(identity)) if identity == (store.device, store.inode) => {
+                            go_eviction(store.path.as_path(), Some(identity), budget, inputs)
+                        }
+                        Ok(_) => Decision::Blocked {
+                            reason: format!(
+                                "{} no longer leads to the directory that the slice measured",
+                                store.path.display()
+                            ),
+                        },
+                        Err(err) => Decision::Blocked {
+                            reason: format!("could not read {}: {err}", store.path.display()),
+                        },
+                    }
+                }
+            };
+            Entry {
+                id: store.id.clone(),
+                path: Some(store.path.clone()),
+                measured_bytes: Some(store.measured_bytes),
+                budget_bytes: budget,
+                identity: Some((store.device, store.inode)),
+                marker_identity: None,
+                decision,
+            }
+        })
+        .collect();
     StoresPlan {
         schema: STORES_SCHEMA.to_owned(),
         id: new_id("stores"),
@@ -2326,6 +2402,28 @@ pub fn apply_with_tracker(
     allow_external_trims: bool,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
+    apply_gated(
+        journal,
+        plan,
+        authority,
+        tracker,
+        allow_external_trims,
+        measure,
+        &mut |_| Ok(()),
+    )
+}
+
+/// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal. A
+/// failure of that call refuses the eviction, which then removes nothing.
+pub fn apply_gated(
+    journal: &mut Journal,
+    plan: &StoresPlan,
+    authority: Authority,
+    tracker: &Arc<BudgetTracker>,
+    allow_external_trims: bool,
+    measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
+    before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
+) -> Result<StoresReport, JournalError> {
     let run = new_id("run");
     journal.append(Event::StoresStarted {
         run: run.clone(),
@@ -2356,7 +2454,8 @@ pub fn apply_with_tracker(
                 Some("this run trims no store through a program outside Suds".to_owned()),
             ),
             Decision::Trim { .. } | Decision::Evict { .. } => {
-                let (trim, outcome) = run_trim(journal, &run, entry, tracker, measure)?;
+                let (trim, outcome) =
+                    run_trim(journal, &run, entry, tracker, measure, before_removal)?;
                 trims.push(trim);
                 stores.push(store_outcome(entry, outcome.0, outcome.1, outcome.2));
                 continue;
@@ -2397,6 +2496,7 @@ fn run_trim(
     entry: &Entry,
     tracker: &Arc<BudgetTracker>,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
+    before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
 ) -> Result<(TrimOutcome, Attempt), JournalError> {
     let command = match &entry.decision {
         Decision::Trim { trim } => trim.display(),
@@ -2425,14 +2525,19 @@ fn run_trim(
         store: entry.id.clone(),
         command: command.clone(),
     })?;
-    let ran = match &entry.decision {
-        Decision::Evict { eviction } => eviction.run_checked().map_err(|failure| match failure {
-            crate::go_cache::EvictionFailure::Refused(reason) => TrimFailure::Refused(reason),
-            crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
-        }),
-        Decision::Trim { trim } => trim.run(tracker),
-        _ => Ok(()),
-    };
+    let ran =
+        match &entry.decision {
+            Decision::Evict { eviction } => eviction
+                .run_gated(&mut || before_removal(entry))
+                .map_err(|failure| match failure {
+                    crate::go_cache::EvictionFailure::Refused(reason) => {
+                        TrimFailure::Refused(reason)
+                    }
+                    crate::go_cache::EvictionFailure::Failed(reason) => TrimFailure::Run(reason),
+                }),
+            Decision::Trim { trim } => trim.run(tracker),
+            _ => Ok(()),
+        };
     // A measure that fails after a trim that ran leaves the trim's effect unknown.
     let outcome = ran.and_then(|()| measure(entry).map_err(TrimFailure::Run));
     journal.append(match &outcome {
@@ -2503,6 +2608,34 @@ pub fn measure_after(entry: &Entry, docker: &Path) -> Result<u64, String> {
     )
 }
 
+/// The allocated bytes of the directory `path`, measured within `tracker`. The moment `when`, such as "after the
+/// trim", names the measure in the reason of a failure.
+pub(crate) fn measure_directory(
+    path: &Path,
+    tracker: &Arc<BudgetTracker>,
+    when: &str,
+) -> Result<u64, String> {
+    let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
+    let (measure, survey, _) = development::survey_tree_with(path, &mut scan, &mut |_, _| {});
+    if scan.is_stopped() {
+        return Err(format!(
+            "the execution budget stopped the measure of {} {when}",
+            path.display()
+        ));
+    }
+    // A measurement that could not read an entry states no size, so the run records a failure and claims no freed
+    // space.
+    if !survey.is_clear() {
+        return Err(format!(
+            "Suds could not measure {} {when}: {} entries were unreadable and {} mount points lie beneath it",
+            path.display(),
+            survey.error_count,
+            survey.skipped_mount_count
+        ));
+    }
+    Ok(measure.allocated_bytes)
+}
+
 /// Like [`measure_after`], sharing an execution `tracker` for directory re-measurement.
 pub(crate) fn measure_after_with_tracker(
     entry: &Entry,
@@ -2510,26 +2643,7 @@ pub(crate) fn measure_after_with_tracker(
     tracker: &Arc<BudgetTracker>,
 ) -> Result<u64, String> {
     if let Some(path) = &entry.path {
-        let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
-        let (measure, survey, _) =
-            development::survey_tree_with(path.as_path(), &mut scan, &mut |_, _| {});
-        if scan.is_stopped() {
-            return Err(format!(
-                "stopped measuring {} after trim by execution budget",
-                path.display()
-            ));
-        }
-        // A measurement that could not read an entry states no size, so the
-        // run records a failure and claims no freed space.
-        if !survey.is_clear() {
-            return Err(format!(
-                "Suds could not measure {} after the trim: {} entries were unreadable and {} mount points lie beneath it",
-                path.display(),
-                survey.error_count,
-                survey.skipped_mount_count
-            ));
-        }
-        return Ok(measure.allocated_bytes);
+        return measure_directory(path.as_path(), tracker, "after the trim");
     }
     let usage = engine_usage(docker)?;
     Ok(match entry.id.as_str() {

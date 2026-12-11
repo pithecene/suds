@@ -289,7 +289,7 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
         )?;
         return write_maintenance_stores(out, report);
     }
-    if report.reclaim.is_none() && report.stores.is_none() {
+    if report.reclaim.is_none() && report.stores.is_none() && report.pending_stores.is_none() {
         writeln!(
             out,
             "Suds observed development storage and changed nothing."
@@ -297,7 +297,12 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
         return write_maintenance_stores(out, report);
     }
     let reclaimed = report.reclaim.as_ref().map_or(0, |run| run.freed_bytes);
-    let trimmed = report.stores.as_ref().map_or(0, |run| run.freed_bytes);
+    let trimmed = report
+        .pending_stores
+        .iter()
+        .chain(&report.stores)
+        .map(|run| run.freed_bytes)
+        .sum();
     writeln!(
         out,
         "Suds reclaimed about {} from development directories and trimmed about {} from the stores. The journal records each change.",
@@ -309,12 +314,21 @@ fn write_maintenance(out: &mut impl Write, report: &MaintenanceReport) -> io::Re
 
 /// Prints why a run trimmed no store, whether or not it knows a store, and the outcome of each store.
 fn write_maintenance_stores(out: &mut impl Write, report: &MaintenanceReport) -> io::Result<()> {
-    if let Some(reason) = &report.stores_skipped {
+    if let Some(pending) = &report.pending_stores {
         writeln!(
             out,
-            "Suds trimmed no store in this run: {}.",
-            escape(reason)
+            "Suds first ran the evictions that an earlier run measured and left pending."
         )?;
+        crate::stores::write_store_outcomes(out, &pending.stores)?;
+    }
+    if let Some(reason) = &report.stores_skipped {
+        // The pending evictions ran before the stores phase, and the reason concerns that phase alone.
+        let opening = if report.pending_stores.is_some() {
+            "Suds planned no other trim in this run"
+        } else {
+            "Suds trimmed no store in this run"
+        };
+        writeln!(out, "{opening}: {}.", escape(reason))?;
     }
     if let Some(stores) = &report.stores {
         crate::stores::write_store_outcomes(out, &stores.stores)?;

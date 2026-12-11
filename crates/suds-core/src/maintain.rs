@@ -31,9 +31,10 @@ use crate::registry;
 use crate::scan::ScanDedup;
 use crate::state::{
     self, CursorDedup, Directories, MAINTAIN_ATTEMPT_SCHEMA, MAINTAIN_CURSOR_SCHEMA,
-    MAINTAIN_LAST_SCHEMA, MaintainCursor, MaintainCursorMode, Settings, write_staged,
+    MAINTAIN_LAST_SCHEMA, MaintainCursor, MaintainCursorMode, PendingEviction, Settings,
+    write_staged,
 };
-use crate::stores::{self, Budgets, Inputs, Programs, StoresReport};
+use crate::stores::{self, Budgets, Inputs, Programs, StoresReport, TrimState};
 use crate::timestamp;
 
 /// The schema tag of a maintenance run's result.
@@ -72,8 +73,11 @@ pub struct MaintenanceReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem_available_after_bytes: Option<u64>,
     pub reclaim: Option<ReclaimReport>,
+    /// The evictions that an earlier run measured and left pending, which this run ran before its scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_stores: Option<StoresReport>,
     pub stores: Option<StoresReport>,
-    /// Why this run trimmed no store, when it did not reach the stores. A trim from an earlier run then stays that
+    /// Why this run skipped its stores phase, when it did not reach the stores. A trim from an earlier run then stays that
     /// run's outcome, not this one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stores_skipped: Option<String>,
@@ -103,6 +107,15 @@ impl MaintenanceReport {
             || self.failed_trims() > 0
     }
 
+    /// The pending evictions whose cache this run could not measure, so a transient read error leaves the run partial.
+    fn unmeasured_pending(&self) -> usize {
+        self.pending_stores
+            .iter()
+            .flat_map(|stores| &stores.stores)
+            .filter(|outcome| outcome.state == TrimState::NotMeasured)
+            .count()
+    }
+
     fn failed_removals(&self) -> usize {
         self.reclaim
             .iter()
@@ -112,8 +125,9 @@ impl MaintenanceReport {
     }
 
     fn failed_trims(&self) -> usize {
-        self.stores
+        self.pending_stores
             .iter()
+            .chain(&self.stores)
             .flat_map(|stores| &stores.trims)
             .filter(|trim| trim.failure.is_some())
             .count()
@@ -141,6 +155,8 @@ pub enum IncompleteReason {
     /// The budget stopped the run. Its phase is the first phase whose work the stop denied: the phase that it cut
     /// short, or the phase that it kept from starting.
     BudgetStopped { cause: StopCause, phase: Phase },
+    /// Pending evictions whose cache the run could not measure again, so it removed nothing from them.
+    PendingStoresUnmeasured { count: usize },
     /// The scan reached its share of the entries, which keeps the rest of the budget for verification and
     /// reclamation.
     ScanSliceCapped,
@@ -419,10 +435,12 @@ pub fn maintain_observe_with_budget(
 }
 
 /// Why a pass whose scan spans more than one slice trims no store.
-const SLICED_PASS: &str = "the scan of this pass spans more than one slice, so it trimmed no store";
+const SLICED_PASS: &str =
+    "the scan of this pass spans more than one slice, so the run skipped its stores phase";
 
 /// Why a pass whose single scan read short trims no store.
-const INCOMPLETE_SCAN: &str = "the scan of this pass is incomplete, so it trimmed no store";
+const INCOMPLETE_SCAN: &str =
+    "the scan of this pass is incomplete, so the run skipped its stores phase";
 
 /// What stopped a scan that left nothing for a later slice to resume.
 fn stop_of_scan(cause: StopCause) -> &'static str {
@@ -480,14 +498,25 @@ fn budgets_of(settings: &Settings) -> Budgets {
     budgets
 }
 
-/// Records in `report` why this run trimmed no store, and the outcome of each store that the pass found.
+/// Records in `report` why this run skipped its stores phase, and the outcome of each store that the pass found.
 fn report_skipped_stores(
     report: &mut MaintenanceReport,
     reason: &str,
     prior: &[state::StoreMeasure],
     current: Vec<state::StoreMeasure>,
 ) {
-    report.unscheduled_stores = unscheduled_outcomes(prior, current, reason);
+    // A store whose pending eviction this run attempted states its outcome there, so no earlier measure stands
+    // beside it.
+    let attempted: Vec<(String, Option<NativePath>)> = report
+        .pending_stores
+        .iter()
+        .flat_map(|run| &run.stores)
+        .map(|outcome| (outcome.store.clone(), outcome.path.clone()))
+        .collect();
+    report.unscheduled_stores = unscheduled_outcomes(prior, current, reason)
+        .into_iter()
+        .filter(|outcome| !attempted.contains(&(outcome.store.clone(), outcome.path.clone())))
+        .collect();
     report.stores_skipped = Some(reason.to_owned());
 }
 
@@ -822,6 +851,13 @@ fn conclude(
     if let (Some(cause), Some(phase)) = (tracker.stop_cause(), facts.stopped_in) {
         reasons.push(IncompleteReason::BudgetStopped { cause, phase });
     }
+    // The pending evictions run before the scan, so their gap leads the scan's.
+    let unmeasured_pending = report.unmeasured_pending();
+    if unmeasured_pending > 0 {
+        reasons.push(IncompleteReason::PendingStoresUnmeasured {
+            count: unmeasured_pending,
+        });
+    }
     // A complete measurement after the reclamation reads every root again, so the slice's gaps and the cursor's
     // conditions no longer describe the reading that the run leaves.
     let slice_stands = !facts.post_scan_complete;
@@ -985,8 +1021,43 @@ fn maintain_locked(
     } else {
         MaintainCursorMode::Reclaim
     };
+    // The pressure counts every root and every store, so the audit covers each of them. The audit refuses a root that
+    // left its place before any removal, and it reads the free space before this run changed it.
+    let others: Vec<_> = settings
+        .roots
+        .iter()
+        .skip(1)
+        .cloned()
+        .chain(development::store_locations(context.environment))
+        .collect();
+    let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
+    let available_before = Some(audited.available_bytes);
+    // The evictions that an earlier slice measured run before the scan, which could otherwise spend the budget of
+    // every run in a pass that no single run completes.
+    let evictions_path = context.directories.maintain_evictions();
+    // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree.
     let existing_cursor = state::read_maintain_cursor(&cursor_path)
         .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
+    let (pending_stores, evicted_counted_store) = if cursor_mode == MaintainCursorMode::Reclaim {
+        run_pending_evictions(
+            settings,
+            context,
+            &tracker,
+            &evictions_path,
+            existing_cursor
+                .as_ref()
+                .map(|cursor| (cursor_path.as_path(), cursor)),
+        )?
+    } else {
+        (None, false)
+    };
+    let stopped_before_scan = tracker.stop_cause().is_some();
+    // A pending eviction changed the free space, so the reading after maintenance starts from a sample taken after it.
+    let available_after_pending = if pending_stores.is_some() {
+        Some(arena::audit(first, &others, settings.ceiling_bytes)?.available_bytes)
+    } else {
+        available_before
+    };
     let skip_set: HashSet<PathBuf> = existing_cursor
         .as_ref()
         .map(|cursor| cursor.completed_checkouts.iter().cloned().collect())
@@ -1008,9 +1079,10 @@ fn maintain_locked(
     let prior_had_errors = existing_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.had_errors);
-    let prior_invalidated = existing_cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.measurement_invalidated);
+    let prior_invalidated = evicted_counted_store
+        || existing_cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.measurement_invalidated);
     let prior_dedup = existing_cursor
         .as_ref()
         .map(|cursor| dedup_from_cursor(&cursor.dedup));
@@ -1077,7 +1149,8 @@ fn maintain_locked(
         earlier_slice_invalidated: prior_invalidated,
         post_scan_incomplete: false,
         post_scan_complete: false,
-        stopped_in: None,
+        // A stop that the pending evictions met denied store work before the scan began.
+        stopped_in: stopped_before_scan.then_some(Phase::Stores),
     };
     facts.end_phase(&tracker, Phase::Scan);
     let full_scan_complete = !slice_incomplete
@@ -1115,9 +1188,12 @@ fn maintain_locked(
     {
         SLICED_PASS.to_owned()
     } else if let Some(cause) = stop_cause {
-        format!("{}, so it trimmed no store", stop_of_scan(cause))
+        format!(
+            "{}, so the run skipped its stores phase",
+            stop_of_scan(cause)
+        )
     } else if slice.slice_capped {
-        "the scan met the cap of its slice before it measured any work whole, so it trimmed no store"
+        "the scan met the cap of its slice before it measured any work whole, so the run skipped its stores phase"
                 .to_owned()
     } else {
         INCOMPLETE_SCAN.to_owned()
@@ -1130,7 +1206,10 @@ fn maintain_locked(
         &empty_reclaimed,
         count_workspaces,
     );
-    let accumulated_usage = prior_usage.saturating_add(slice_completed_bytes);
+    // The total of an invalidated pass may count state that no longer exists, so its reading counts only this slice's
+    // bytes, a lower bound.
+    let counted_prior_usage = if prior_invalidated { 0 } else { prior_usage };
+    let accumulated_usage = counted_prior_usage.saturating_add(slice_completed_bytes);
     let measured_usage = if full_scan_complete {
         accumulated_usage
     } else {
@@ -1247,17 +1326,6 @@ fn maintain_locked(
         }
         Ok(())
     };
-    // The pressure counts every root and every store, so the audit covers
-    // each of them.
-    let others: Vec<_> = settings
-        .roots
-        .iter()
-        .skip(1)
-        .cloned()
-        .chain(development::store_locations(context.environment))
-        .collect();
-    let audited = arena::audit(first, &others, settings.ceiling_bytes)?;
-    let available_before = Some(audited.available_bytes);
     let filesystem_before = (context.filesystem)(first);
     let measurement = Measurement {
         usage_bytes: measured_usage,
@@ -1302,14 +1370,31 @@ fn maintain_locked(
         errors: inspection.errors,
         standing_approval: settings.standing_approval,
         filesystem_available_before_bytes: available_before,
-        filesystem_available_after_bytes: available_before,
+        filesystem_available_after_bytes: available_after_pending,
         reclaim: None,
+        pending_stores,
         stores: None,
         stores_skipped: None,
         unscheduled_stores: Vec::new(),
         incomplete: Vec::new(),
         budget: BudgetUse::of(&tracker, HelperUse::default()),
         record_failure: None,
+    };
+    // A run whose stores phase does not run leaves pending each store that this slice measured whole.
+    let record_pending = || {
+        let measured = slice_stores(
+            &scan,
+            &completed_checkout_set,
+            &completed_store_set,
+            count_workspaces,
+        )
+        .measured;
+        record_pending_evictions(
+            &evictions_path,
+            &measured,
+            &budgets_of(settings),
+            initial_now,
+        )
     };
     if observe_only || !settings.standing_approval {
         persist_cursor(
@@ -1359,6 +1444,7 @@ fn maintain_locked(
             false,
             slice_incomplete,
         )?;
+        record_pending()?;
         report_skipped_stores(
             &mut report,
             &unfinished_reason,
@@ -1477,6 +1563,7 @@ fn maintain_locked(
             &prior_store_measures,
             slice_measures.to_vec(),
         );
+        record_pending()?;
     }
     if stores_allowed {
         let budgets = budgets_of(settings);
@@ -1594,6 +1681,161 @@ fn maintain_locked(
     Ok(report)
 }
 
+/// Runs the evictions at `path` that earlier runs left pending. Each attempt ends its record, a stop included, since a
+/// cache that outgrew the run's budget would otherwise spend every later run's budget before its scan. A later slice
+/// that measures the cache whole above its budget records it again.
+fn run_pending_evictions(
+    settings: &Settings,
+    context: &Context<'_>,
+    tracker: &Arc<BudgetTracker>,
+    path: &Path,
+    pass: Option<(&Path, &MaintainCursor)>,
+) -> Result<(Option<StoresReport>, bool), String> {
+    let pending = state::read_pending_evictions(path)?;
+    if pending.is_empty() {
+        return Ok((None, false));
+    }
+    let budgets = budgets_of(settings);
+    let engine = Err("a pending eviction reads no container engine".to_owned());
+    let inputs = Inputs {
+        budgets: &budgets,
+        programs: context.programs,
+        engine: &engine,
+        builder_budget_option: "",
+        idle_seconds: settings.idle_minutes.saturating_mul(60),
+        now: context.now,
+    };
+    let mut plan = stores::plan_pending(&pending, context.environment, &inputs);
+    let docker = &context.programs.docker;
+    // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
+    // Go may have trimmed the cache, or the owner may have changed its budget, since.
+    // Each stopped cache keeps its place in the plan, since the report states the outcomes in the plan's order.
+    let mut stopped: Vec<(usize, stores::StoreOutcome)> = Vec::new();
+    let mut planned = Vec::new();
+    for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
+        let Some(directory) = entry
+            .path
+            .clone()
+            .filter(|_| matches!(entry.decision, stores::Decision::Evict { .. }))
+        else {
+            planned.push(entry);
+            continue;
+        };
+        match stores::measure_directory(directory.as_path(), tracker, "before its eviction") {
+            Ok(now) => {
+                entry.measured_bytes = Some(now);
+                if entry.budget_bytes.is_some_and(|budget| now <= budget) {
+                    entry.decision = stores::Decision::Within;
+                }
+            }
+            // A stop leaves no size of this run, so the store reads as stopped with no size and no trim's figures.
+            Err(reason) if tracker.is_stopped() => {
+                let outcome = stores::StoreOutcome {
+                    store: entry.id,
+                    path: entry.path,
+                    state: TrimState::Stopped,
+                    reason: Some(reason),
+                    measured_bytes: None,
+                    after_bytes: None,
+                    budget_bytes: entry.budget_bytes,
+                    deficit_bytes: None,
+                };
+                stopped.push((position, outcome));
+                continue;
+            }
+            // The record's size is no measure of this run, so the store reads as not measured.
+            Err(reason) => {
+                entry.measured_bytes = None;
+                entry.decision = stores::Decision::Audit { reason };
+            }
+        }
+        planned.push(entry);
+    }
+    plan.entries = planned;
+    let mut journal =
+        Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
+    // A removal from a cache that the pass in progress counted leaves the pass's total stale. Before its first removal,
+    // the run saves the mark and syncs its directory, so a power loss cannot keep a removal without the mark. The sync
+    // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark.
+    let mut marked = false;
+    let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
+        let Some((cursor_path, cursor)) = pass else {
+            return Ok(());
+        };
+        if marked || !cursor.completed_stores.contains(&entry.id) {
+            return Ok(());
+        }
+        if !cursor.measurement_invalidated {
+            let stale = MaintainCursor {
+                measurement_invalidated: true,
+                ..cursor.clone()
+            };
+            state::write_maintain_cursor(cursor_path, &stale)?;
+        }
+        state::sync_parent(cursor_path)?;
+        marked = true;
+        Ok(())
+    };
+    let mut report = stores::apply_gated(
+        &mut journal,
+        &plan,
+        Authority::StandingApproval,
+        tracker,
+        false,
+        &mut |entry| stores::measure_after_with_tracker(entry, docker, tracker),
+        &mut before_removal,
+    )
+    .map_err(|err| err.to_string())?;
+    // The positions rise, so each insertion leaves the earlier ones in place.
+    for (position, outcome) in stopped {
+        report.stores.insert(position, outcome);
+    }
+    state::write_pending_evictions(path, &[])?;
+    Ok((Some(report), marked))
+}
+
+/// Records at `path` each Go build cache in `measured` above its budget, for the next run to evict. A store that the
+/// slice measured again replaces its earlier record, so a cache that fell within its budget leaves none.
+fn record_pending_evictions(
+    path: &Path,
+    measured: &[&Store],
+    budgets: &Budgets,
+    now: i64,
+) -> Result<(), String> {
+    // A directory without the cache's marker proves no cache, so only a store that the scan recognized enters.
+    let caches: Vec<&Store> = measured
+        .iter()
+        .copied()
+        .filter(|store| store.id == stores::GO_BUILD_CACHE && store.status == StoreStatus::Present)
+        .collect();
+    if caches.is_empty() {
+        return Ok(());
+    }
+    let over: Vec<PendingEviction> = caches
+        .iter()
+        .filter_map(|store| {
+            let budget = budgets.of(&store.id)?;
+            let (device, inode) = store.identity?;
+            (store.measure.allocated_bytes > budget).then(|| PendingEviction {
+                id: store.id.clone(),
+                path: NativePath::new(store.path.clone()),
+                device,
+                inode,
+                measured_bytes: store.measure.allocated_bytes,
+                measured_at: timestamp::format_utc(now),
+            })
+        })
+        .collect();
+    let mut pending = state::read_pending_evictions(path)?;
+    pending.retain(|held| {
+        !caches
+            .iter()
+            .any(|store| store.id == held.id && store.path == held.path.as_path())
+    });
+    pending.extend(over);
+    state::write_pending_evictions(path, &pending)
+}
+
 /// The last reading that a maintenance run recorded, or none.
 pub fn read_pressure(path: &Path) -> Option<Pressure> {
     let text = fs::read(path).ok()?;
@@ -1639,6 +1881,7 @@ mod tests {
             filesystem_available_before_bytes: None,
             filesystem_available_after_bytes: None,
             reclaim: None,
+            pending_stores: None,
             stores: None,
             stores_skipped: None,
             unscheduled_stores: Vec::new(),

@@ -1662,14 +1662,13 @@ fn run_with_one_entry(fixture: &Fixture) -> suds_core::maintain::MaintenanceRepo
         ..suds_core::budget::Budget::for_maintenance()
     };
     let mut clock = || LATER;
-    let report = suds_core::maintain::maintain_with_budget(
+    suds_core::maintain::maintain_with_budget(
         &settings,
         &fixture.context(&Git::default()),
         &budget,
         &mut clock,
     )
-    .unwrap();
-    report
+    .unwrap()
 }
 
 /// A budget's stop before the eviction removes nothing and names the stores as the phase whose work it denied. It

@@ -118,11 +118,12 @@ mark itself, as when Suds marks one pass and cannot mark the other, keeps
 the mark that it wrote, which costs that pass only a new measurement.
 
 The apply holds the lock until each program exits. Each program shares
-the process group of Suds, so a terminal's interrupt reaches it and each
-process that it starts there. A process that leaves
-the group or ignores the interrupt can keep the apply waiting. Once an
-interrupt arrives, the apply starts no query of Docker's usage. No
-scheduled run starts a program of this kind.
+the process group of Suds. While Suds runs in the terminal's foreground,
+a terminal's interrupt reaches the program and each process that it
+starts in that group. A process that leaves the group or ignores the
+interrupt can keep the apply waiting. Once Suds has seen an interrupt, the
+apply starts no further query of Docker's usage. No scheduled run starts a
+program of this kind.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

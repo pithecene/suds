@@ -9,6 +9,8 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-10
+
 ### Added
 
 - **A build-state release binds only the checkout that its client verified**: `suds release --build-state --expect-entry DEVICE:INODE:SIZE:SECONDS:NANOSECONDS` names the revision of the `.git` entry that the client verified and holds open. For a linked worktree, `--expect-gitdir POINTER` names the pointer that the client checked. Suds refuses the release and records nothing when the entry or its pointer differs. Without the options, a release binds the checkout that stands at the path, as before.
@@ -297,7 +299,8 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Readable plans**: the reclaim table names the reason for each kept directory before its fact, and a store that Suds could not measure shows no size and one line of the failure. The default budget of ccache rises to 10 GiB, above the 5 GiB at which ccache bounds its own cache, so the plan no longer trims a cache at its own limit.
 - **Build state with a fetched repository**: `suds reclaim` kept every build directory that held a Git repository, which kept each CMake build that fetches a dependency. It now asks Git about each such repository and keeps the directory only where one holds a change or a commit that no remote and no tag holds. The development profile lists such a repository as part of its build state and as no checkout.
 
-[Unreleased]: https://github.com/pithecene/suds/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/pithecene/suds/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/pithecene/suds/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/pithecene/suds/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/pithecene/suds/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/pithecene/suds/compare/v0.1.11...v0.1.12

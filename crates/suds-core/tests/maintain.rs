@@ -1858,3 +1858,55 @@ fn a_stopped_pending_cache_keeps_its_place_in_the_outcomes() {
         .collect();
     assert_eq!(states, [TrimState::Stopped, TrimState::Blocked]);
 }
+
+/// A pending eviction that changes a cache that the pass in progress already counted leaves the pass's total stale,
+/// so the cursor marks the measurement invalidated, and no reading of the pass passes for complete.
+#[test]
+fn a_pending_eviction_invalidates_the_pass_that_counted_the_cache() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    // Every checkout tracks these files, so the run's slice leaves the pass unfinished.
+    for index in 0..200 {
+        fs::write(fixture.repo.join(format!("source-{index}.txt")), "s").unwrap();
+    }
+    git(&fixture.repo, &["add", "."]);
+    git(&fixture.repo, &["commit", "-m", "sources"]);
+    for branch in ["one", "two", "three"] {
+        fixture.linked(branch);
+    }
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let cursor = cursor_of_stores(
+        settings.roots.clone(),
+        vec!["go.build-cache".to_owned()],
+        50 * GIB,
+        Vec::new(),
+    );
+    let cursor_path = fixture.directories.maintain_cursor();
+    suds_core::state::write_maintain_cursor(&cursor_path, &cursor).unwrap();
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        &[pending],
+    )
+    .unwrap();
+    let budget = suds_core::budget::Budget {
+        max_entries: Some(1000),
+        pace_every: 0,
+        background_priority: false,
+        ..suds_core::budget::Budget::for_maintenance()
+    };
+    let mut clock = || LATER;
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&Git::default()),
+        &budget,
+        &mut clock,
+    )
+    .unwrap();
+    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(!report.pressure.complete);
+    let after = suds_core::state::read_maintain_cursor(&cursor_path)
+        .unwrap_or_else(|| panic!("the pass ended: {:?}", report.incomplete));
+    assert!(after.measurement_invalidated, "{:?}", report.incomplete);
+}

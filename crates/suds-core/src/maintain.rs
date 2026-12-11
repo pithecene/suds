@@ -1070,9 +1070,23 @@ fn maintain_locked(
     let prior_had_errors = existing_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.had_errors);
-    let prior_invalidated = existing_cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.measurement_invalidated);
+    // An eviction that ran changed a cache that this pass may have counted already, so the pass's total no longer
+    // describes the storage, as after a reclamation that changed counted state.
+    let evicted_counted_store = pending_stores
+        .iter()
+        .flat_map(|run| &run.stores)
+        .any(|outcome| {
+            matches!(
+                outcome.state,
+                TrimState::Freed | TrimState::FreedNothing | TrimState::Failed
+            ) && existing_cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.completed_stores.contains(&outcome.store))
+        });
+    let prior_invalidated = evicted_counted_store
+        || existing_cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.measurement_invalidated);
     let prior_dedup = existing_cursor
         .as_ref()
         .map(|cursor| dedup_from_cursor(&cursor.dedup));

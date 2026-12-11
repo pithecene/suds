@@ -146,7 +146,9 @@ the budget cannot spend every later run's budget before its scan. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. A link, a FIFO, or another file that Suds
+own measure of the cache succeeds. An eviction that changes a cache that the pass
+in progress already counted invalidates that pass's measurement, so none of
+its readings passes for complete. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails the run.
 
 Suds reads its settings from the file `settings.json`. On Linux the file

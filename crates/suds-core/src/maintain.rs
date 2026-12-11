@@ -1877,7 +1877,8 @@ fn counted_store(cursor: &MaintainCursor, entry: &stores::Entry) -> Result<bool,
 /// Whether the store at `store`, which must still be the directory `bound` that the plan bound, and one of `roots`
 /// overlap on the disk, either one beneath the other. Each side is compared by the device and inode of its directory
 /// and of every directory above it, so an alias that names one directory by another spelling, such as a linked
-/// parent or a firmlink, cannot hide an overlap. A root that no longer stands holds no bytes and overlaps nothing.
+/// parent or a firmlink, cannot hide an overlap. A root that no longer stands may have
+/// moved with what the pass counted, so it overlaps.
 fn overlaps_a_root(
     store: &Path,
     bound: Option<(u64, u64)>,
@@ -1895,7 +1896,8 @@ fn overlaps_a_root(
     for root in roots {
         let root_lineage = match lineage(root) {
             Ok(root_lineage) => root_lineage,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // A root that no longer stands may have moved, with the bytes that the pass counted beneath it.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(err) => return Err(format!("could not resolve {}: {err}", root.display())),
         };
         if store_lineage.contains(&root_lineage[0]) || root_lineage.contains(&store_identity) {
@@ -2140,7 +2142,7 @@ mod tests {
     }
 
     /// A store and a root overlap in either orientation, and through a linked spelling of either one. A root that no
-    /// longer stands overlaps nothing.
+    /// longer stands overlaps, since it may have moved with what the pass counted.
     #[test]
     fn a_store_overlaps_a_root_beneath_above_or_through_a_link() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2163,7 +2165,7 @@ mod tests {
         );
         assert_eq!(overlaps(&cache, &[alias]), Ok(true));
         assert_eq!(overlaps(&cache, &[elsewhere]), Ok(false));
-        assert_eq!(overlaps(&cache, &[base.join("gone")]), Ok(false));
+        assert_eq!(overlaps(&cache, &[base.join("gone")]), Ok(true));
     }
 
     /// On macOS a firmlink names a directory of the data volume by a second path that resolves to itself. A root

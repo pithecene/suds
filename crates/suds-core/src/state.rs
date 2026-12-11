@@ -7,7 +7,7 @@
 //! reads them.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -370,6 +370,16 @@ pub fn write_maintain_cursor(path: &Path, cursor: &MaintainCursor) -> Result<(),
     let failed = |err: io::Error| format!("could not write {}: {err}", path.display());
     let text = serde_json::to_vec_pretty(cursor).map_err(|err| failed(err.into()))?;
     write_staged(path, &text).map_err(failed)
+}
+
+/// Syncs the directory that holds `path`, so that a rename into it survives a power loss.
+pub fn sync_parent(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|err| format!("could not sync {}: {err}", parent.display()))
 }
 
 /// Removes any maintenance progress cursor at `path`.

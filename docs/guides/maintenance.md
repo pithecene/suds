@@ -149,11 +149,11 @@ count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
 own measure of the cache succeeds. A removal from a cache that the pass in
 progress already counted leaves the pass's total stale. Immediately before
-its first removal, the run saves that mark in the pass's cursor, and it
-removes nothing when the save fails. The pass still finishes its traversal,
+its first removal, the run saves that mark in the pass's cursor and syncs
+the cursor's directory, and it removes nothing when either fails. The pass still finishes its traversal,
 but its readings count only each run's own bytes and never pass for
-complete, so the next pass measures the storage again. An eviction that
-removes nothing saves no mark. A link, a FIFO, or another file that Suds
+complete, so the next pass measures the storage again. An eviction in which
+no entry reaches its removal saves no mark. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails a run with the standing approval,
 which reads the record.
 

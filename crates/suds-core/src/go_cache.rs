@@ -163,8 +163,16 @@ impl Eviction {
             match evict(&root, candidate, gate) {
                 Ok(Outcome::Gone) => excess = excess.saturating_sub(candidate.bytes),
                 Ok(Outcome::Kept) => {}
-                // The call precedes the first removal, so the eviction removed nothing.
-                Err(Stay::Gate(reason)) => return Err(EvictionFailure::Refused(reason)),
+                // The call precedes the first removal, so the eviction removed nothing. An earlier failure to read an
+                // entry stays in the result.
+                Err(Stay::Gate(reason)) => {
+                    return Err(EvictionFailure::Refused(match first_failure {
+                        None => reason,
+                        Some(first) => format!(
+                            "{reason}, and {failures} entries stayed before it, the first: {first}"
+                        ),
+                    }));
+                }
                 Err(Stay::Removal(reason)) => {
                     failures += 1;
                     first_failure.get_or_insert(reason);
@@ -272,9 +280,7 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
         return Ok(Outcome::Kept);
     };
     let Some(stat) = entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? else {
-        let absent = rustix::fs::statat(&directory, &candidate.name, AtFlags::SYMLINK_NOFOLLOW)
-            .is_err_and(|err| err == rustix::io::Errno::NOENT);
-        return Ok(if absent { Outcome::Gone } else { Outcome::Kept });
+        return Ok(absent_or_kept(&directory, candidate));
     };
     if !unchanged(&stat, candidate) {
         return Ok(Outcome::Kept);
@@ -285,7 +291,8 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
         // A build may have used the entry during the call, so the entry must still be the one that the read found.
         match entry_stat(&directory, &candidate.name).map_err(Stay::Removal)? {
             Some(stat) if unchanged(&stat, candidate) => {}
-            _ => return Ok(Outcome::Kept),
+            Some(_) => return Ok(Outcome::Kept),
+            None => return Ok(absent_or_kept(&directory, candidate)),
         }
     }
     match rustix::fs::unlinkat(&directory, &candidate.name, AtFlags::empty()) {
@@ -295,6 +302,13 @@ fn evict(root: &OwnedFd, candidate: &Candidate, gate: &mut Gate<'_>) -> Result<O
             candidate.name.to_string_lossy()
         ))),
     }
+}
+
+/// What became of an entry that Suds found no entry of Go in place of: Go removed it, or something else stands there.
+fn absent_or_kept(directory: &OwnedFd, candidate: &Candidate) -> Outcome {
+    let absent = rustix::fs::statat(directory, &candidate.name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_err_and(|err| err == rustix::io::Errno::NOENT);
+    if absent { Outcome::Gone } else { Outcome::Kept }
 }
 
 /// Whether `stat` describes the entry that the read found, unused since.

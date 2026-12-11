@@ -2006,6 +2006,7 @@ fn an_attempt_that_removes_nothing_lets_its_pass_finish_complete() {
 /// A stale mark that Suds cannot save refuses the eviction before its first removal, so the cache keeps every entry.
 #[test]
 fn a_stale_mark_that_cannot_be_saved_removes_nothing() {
+    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
     let (stale, pending) = pending_cache(&mut fixture);
     unfinished_pass_workspace(&mut fixture);
@@ -2015,6 +2016,10 @@ fn a_stale_mark_that_cannot_be_saved_removes_nothing() {
     run_one_slice(&fixture, &settings);
     counted_cache_pass(&fixture, &settings, &pending);
     let state = fixture.directories.state.clone();
+    // The superuser writes into every directory, so the test holds only for an ordinary user.
+    if fs::symlink_metadata(&state).unwrap().uid() == 0 {
+        return;
+    }
     fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
     let mut clock = || LATER;
     let result = suds_core::maintain::maintain_with_budget(

@@ -1754,23 +1754,25 @@ fn run_pending_evictions(
     plan.entries = planned;
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
-    // A removal from a cache that the pass in progress counted leaves the pass's total stale. The run saves the mark
-    // once, before its first removal, so a crash cannot leave a removal without the mark, and an eviction that removes
-    // nothing leaves the pass whole. A pass that carries the mark already needs no second one.
+    // A removal from a cache that the pass in progress counted leaves the pass's total stale. Before its first removal,
+    // the run saves the mark and syncs its directory, so a power loss cannot keep a removal without the mark. The sync
+    // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark.
     let mut marked = false;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
         let Some((cursor_path, cursor)) = pass else {
             return Ok(());
         };
-        if marked || cursor.measurement_invalidated || !cursor.completed_stores.contains(&entry.id)
-        {
+        if marked || !cursor.completed_stores.contains(&entry.id) {
             return Ok(());
         }
-        let stale = MaintainCursor {
-            measurement_invalidated: true,
-            ..cursor.clone()
-        };
-        state::write_maintain_cursor(cursor_path, &stale)?;
+        if !cursor.measurement_invalidated {
+            let stale = MaintainCursor {
+                measurement_invalidated: true,
+                ..cursor.clone()
+            };
+            state::write_maintain_cursor(cursor_path, &stale)?;
+        }
+        state::sync_parent(cursor_path)?;
         marked = true;
         Ok(())
     };

@@ -348,3 +348,41 @@ fn calls_no_gate_when_no_entry_reaches_its_removal() {
     assert_eq!(calls, 0);
     assert!(recent.exists());
 }
+
+/// An entry that Go removes while the gate runs counts toward the budget, so the eviction removes no second entry.
+#[test]
+fn counts_an_entry_that_go_removed_during_the_gate() {
+    let cache = Cache::new();
+    let oldest = cache.entry("50", "d", 50);
+    let next = cache.entry("51", "d", 40);
+    cache
+        .eviction(64 * KIB)
+        .run_gated(&mut || {
+            fs::remove_file(&oldest).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(!oldest.exists());
+    assert!(next.exists());
+}
+
+/// An entry that a build uses while the gate runs stays, although the gate ran.
+#[test]
+fn keeps_an_entry_that_a_build_used_during_the_gate() {
+    let cache = Cache::new();
+    let stale = cache.entry("60", "d", 50);
+    let mut calls = 0;
+    cache
+        .eviction(0)
+        .run_gated(&mut || {
+            calls += 1;
+            fs::File::open(&stale)
+                .unwrap()
+                .set_modified(SystemTime::now())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert!(stale.exists());
+}

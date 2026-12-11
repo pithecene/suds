@@ -2269,8 +2269,13 @@ fn a_reclamation_marks_an_observation_only_where_it_counted_the_checkout() {
     let elsewhere = fixture.repo.with_file_name("elsewhere");
     counted_observation(&fixture, &settings, Vec::new(), vec![elsewhere], false);
     let git = Git::default();
-    maintain(&settings, &fixture.context(&git)).unwrap();
-    assert!(!fixture.repo.join("target").exists());
+    let first = maintain(&settings, &fixture.context(&git)).unwrap();
+    assert!(
+        !fixture.repo.join("target").exists(),
+        "{:?} {:?}",
+        first.reclaim,
+        first.incomplete
+    );
     assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
 
     let fixture = Fixture::new();

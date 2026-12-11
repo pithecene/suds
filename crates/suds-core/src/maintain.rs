@@ -1036,9 +1036,11 @@ fn maintain_locked(
     // every run in a pass that no single run completes. They wait for a pass to start, since an eviction in a pass in
     // progress would change a cache that the pass already counted.
     let evictions_path = context.directories.maintain_evictions();
-    let pass_in_progress = state::read_maintain_cursor(&cursor_path)
-        .is_some_and(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
-    let pending_stores = if cursor_mode == MaintainCursorMode::Reclaim && !pass_in_progress {
+    // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree.
+    let existing_cursor = state::read_maintain_cursor(&cursor_path)
+        .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
+    let pending_stores = if cursor_mode == MaintainCursorMode::Reclaim && existing_cursor.is_none()
+    {
         run_pending_evictions(settings, context, &tracker, &evictions_path)?
     } else {
         None
@@ -1050,8 +1052,6 @@ fn maintain_locked(
     } else {
         available_before
     };
-    let existing_cursor = state::read_maintain_cursor(&cursor_path)
-        .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
     let skip_set: HashSet<PathBuf> = existing_cursor
         .as_ref()
         .map(|cursor| cursor.completed_checkouts.iter().cloned().collect())

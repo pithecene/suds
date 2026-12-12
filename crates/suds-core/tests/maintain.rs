@@ -2779,3 +2779,52 @@ fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
     assert!(fs::read_to_string(&log).unwrap().starts_with("--trim-dir "));
     assert!(!store.join("stale-a").exists());
 }
+
+/// Each pending store is measured and trimmed before the next is measured, so a later store whose measure spends the
+/// run's budget leaves an earlier store's trim done.
+#[test]
+fn a_pending_store_that_spends_the_budget_leaves_an_earlier_trim_done() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    let (_, go_pending) = pending_cache(&mut fixture);
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, &[pending_ccache(&store), go_pending.clone()])
+        .unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("ccache.cache".to_owned(), 0);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    // The ccache store holds a few entries, and Go's build cache holds hundreds, so only its measure meets the limit.
+    let budget = suds_core::budget::Budget {
+        max_entries: Some(64),
+        ..suds_core::budget::Budget::for_maintenance()
+    };
+    let git = Git::default();
+    let report = suds_core::maintain::maintain_with_budget(
+        &settings,
+        &fixture.context(&git),
+        &budget,
+        &mut || LATER,
+    )
+    .unwrap();
+    let run = report.pending_stores.as_ref().unwrap();
+    let states: Vec<_> = run
+        .stores
+        .iter()
+        .map(|outcome| (outcome.store.as_str(), outcome.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("ccache.cache", TrimState::Freed),
+            ("go.build-cache", TrimState::Stopped)
+        ],
+        "{:?}",
+        run.stores
+    );
+    assert!(fs::read_to_string(&log).unwrap().starts_with("--trim-dir "));
+    assert!(
+        suds_core::state::read_pending_evictions(&path)
+            .unwrap()
+            .is_empty()
+    );
+}

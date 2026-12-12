@@ -985,16 +985,53 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
         .args(["system", "df", "--verbose", "--format", "{{json .}}"])
         .output()
         .map_err(|err| format!("could not run {}: {err}", docker.display()))?;
-    if !output.status.success() {
+    usage_of_answer(docker, &output.status, &output.stdout, &output.stderr)
+}
+
+/// Asks the container engine for its disk usage under the budget of `tracker`, so a maintenance run charges the
+/// question to its launch allowance and its deadline ends it.
+fn engine_usage_with_tracker(
+    docker: &Path,
+    tracker: &Arc<BudgetTracker>,
+) -> Result<EngineUsage, String> {
+    let runner = HelperRunner::new(HelperPolicy {
+        tracker: Some(Arc::clone(tracker)),
+        ..HelperPolicy::default()
+    });
+    let output = runner
+        .run(HelperSpec {
+            operation: "container engine usage".to_owned(),
+            program: docker.to_path_buf(),
+            args: ["system", "df", "--verbose", "--format", "{{json .}}"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            current_dir: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+        })
+        .map_err(|err| format!("could not run {}: {err}", docker.display()))?;
+    usage_of_answer(docker, &output.status, &output.stdout, &output.stderr)
+}
+
+/// The engine's usage from its answer to `system df`.
+fn usage_of_answer(
+    docker: &Path,
+    status: &std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<EngineUsage, String> {
+    if !status.success() {
         // The first line names the failure, and a table shows one line.
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(stderr);
         return Err(format!(
             "{} system df failed: {}",
             docker.display(),
             stderr.lines().next().unwrap_or("").trim()
         ));
     }
-    parse_engine_usage(&output.stdout)
+    parse_engine_usage(stdout)
 }
 
 fn parse_engine_usage(json: &[u8]) -> Result<EngineUsage, String> {
@@ -1852,32 +1889,37 @@ impl ProgramSelection {
     /// store, so a run that starts no program outside Suds binds no trim.
     pub fn bind(&mut self, plan: &mut StoresPlan, programs: &Programs) {
         for entry in &mut plan.entries {
-            let Decision::Trim { trim } = &entry.decision else {
-                continue;
-            };
-            let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
-            let measured = Measured {
-                store: entry.identity,
-                marker: entry.marker_identity,
-            };
-            entry.decision =
-                match bind_trim(self, programs, trim, &entry.id, store.as_deref(), measured) {
-                    Ok(trim) => Decision::Trim { trim },
-                    // A question that the run's stop cut short says nothing of the program.
-                    Err(reason)
-                        if self
-                            .tracker
-                            .as_ref()
-                            .is_some_and(|tracker| tracker.is_stopped()) =>
-                    {
-                        Decision::Stopped { reason }
-                    }
-                    Err(reason) if reason.starts_with(installed::UNAVAILABLE) => {
-                        Decision::Unavailable { reason }
-                    }
-                    Err(reason) => Decision::Blocked { reason },
-                };
+            self.bind_entry(entry, programs);
         }
+    }
+
+    /// Binds the trim of one `entry`, as [`ProgramSelection::bind`] binds each trim of a plan.
+    pub fn bind_entry(&mut self, entry: &mut Entry, programs: &Programs) {
+        let Decision::Trim { trim } = &entry.decision else {
+            return;
+        };
+        let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
+        let measured = Measured {
+            store: entry.identity,
+            marker: entry.marker_identity,
+        };
+        entry.decision =
+            match bind_trim(self, programs, trim, &entry.id, store.as_deref(), measured) {
+                Ok(trim) => Decision::Trim { trim },
+                // A question that the run's stop cut short says nothing of the program.
+                Err(reason)
+                    if self
+                        .tracker
+                        .as_ref()
+                        .is_some_and(|tracker| tracker.is_stopped()) =>
+                {
+                    Decision::Stopped { reason }
+                }
+                Err(reason) if reason.starts_with(installed::UNAVAILABLE) => {
+                    Decision::Unavailable { reason }
+                }
+                Err(reason) => Decision::Blocked { reason },
+            };
     }
 }
 
@@ -2612,6 +2654,32 @@ pub fn apply_gated(
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
     before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
 ) -> Result<StoresReport, JournalError> {
+    apply_prepared(
+        journal,
+        plan,
+        authority,
+        tracker,
+        allow_external_trims,
+        &mut |_| {},
+        measure,
+        before_removal,
+    )
+}
+
+/// Like [`apply_gated`], calling `prepare` on each entry immediately before the run decides it, so a caller measures
+/// and qualifies a store only when its turn comes. A stop during one store's trim then leaves every earlier store
+/// already decided.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_prepared(
+    journal: &mut Journal,
+    plan: &StoresPlan,
+    authority: Authority,
+    tracker: &Arc<BudgetTracker>,
+    allow_external_trims: bool,
+    prepare: &mut dyn FnMut(&mut Entry),
+    measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
+    before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
+) -> Result<StoresReport, JournalError> {
     let run = new_id("run");
     journal.append(Event::StoresStarted {
         run: run.clone(),
@@ -2620,7 +2688,10 @@ pub fn apply_gated(
     })?;
     let mut trims = Vec::new();
     let mut stores = Vec::new();
-    for entry in &plan.entries {
+    for planned in &plan.entries {
+        let mut prepared = planned.clone();
+        prepare(&mut prepared);
+        let entry = &prepared;
         let (state, reason) = match &entry.decision {
             Decision::Within => (TrimState::WithinBudget, None),
             Decision::Audit { reason } if entry.measured_bytes.is_none() => {
@@ -2852,7 +2923,7 @@ pub(crate) fn measure_after_with_tracker(
     if let Some(path) = &entry.path {
         return measure_directory(path.as_path(), tracker, "after the trim");
     }
-    let usage = engine_usage(docker)?;
+    let usage = engine_usage_with_tracker(docker, tracker)?;
     Ok(match entry.id.as_str() {
         DOCKER_IMAGES => usage.images,
         DOCKER_BUILD_CACHE => usage.build_cache,

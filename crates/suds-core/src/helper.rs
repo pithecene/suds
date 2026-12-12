@@ -504,6 +504,18 @@ impl HelperRunner {
         } else {
             self.launches.fetch_add(1, Ordering::AcqRel);
         }
+        // The operation's allowance spans every runner that carries its tracker, so a launch that this runner admits
+        // can still exceed it.
+        if let Some(tracker) = self.policy.tracker.as_ref()
+            && let Err(limit) = tracker.charge_launch()
+        {
+            self.launches.fetch_sub(1, Ordering::AcqRel);
+            self.refused_launches.fetch_add(1, Ordering::AcqRel);
+            return Err(HelperError::BudgetExhausted {
+                operation: spec.operation,
+                reason: format!("the operation's launch limit of {limit} reached"),
+            });
+        }
         crate::bench::record_helper_launch();
         self.pace_launch(&spec.operation, &spec.program, deadline)?;
 
@@ -844,5 +856,38 @@ mod tests {
         let shared_cancel = AtomicBool::new(true);
         note_operation_cancel(&slot_cancel, &shared_cancel, &notes_for(&tracker));
         assert_eq!(tracker.stop_cause(), Some(budget::StopCause::Cancelled));
+    }
+
+    fn true_spec() -> HelperSpec {
+        HelperSpec {
+            operation: "launch accounting".to_owned(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            current_dir: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+        }
+    }
+
+    /// Two runners of one operation, such as a store's trim and reclamation, draw on the operation's one allowance.
+    #[test]
+    fn runners_that_share_a_tracker_share_its_launch_limit() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        tracker.limit_launches(1);
+        let policy = || HelperPolicy {
+            tracker: Some(Arc::clone(&tracker)),
+            ..HelperPolicy::default()
+        };
+        let first = HelperRunner::new(policy());
+        let second = HelperRunner::new(policy());
+        assert!(first.run(true_spec()).unwrap().status.success());
+        let refused = second.run(true_spec());
+        assert!(
+            matches!(refused, Err(HelperError::BudgetExhausted { .. })),
+            "{refused:?}"
+        );
+        assert_eq!((tracker.launches(), tracker.refused_launches()), (1, 1));
+        assert_eq!((second.launches(), second.refused_launches()), (0, 1));
     }
 }

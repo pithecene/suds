@@ -217,6 +217,16 @@ struct HelperUse {
     refused: u64,
 }
 
+impl HelperUse {
+    /// The launches that every runner of the run charged to its tracker.
+    fn of(tracker: &BudgetTracker) -> Self {
+        HelperUse {
+            charged: tracker.launches(),
+            refused: tracker.refused_launches(),
+        }
+    }
+}
+
 impl BudgetUse {
     fn of(tracker: &BudgetTracker, helpers: HelperUse) -> BudgetUse {
         BudgetUse {
@@ -1019,6 +1029,8 @@ fn maintain_locked(
         budget::apply_background_thread_policy();
     }
     let tracker = BudgetTracker::new(budget.clone());
+    // Every helper that the run starts, from a pending trim through reclamation, draws on one allowance.
+    tracker.limit_launches(crate::helper::MAINTENANCE_MAX_LAUNCHES);
     let cursor_mode = if observe_only || !settings.standing_approval {
         MaintainCursorMode::Observe
     } else {
@@ -1432,7 +1444,7 @@ fn maintain_locked(
             &facts,
             &tracker,
             remaining_pending.len(),
-            HelperUse::default(),
+            HelperUse::of(&tracker),
         );
         return Ok(report);
     }
@@ -1468,7 +1480,7 @@ fn maintain_locked(
             &facts,
             &tracker,
             remaining_pending.len(),
-            HelperUse::default(),
+            HelperUse::of(&tracker),
         );
         return Ok(report);
     }
@@ -1703,10 +1715,7 @@ fn maintain_locked(
         &facts,
         &tracker,
         remaining_pending.len(),
-        HelperUse {
-            charged: helper_runner.launches(),
-            refused: helper_runner.refused_launches(),
-        },
+        HelperUse::of(&tracker),
     );
     Ok(report)
 }
@@ -1736,65 +1745,57 @@ fn run_pending_evictions(
         idle_seconds: settings.idle_minutes.saturating_mul(60),
         now: context.now,
     };
-    let mut plan = stores::plan_pending(&pending, context.environment, &inputs);
+    let plan = stores::plan_pending(&pending, context.environment, &inputs);
     let docker = &context.programs.docker;
     let idle = i64::try_from(inputs.idle_seconds).unwrap_or(i64::MAX);
     let idle_since = timestamp::format_utc(context.now.saturating_sub(idle));
-    // The record's size only scheduled the work. The store's size now decides it and states what it freed, since its
-    // program may have trimmed the store, or the owner may have changed its budget, since. A trim through the store's
-    // own program also keeps a store that a build changed within the idle time, as the stores phase does.
-    // Each stopped cache keeps its place in the plan, since the report states the outcomes in the plan's order.
-    let mut stopped: Vec<(usize, stores::StoreOutcome)> = Vec::new();
-    let mut planned = Vec::new();
-    for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
-        let Some(directory) = entry.path.clone().filter(|_| {
+    // Each trim through a store's own program starts the file that the selection binds, and the selection's questions
+    // run under the run's budget.
+    let mut selection = ProgramSelection::with_tracker(context.programs, tracker);
+    // Each store is measured, qualified and trimmed before the next is measured, so a later store whose measure
+    // spends the budget leaves every earlier store's trim done. The record's size only scheduled the work. The store's
+    // size now decides it and states what it freed, since its program may have trimmed the store, or the owner may
+    // have changed its budget, since. A trim through the store's own program also keeps a store that a build changed
+    // within the idle time, as the stores phase does.
+    let mut prepare = |entry: &mut stores::Entry| {
+        if let Some(directory) = entry.path.clone().filter(|_| {
             matches!(
                 entry.decision,
                 stores::Decision::Evict { .. } | stores::Decision::Trim { .. }
             )
-        }) else {
-            planned.push(entry);
-            continue;
-        };
-        let trim = matches!(entry.decision, stores::Decision::Trim { .. });
-        match stores::measure_directory_with_change(directory.as_path(), tracker, "before its trim")
-        {
-            Ok((now, newest)) => {
-                entry.measured_bytes = Some(now);
-                if entry.budget_bytes.is_some_and(|budget| now <= budget) {
-                    entry.decision = stores::Decision::Within;
-                } else if let Some(newest) = newest.filter(|newest| trim && *newest > idle_since) {
-                    entry.decision = stores::recently_changed(&newest, &idle_since);
+        }) {
+            let trim = matches!(entry.decision, stores::Decision::Trim { .. });
+            match stores::measure_directory_with_change(
+                directory.as_path(),
+                tracker,
+                "before its trim",
+            ) {
+                Ok((now, newest)) => {
+                    entry.measured_bytes = Some(now);
+                    if entry.budget_bytes.is_some_and(|budget| now <= budget) {
+                        entry.decision = stores::Decision::Within;
+                    } else if let Some(newest) =
+                        newest.filter(|newest| trim && *newest > idle_since)
+                    {
+                        entry.decision = stores::recently_changed(&newest, &idle_since);
+                    }
+                }
+                // A stop leaves no size of this run, so the store reads as stopped with no size and no trim's figures.
+                Err(reason) if tracker.is_stopped() => {
+                    entry.measured_bytes = None;
+                    entry.decision = stores::Decision::Stopped { reason };
+                    return;
+                }
+                // The record's size is no measure of this run, so the store reads as not measured.
+                Err(reason) => {
+                    entry.measured_bytes = None;
+                    entry.decision = stores::Decision::Audit { reason };
                 }
             }
-            // A stop leaves no size of this run, so the store reads as stopped with no size and no trim's figures.
-            Err(reason) if tracker.is_stopped() => {
-                let outcome = stores::StoreOutcome {
-                    store: entry.id,
-                    path: entry.path,
-                    state: TrimState::Stopped,
-                    reason: Some(reason),
-                    measured_bytes: None,
-                    after_bytes: None,
-                    budget_bytes: entry.budget_bytes,
-                    deficit_bytes: None,
-                };
-                stopped.push((position, outcome));
-                continue;
-            }
-            // The record's size is no measure of this run, so the store reads as not measured.
-            Err(reason) => {
-                entry.measured_bytes = None;
-                entry.decision = stores::Decision::Audit { reason };
-            }
         }
-        planned.push(entry);
-    }
-    plan.entries = planned;
-    block_trims_inside_checkouts(&mut plan);
-    // Each trim through a store's own program starts the file that the selection binds, and the selection's questions
-    // run under the run's budget.
-    ProgramSelection::with_tracker(context.programs, tracker).bind(&mut plan, context.programs);
+        block_trim_inside_checkout(entry);
+        selection.bind_entry(entry, context.programs);
+    };
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
     // A removal from a cache that a pass in progress counted leaves the pass's total stale. Before its first removal,
@@ -1820,20 +1821,19 @@ fn run_pending_evictions(
         }
         observation.before_removal(&|judged| counted_entry(judged, entry))
     };
-    let mut report = stores::apply_gated(
+    let report = stores::apply_prepared(
         &mut journal,
         &plan,
         Authority::StandingApproval,
         tracker,
         true,
+        &mut prepare,
         &mut |entry| stores::measure_after_with_tracker(entry, docker, tracker),
         &mut before_removal,
     )
     .map_err(|err| err.to_string())?;
-    // The positions rise, so each insertion leaves the earlier ones in place.
-    for (position, outcome) in stopped {
-        report.stores.insert(position, outcome);
-    }
+    // Each attempt ends its record, a budget's stop included, so a store that outgrew the budget cannot spend every
+    // later run's budget before its scan.
     state::write_pending_evictions(path, &[])?;
     Ok((Some(report), marked))
 }
@@ -1843,22 +1843,28 @@ fn run_pending_evictions(
 /// chooses, so an unattended run leaves such a store to a person, as it leaves Go's build cache inside a checkout.
 fn block_trims_inside_checkouts(plan: &mut stores::StoresPlan) {
     for entry in &mut plan.entries {
-        if !matches!(entry.decision, stores::Decision::Trim { .. }) {
-            continue;
-        }
-        let Some(path) = entry.path.as_ref() else {
-            continue;
-        };
-        let reason = match go_cache::inside_checkout(path.as_path()) {
-            Ok(false) => continue,
-            Ok(true) => format!(
-                "a checkout contains {}, and a client may hold it, so only a person trims it",
-                path.as_path().display()
-            ),
-            Err(err) => err,
-        };
-        entry.decision = stores::Decision::Blocked { reason };
+        block_trim_inside_checkout(entry);
     }
+}
+
+/// Blocks the trim of one `entry` whose store lies inside a checkout, as [`block_trims_inside_checkouts`] does for a
+/// plan.
+fn block_trim_inside_checkout(entry: &mut stores::Entry) {
+    if !matches!(entry.decision, stores::Decision::Trim { .. }) {
+        return;
+    }
+    let Some(path) = entry.path.as_ref() else {
+        return;
+    };
+    let reason = match go_cache::inside_checkout(path.as_path()) {
+        Ok(false) => return,
+        Ok(true) => format!(
+            "a checkout contains {}, and a client may hold it, so only a person trims it",
+            path.as_path().display()
+        ),
+        Err(err) => err,
+    };
+    entry.decision = stores::Decision::Blocked { reason };
 }
 
 /// Whether `pass` counted the store of the plan's `entry`.

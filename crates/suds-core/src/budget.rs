@@ -136,6 +136,13 @@ pub struct BudgetTracker {
     /// The limit that first stopped the operation, as a `StopCause` code, or 0 while none has. The outcome folds the
     /// entry limit and the deadline into `exhausted`, and a report must still name the one that held.
     first_stop: AtomicU8,
+    /// The most helper launches that the whole operation charges, across every runner that carries this tracker, or 0
+    /// while the operation sets none.
+    launch_limit: AtomicU64,
+    /// The launches that runners carrying this tracker charged.
+    launches: AtomicU64,
+    /// The launches that the operation's limit refused.
+    refused_launches: AtomicU64,
     started: Instant,
 }
 
@@ -191,8 +198,39 @@ impl BudgetTracker {
             cancelled: AtomicBool::new(false),
             draining_workers: AtomicUsize::new(0),
             first_stop: AtomicU8::new(0),
+            launch_limit: AtomicU64::new(0),
+            launches: AtomicU64::new(0),
+            refused_launches: AtomicU64::new(0),
             started: Instant::now(),
         })
+    }
+
+    /// Sets the most helper launches that the operation charges across all of its runners, so that program selection,
+    /// a store's questions and its trim share one allowance with reclamation.
+    pub fn limit_launches(&self, limit: u64) {
+        self.launch_limit.store(limit, Ordering::Release);
+    }
+
+    /// Charges one launch against the operation's allowance, or refuses it with the limit that it reached.
+    pub(crate) fn charge_launch(&self) -> Result<(), u64> {
+        let limit = self.launch_limit.load(Ordering::Acquire);
+        let next = self.launches.fetch_add(1, Ordering::AcqRel) + 1;
+        if limit > 0 && next > limit {
+            self.launches.fetch_sub(1, Ordering::AcqRel);
+            self.refused_launches.fetch_add(1, Ordering::AcqRel);
+            return Err(limit);
+        }
+        Ok(())
+    }
+
+    /// The launches that runners carrying this tracker charged.
+    pub fn launches(&self) -> u64 {
+        self.launches.load(Ordering::Acquire)
+    }
+
+    /// The launches that the operation's limit refused.
+    pub fn refused_launches(&self) -> u64 {
+        self.refused_launches.load(Ordering::Acquire)
     }
 
     /// Sets or clears a phase-local entry cap within this tracker's unified

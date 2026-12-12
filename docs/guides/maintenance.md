@@ -144,7 +144,9 @@ and that skips its stores phase, records the store in
 `maintain-evictions.json` in the state directory. The next run with the
 standing approval evicts or trims it before its scan, as `pending_stores`
 in its report shows, although the pass that the run continues stays
-unfinished. That run measures the store again first. It keeps the entries
+unfinished. That run measures the store again first. It measures and trims
+each store before it measures the next, so a store whose measure spends the
+budget leaves the trims before it done. It keeps the entries
 of Go's build cache that a build used within the idle time, and it keeps
 any other store whose newest change falls within the idle time, as the
 stores phase does. The record binds the

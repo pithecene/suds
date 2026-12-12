@@ -9,6 +9,10 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run with nothing to do reads as complete**: a reclaim, seed, trim, move, or undo whose plan holds no step records the status `complete` in the journal, and `suds apply` and `suds undo` exit with status 0 for it. The desktop application shows such a run as having nothing to do, whichever status an earlier release recorded. Before this change, the journal recorded such a run as refused, so a maintenance run that found nothing to reclaim read as a refusal.
+
 ## [0.1.16] - 2026-12-11
 
 ### Fixed

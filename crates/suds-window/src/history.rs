@@ -26,8 +26,10 @@ fn kind(kind: RunKind) -> (&'static str, [&'static str; 3]) {
 fn outcome(run: &Run) -> (&'static str, i32) {
     match run.status {
         _ if run.interrupted => ("interrupted", 1),
-        // The journal marks a run without a step as refused, and such a run refused nothing.
-        Some(RunStatus::Refused) if run.steps.is_empty() => ("nothing to do", 3),
+        // A run without a step did nothing. The journal marks one as complete, and earlier releases marked one as refused.
+        Some(RunStatus::Complete | RunStatus::Refused) if run.steps.is_empty() => {
+            ("nothing to do", 3)
+        }
         Some(RunStatus::Complete) => ("complete", 0),
         Some(RunStatus::Partial) => ("partial", 1),
         Some(RunStatus::Refused) => ("refused", 2),
@@ -198,6 +200,8 @@ mod tests {
         let item = row(0, &idle);
         assert_eq!((item.state.as_str(), item.rank), ("nothing to do", 3));
         assert_eq!(item.caption, "no store trimmed");
+        let recorded = run(RunKind::Reclaim, Some(RunStatus::Complete), Vec::new());
+        assert_eq!(row(0, &recorded).state, "nothing to do");
     }
 
     #[test]

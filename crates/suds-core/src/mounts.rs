@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use crate::budget::BudgetTracker;
 
-/// The first mount that the system's table lists at or beneath one of `roots`, with that root, or none. A mount at or beneath a root
-/// can carry another directory's entries into it, so paths alone cannot exclude an overlap. A root that no longer
-/// exists holds no mount.
+/// The text by which the system's table lists the first mount at or beneath one of `roots`, with that root, or none. A
+/// mount at or beneath a root can carry another directory's entries into it, so paths alone cannot exclude an overlap.
+/// A root that no longer exists holds no mount. A stop of the run's budget before the answer reads as an error.
 pub fn mount_beneath(
     roots: &[&Path],
     tracker: &Arc<BudgetTracker>,
-) -> Result<Option<(PathBuf, PathBuf)>, String> {
+) -> Result<Option<(String, PathBuf)>, String> {
     #[cfg(target_os = "linux")]
     let beneath = {
         let points = mount_points(tracker)?;
@@ -20,7 +20,7 @@ pub fn mount_beneath(
             points
                 .iter()
                 .find(|point| point.starts_with(spelling))
-                .cloned()
+                .map(|point| point.display().to_string())
         }
     };
     #[cfg(target_os = "macos")]
@@ -30,12 +30,7 @@ pub fn mount_beneath(
         move |spelling: &Path| listing_beneath(&listing, &starts, spelling)
     };
     for root in roots {
-        if tracker.is_stopped() {
-            return Err(
-                "the run's budget stopped while Suds compared the mount table with a root"
-                    .to_owned(),
-            );
-        }
+        unstopped(tracker)?;
         let resolved = match std::fs::canonicalize(root) {
             Ok(resolved) => resolved,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -47,7 +42,18 @@ pub fn mount_beneath(
             }
         }
     }
+    // A stop during the last comparison leaves the answer unproven, so the caller changes nothing on it.
+    unstopped(tracker)?;
     Ok(None)
+}
+
+fn unstopped(tracker: &BudgetTracker) -> Result<(), String> {
+    if tracker.is_stopped() {
+        return Err(
+            "the run's budget stopped while Suds compared the mount table with a root".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// Each spelling of `resolved` that the mount table may use. On macOS, the system's mount table names a path of the
@@ -167,7 +173,7 @@ fn point_starts(listing: &[u8]) -> Vec<usize> {
 /// (OPTIONS)`. Every point follows some ` on `, so a ` on ` that the spelling follows up to a slash, a space, or a
 /// newline marks a mount at or beneath it. Suds reads the whole listing, as a point or a root may hold a newline.
 #[cfg(any(target_os = "macos", test))]
-fn listing_beneath(listing: &[u8], starts: &[usize], spelling: &Path) -> Option<PathBuf> {
+fn listing_beneath(listing: &[u8], starts: &[usize], spelling: &Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     let wanted = spelling.as_os_str().as_bytes();
     for start in starts {
@@ -182,7 +188,7 @@ fn listing_beneath(listing: &[u8], starts: &[usize], spelling: &Path) -> Option<
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(rest.len(), |offset| wanted.len() + offset);
-        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(&rest[..end])));
+        return Some(String::from_utf8_lossy(&rest[..end]).into_owned());
     }
     None
 }
@@ -211,7 +217,7 @@ mod tests {
         assert!(parse_mountinfo(b"22 1 0:21\n").is_err());
     }
 
-    fn beneath(listing: &[u8], spelling: &str) -> Option<PathBuf> {
+    fn beneath(listing: &[u8], spelling: &str) -> Option<String> {
         listing_beneath(listing, &point_starts(listing), Path::new(spelling))
     }
 
@@ -220,7 +226,7 @@ mod tests {
     fn a_listing_marks_a_mount_at_or_beneath_a_spelling() {
         let listing = b"/dev/disk3s1 on /System/Volumes/Data (apfs, local)\n\
                         map auto_home on /System/Volumes/Data/home (autofs, automounted)\n";
-        let home = Some(PathBuf::from(
+        let home = Some(String::from(
             "/System/Volumes/Data/home (autofs, automounted)",
         ));
         assert_eq!(beneath(listing, "/System/Volumes/Data/home"), home);
@@ -228,7 +234,7 @@ mod tests {
         assert_eq!(beneath(listing, "/Users/a"), None);
         assert_eq!(
             beneath(listing, "/System/Volumes"),
-            Some(PathBuf::from("/System/Volumes/Data (apfs, local)"))
+            Some(String::from("/System/Volumes/Data (apfs, local)"))
         );
     }
 
@@ -236,10 +242,10 @@ mod tests {
     #[test]
     fn each_reading_of_an_ambiguous_line_marks_its_spelling() {
         let listing = b"//u@host/share on /Volumes/x on /y (smbfs)\n";
-        assert_eq!(beneath(listing, "/y"), Some(PathBuf::from("/y (smbfs)")));
+        assert_eq!(beneath(listing, "/y"), Some(String::from("/y (smbfs)")));
         assert_eq!(
             beneath(listing, "/Volumes/x"),
-            Some(PathBuf::from("/Volumes/x on /y (smbfs)"))
+            Some(String::from("/Volumes/x on /y (smbfs)"))
         );
     }
 
@@ -248,13 +254,13 @@ mod tests {
     #[test]
     fn a_point_split_by_a_newline_still_marks_its_spelling() {
         let split = b"/dev/disk4s1 on /r/a (apfs)\n/dev/b on /c (apfs, local)\n";
-        assert_eq!(beneath(split, "/r"), Some(PathBuf::from("/r/a (apfs)")));
+        assert_eq!(beneath(split, "/r"), Some(String::from("/r/a (apfs)")));
         let at_the_root = b"/dev/disk4s1 on /r\nb (apfs, local)\n";
-        assert_eq!(beneath(at_the_root, "/r"), Some(PathBuf::from("/r")));
+        assert_eq!(beneath(at_the_root, "/r"), Some(String::from("/r")));
         let beneath_a_split_root = b"/dev/disk4s1 on /r\nb/c (apfs, local)\n";
         assert_eq!(
             beneath(beneath_a_split_root, "/r\nb"),
-            Some(PathBuf::from("/r\nb/c (apfs, local)"))
+            Some(String::from("/r\nb/c (apfs, local)"))
         );
         assert_eq!(beneath(beneath_a_split_root, "/r\nbc"), None);
     }

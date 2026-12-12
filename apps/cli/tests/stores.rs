@@ -45,6 +45,31 @@ fn the_printed_command_applies_a_plan_from_the_named_journal() {
     assert!(applied.status.success(), "{}", text(&applied.stderr));
 }
 
+/// A plan saved in the default journal prints no journal. Its command finds
+/// the plan only under the state directory that saved it, which also holds
+/// the registry and the pressure of the apply.
+#[test]
+fn a_default_journal_plan_applies_only_under_its_own_state() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let saved = stores(&root, &["--save"]);
+    assert!(saved.status.success(), "{}", text(&saved.stderr));
+    let shown = text(&saved.stdout);
+    let (_, id) = shown.rsplit_once("suds stores --apply ").unwrap();
+    let id = id.trim();
+    assert!(!id.contains("--journal"), "{shown}");
+    let other = root.join("other");
+    let elsewhere = stores(&other, &["--apply", id]);
+    assert!(!elsewhere.status.success());
+    assert!(
+        text(&elsewhere.stderr).contains(id),
+        "{}",
+        text(&elsewhere.stderr)
+    );
+    let applied = stores(&root, &["--apply", id]);
+    assert!(applied.status.success(), "{}", text(&applied.stderr));
+}
+
 /// An option that only shapes a new plan refuses an apply, which runs the
 /// saved plan as it stands, so no person reads such an option as a limit.
 #[test]

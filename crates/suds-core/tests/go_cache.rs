@@ -444,6 +444,23 @@ fn a_stop_during_the_gate_removes_nothing() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
+/// A gate that fails on a stop of the run's budget leaves the eviction stopped, not refused, and removes nothing.
+#[test]
+fn a_gate_that_fails_on_a_stop_reads_as_stopped() {
+    let cache = Cache::new();
+    let stale = [cache.entry("78", "d", 50), cache.entry("79", "d", 40)];
+    let stopping = std::cell::Cell::new(false);
+    let outcome = cache.eviction(0).run_bounded(&|| stopping.get(), &mut || {
+        stopping.set(true);
+        Err("the run's budget stopped".to_owned())
+    });
+    assert!(
+        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        "{outcome:?}"
+    );
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
 /// A stop after a removal ends the eviction there. The cache no longer stands as the plan measured it, so the eviction
 /// fails and names the entries that went.
 #[test]

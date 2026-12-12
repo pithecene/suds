@@ -220,6 +220,11 @@ impl Eviction {
                     excess = excess.saturating_sub(candidate.bytes);
                 }
                 Ok(Outcome::Kept) => {}
+                // A gate that fails while the run's budget stops may have failed on the stop. The eviction then reads as
+                // stopped, like an eviction whose budget stops during a passing gate.
+                Err(Stay::Gate(_)) if stopped() => {
+                    return Err(stopped_after(gone, failures, first_failure));
+                }
                 // The call precedes the first removal, so the eviction removed nothing. An earlier failure to read an
                 // entry stays in the result.
                 Err(Stay::Gate(reason)) => {

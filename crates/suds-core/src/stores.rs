@@ -901,6 +901,9 @@ pub enum Decision {
     /// The store exceeds its budget and Suds trims it, but a check that the
     /// trim needs failed, so the trim waits for a later plan.
     Blocked { reason: String },
+    /// The run's budget or a cancellation stopped the run while it qualified the trim's program, so the store waits for a
+    /// later run.
+    Stopped { reason: String },
     /// The store exceeds its budget, and no installed tool can maintain it.
     /// The store keeps its measure, and the reason names the missing tool.
     Unavailable { reason: String },
@@ -1637,6 +1640,8 @@ fn npm_of_distribution(candidate: &Path, name: &str) -> Result<Option<Launch>, S
 /// which the selection reads once, and each program that the command resolved before its plan. Each program of one
 /// plan therefore comes from one listing, and a trim binds the file that supplied the plan's measures.
 pub struct ProgramSelection {
+    /// The budget of a run that bounds the selection's questions, whose stop ends each binding that remains.
+    tracker: Option<Arc<BudgetTracker>>,
     inherited: Vec<PathBuf>,
     /// The mise that the search finds, or the reason that the search failed, which only a shim of mise needs.
     mise: Result<Option<PathBuf>, String>,
@@ -1657,6 +1662,7 @@ impl ProgramSelection {
             runner: HelperRunner::new(HelperPolicy::default()),
             listing: None,
             resolved: Vec::new(),
+            tracker: None,
         }
     }
 
@@ -1667,6 +1673,7 @@ impl ProgramSelection {
             tracker: Some(Arc::clone(tracker)),
             ..HelperPolicy::default()
         });
+        selection.tracker = Some(Arc::clone(tracker));
         selection
     }
 
@@ -1842,6 +1849,15 @@ impl ProgramSelection {
             entry.decision =
                 match bind_trim(self, programs, trim, &entry.id, store.as_deref(), measured) {
                     Ok(trim) => Decision::Trim { trim },
+                    // A question that the run's stop cut short says nothing of the program.
+                    Err(reason)
+                        if self
+                            .tracker
+                            .as_ref()
+                            .is_some_and(|tracker| tracker.is_stopped()) =>
+                    {
+                        Decision::Stopped { reason }
+                    }
                     Err(reason) if reason.starts_with(installed::UNAVAILABLE) => {
                         Decision::Unavailable { reason }
                     }
@@ -2599,6 +2615,7 @@ pub fn apply_gated(
             Decision::Audit { reason } => (TrimState::Unsupported, Some(reason.clone())),
             Decision::Keep { reason } => (TrimState::Protected, Some(reason.clone())),
             Decision::Blocked { reason } => (TrimState::Blocked, Some(reason.clone())),
+            Decision::Stopped { reason } => (TrimState::Stopped, Some(reason.clone())),
             Decision::Unavailable { reason } => (TrimState::Unsupported, Some(reason.clone())),
             Decision::AwaitsPerson { names } => (
                 TrimState::Protected,

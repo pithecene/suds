@@ -3181,3 +3181,28 @@ fn a_pending_trim_of_a_store_that_lost_its_marker_is_blocked() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A binding that the run's stop cuts short reads as stopped, not as a program that failed its checks.
+#[test]
+fn a_binding_that_the_run_stopped_reads_as_stopped() {
+    let stubs = Stubs::new();
+    let programs = stubs.programs();
+    let present = StoreStatus::Present;
+    let mut plan = plan_unbound(
+        &scan(vec![store("ccache.cache", Ecosystem::Ccache, 20, present)]),
+        &programs,
+        NOW,
+    );
+    assert!(
+        matches!(decision(&plan, "ccache.cache"), Decision::Trim { .. }),
+        "{:?}",
+        decision(&plan, "ccache.cache")
+    );
+    let tracker = BudgetTracker::new(Budget::default());
+    tracker.cancel();
+    ProgramSelection::with_tracker(&programs, &tracker).bind(&mut plan, &programs);
+    match decision(&plan, "ccache.cache") {
+        Decision::Stopped { .. } => {}
+        other => panic!("{other:?}"),
+    }
+}

@@ -22,6 +22,7 @@ use crate::coordination::{self, ObservationGuard, Pass, counted_removal, counted
 use crate::development::{
     self, DevelopmentScan, Environment, SliceResume, Store, StoreClass, StoreStatus,
 };
+use crate::go_cache;
 use crate::model::{ReportStatus, TraversalError};
 use crate::organize::journal::Journal;
 use crate::organize::native::NativePath;
@@ -1602,6 +1603,7 @@ fn maintain_locked(
             now: context.now,
         };
         let mut stores_plan = stores::plan_stores(&scan, &inputs);
+        block_trims_inside_checkouts(&mut stores_plan);
         // Each trim starts the file that the selection binds, and the selection's questions run under the run's
         // budget.
         ProgramSelection::with_tracker(context.programs, &tracker)
@@ -1789,6 +1791,7 @@ fn run_pending_evictions(
         planned.push(entry);
     }
     plan.entries = planned;
+    block_trims_inside_checkouts(&mut plan);
     // Each trim through a store's own program starts the file that the selection binds, and the selection's questions
     // run under the run's budget.
     ProgramSelection::with_tracker(context.programs, tracker).bind(&mut plan, context.programs);
@@ -1833,6 +1836,29 @@ fn run_pending_evictions(
     }
     state::write_pending_evictions(path, &[])?;
     Ok((Some(report), marked))
+}
+
+/// Blocks each trim of `plan` through a store's own program where a checkout contains the store, wherever its path
+/// leads. A client may hold that checkout, the run may not have read the registry yet, and the program removes what it
+/// chooses, so an unattended run leaves such a store to a person, as it leaves Go's build cache inside a checkout.
+fn block_trims_inside_checkouts(plan: &mut stores::StoresPlan) {
+    for entry in &mut plan.entries {
+        if !matches!(entry.decision, stores::Decision::Trim { .. }) {
+            continue;
+        }
+        let Some(path) = entry.path.as_ref() else {
+            continue;
+        };
+        let reason = match go_cache::inside_checkout(path.as_path()) {
+            Ok(false) => continue,
+            Ok(true) => format!(
+                "a checkout contains {}, and a client may hold it, so only a person trims it",
+                path.as_path().display()
+            ),
+            Err(err) => err,
+        };
+        entry.decision = stores::Decision::Blocked { reason };
+    }
 }
 
 /// Whether `pass` counted the store of the plan's `entry`.

@@ -846,9 +846,11 @@ fn verification_debits_shared_budget_and_maintain_trims_through_bounded_programs
     let mut env = Environment::default();
     env.variables
         .insert("CCACHE_DIR".to_owned(), ccache_dir.into());
+    // The stub of ccache stands for an adapter that excludes the store's readers, so the trim reaches its command.
     let programs = suds_core::stores::Programs {
         docker: stub_docker,
         ccache: stub_ccache,
+        excluding_readers: vec!["ccache.cache".to_owned()],
         ..Default::default()
     };
 

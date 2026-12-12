@@ -444,7 +444,8 @@ fn a_stop_during_the_gate_removes_nothing() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
-/// A gate that fails on a stop of the run's budget leaves the eviction stopped, not refused, and removes nothing.
+/// A gate that fails while the run's budget stops leaves the eviction stopped, not refused, and removes nothing. The
+/// result keeps the gate's reason.
 #[test]
 fn a_gate_that_fails_on_a_stop_reads_as_stopped() {
     let cache = Cache::new();
@@ -452,10 +453,10 @@ fn a_gate_that_fails_on_a_stop_reads_as_stopped() {
     let stopping = std::cell::Cell::new(false);
     let outcome = cache.eviction(0).run_bounded(&|| stopping.get(), &mut || {
         stopping.set(true);
-        Err("the run's budget stopped".to_owned())
+        Err("could not resolve /held: permission denied".to_owned())
     });
     assert!(
-        matches!(outcome, Err(EvictionFailure::Stopped(_))),
+        matches!(&outcome, Err(EvictionFailure::Stopped(reason)) if reason.contains("/held: permission denied")),
         "{outcome:?}"
     );
     assert!(stale.iter().all(|path| path.exists()));

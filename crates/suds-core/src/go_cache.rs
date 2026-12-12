@@ -221,9 +221,15 @@ impl Eviction {
                 }
                 Ok(Outcome::Kept) => {}
                 // A gate that fails while the run's budget stops may have failed on the stop. The eviction then reads as
-                // stopped, like an eviction whose budget stops during a passing gate.
-                Err(Stay::Gate(_)) if stopped() => {
-                    return Err(stopped_after(gone, failures, first_failure));
+                // stopped, like an eviction whose budget stops during a passing gate, and the result keeps the gate's
+                // reason, which may name an unreadable path.
+                Err(Stay::Gate(reason)) if stopped() => {
+                    return Err(match stopped_after(gone, failures, first_failure) {
+                        EvictionFailure::Stopped(stop) => EvictionFailure::Stopped(format!(
+                            "{stop}, and the gate failed: {reason}"
+                        )),
+                        other => other,
+                    });
                 }
                 // The call precedes the first removal, so the eviction removed nothing. An earlier failure to read an
                 // entry stays in the result.

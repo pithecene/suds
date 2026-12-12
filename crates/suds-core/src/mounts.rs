@@ -8,7 +8,8 @@ use crate::budget::BudgetTracker;
 
 /// The text by which the system's table lists the first mount at or beneath one of `roots`, with that root, or none. A
 /// mount at or beneath a root can carry another directory's entries into it, so paths alone cannot exclude an overlap.
-/// A root that no longer exists holds no mount. A stop of the run's budget before the answer reads as an error.
+/// A root that no longer exists holds no mount. A stop of the run's budget before Suds compares a root, or before an
+/// answer of no mount, reads as an error. A match refuses the mutation whatever the budget's state.
 pub fn mount_beneath(
     roots: &[&Path],
     tracker: &Arc<BudgetTracker>,

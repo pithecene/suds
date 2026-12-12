@@ -1002,7 +1002,9 @@ mod tests {
             program: PathBuf::from("/bin/sh"),
             args: vec![
                 "-c".into(),
-                "/usr/bin/perl -e 'use POSIX qw(setsid); setsid(); sleep 10' &".into(),
+                // The descendant closes each descriptor above its own output that it inherited, so it holds no pipe of a call
+                // that another test makes at the same time.
+                "/usr/bin/perl -e 'use POSIX qw(setsid); setsid(); POSIX::close($_) for 3 .. 1023; sleep 10' &".into(),
             ],
             current_dir: None,
             env_set: Vec::new(),

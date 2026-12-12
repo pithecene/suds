@@ -936,6 +936,49 @@ pub fn store_path(environment: &Environment, id: &str) -> Option<PathBuf> {
         .and_then(|spec| spec.path)
 }
 
+/// Proves again that `path` has the layout that discovery requires of the store `id`: each of its markers stands, and
+/// one of its alternative markers where it names any. Returns the identity of its first marker where that marker is a
+/// directory, as discovery binds it, or none. A pending record carries no proof of its own, so a run that acts on one proves
+/// the layout again rather than trust a directory that only kept its identity.
+pub fn store_layout(
+    environment: &Environment,
+    id: &str,
+    path: &Path,
+) -> Result<Option<(u64, u64)>, String> {
+    let Some(spec) = store_specs(environment)
+        .into_iter()
+        .find(|spec| spec.id == id)
+    else {
+        return Err(format!("discovery knows no store {id}"));
+    };
+    if let Some(missing) = spec
+        .markers
+        .iter()
+        .find(|marker| !marker_stands(&path.join(marker)))
+    {
+        return Err(format!(
+            "{} lacks the store's marker {missing}",
+            path.display()
+        ));
+    }
+    if !spec.any_marker.is_empty()
+        && !spec
+            .any_marker
+            .iter()
+            .any(|marker| marker_stands(&path.join(marker)))
+    {
+        return Err(format!(
+            "{} holds none of the store's markers",
+            path.display()
+        ));
+    }
+    let Some(marker) = spec.markers.first() else {
+        return Ok(None);
+    };
+    let marker = path.join(marker);
+    directory_identity(&marker).map_err(|err| format!("could not read {}: {err}", marker.display()))
+}
+
 /// The directory of each store that exists, without a measurement. An
 /// audit of the arena needs each location and no size.
 pub fn store_locations(environment: &Environment) -> Vec<PathBuf> {

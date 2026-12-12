@@ -17,7 +17,7 @@ use suds_core::stores::{
     Budgets, DOCKER_ANONYMOUS_VOLUMES, DOCKER_BUILD_CACHE, DOCKER_IMAGES, DOCKER_NAMED_VOLUMES,
     DOCKER_VOLUMES_IN_USE, Decision, EngineUsage, Inputs, ProgramSelection, Programs, StoreOutcome,
     StoresPlan, StoresReport, TrimState, apply, apply_gated, apply_with_tracker, bind_programs,
-    builder_budget_option, measure_after, plan_stores,
+    builder_budget_option, measure_after, plan_pending, plan_stores,
 };
 use tempfile::TempDir;
 
@@ -3103,4 +3103,81 @@ fn a_trim_that_outlives_the_deadline_stops_and_its_program_ends() {
         .status()
         .unwrap();
     assert!(!alive.success(), "the program {} still runs", pid.trim());
+}
+
+/// A pending record of npm's cache at `store` under a budget of nothing, and the environment whose variable names the
+/// store, as a slice records them. The plan's moment lies a day after the store's changes, so the store reads as idle.
+fn plan_of_pending_npm(stubs: &Stubs, store: &Path) -> StoresPlan {
+    use suds_core::development::Environment;
+    let (device, inode) = directory_identity(store).unwrap();
+    let pending = suds_core::state::PendingEviction {
+        id: "npm.cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(store.to_path_buf()),
+        device,
+        inode,
+        measured_bytes: GIB,
+        measured_at: "2033-05-18T03:33:20Z".to_owned(),
+    };
+    let environment = Environment {
+        home: Some(store.parent().unwrap().to_path_buf()),
+        variables: [("npm_config_cache".to_owned(), store.as_os_str().to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    let mut budgets = Budgets::default();
+    budgets.set("npm.cache", 0);
+    let programs = stubs.programs();
+    let engine = engine();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    plan_pending(
+        &[pending],
+        &environment,
+        &Inputs {
+            budgets: &budgets,
+            programs: &programs,
+            engine: &engine,
+            builder_budget_option: "",
+            idle_seconds: 3600,
+            now: i64::try_from(now).unwrap() + 86_400,
+        },
+    )
+}
+
+/// A pending trim of npm's cache binds the marker that proves the store, so the run's binding finds the evidence that
+/// a fresh plan carries.
+#[test]
+fn a_pending_trim_of_npm_binds_its_marker() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let store = fs::canonicalize(temporary.path()).unwrap().join("npm");
+    fs::create_dir_all(store.join("_cacache")).unwrap();
+    let plan = plan_of_pending_npm(&stubs, &store);
+    let entry = &plan.entries[0];
+    assert_eq!(
+        entry.marker_identity,
+        directory_identity(&store.join("_cacache"))
+    );
+    assert!(
+        !matches!(entry.decision, Decision::Blocked { .. }),
+        "{:?}",
+        entry.decision
+    );
+}
+
+/// A directory that kept the identity of a pending store but lost the marker that made it one receives no trim.
+#[test]
+fn a_pending_trim_of_a_store_that_lost_its_marker_is_blocked() {
+    let stubs = Stubs::new();
+    let temporary = TempDir::new().unwrap();
+    let store = fs::canonicalize(temporary.path()).unwrap().join("npm");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("unrelated"), "kept").unwrap();
+    let plan = plan_of_pending_npm(&stubs, &store);
+    match &plan.entries[0].decision {
+        Decision::Blocked { reason } => assert!(reason.contains("_cacache"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
 }

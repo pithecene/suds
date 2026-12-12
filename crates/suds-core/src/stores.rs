@@ -1213,6 +1213,7 @@ pub fn plan_pending(
         .map(|store| {
             let budget = inputs.budgets.of(&store.id);
             let current = development::store_path(environment, &store.id);
+            let mut marker_identity = None;
             let decision = match budget {
                 // A record names no authority of its own, so a store that the settings no longer place there keeps
                 // its entries.
@@ -1236,9 +1237,20 @@ pub fn plan_pending(
                             go_eviction(store.path.as_path(), Some(identity), budget, inputs)
                         }
                         // The run that performs the trim judges the store's recent changes, since a pending record
-                        // states none.
+                        // states none, and it proves the store's layout again, since a directory may keep its
+                        // identity and lose the layout that made it a store.
                         Ok(Some(identity)) if identity == (store.device, store.inode) => {
-                            trim_decision(&store.id, store.path.as_path(), budget, inputs)
+                            match development::store_layout(
+                                environment,
+                                &store.id,
+                                store.path.as_path(),
+                            ) {
+                                Ok(marker) => {
+                                    marker_identity = marker;
+                                    trim_decision(&store.id, store.path.as_path(), budget, inputs)
+                                }
+                                Err(reason) => Decision::Blocked { reason },
+                            }
                         }
                         Ok(_) => Decision::Blocked {
                             reason: format!(
@@ -1258,7 +1270,7 @@ pub fn plan_pending(
                 measured_bytes: Some(store.measured_bytes),
                 budget_bytes: budget,
                 identity: Some((store.device, store.inode)),
-                marker_identity: None,
+                marker_identity,
                 decision,
             }
         })

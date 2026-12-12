@@ -74,12 +74,18 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     selection.bind(&mut plan, &programs);
 
     // A saved plan's identifier binds its whole content, so the person who reads this plan applies exactly it.
+    let mut saved = None;
     if args.save {
         stores::seal(&mut plan)?;
         record_plan(&args.journal, Event::StoresPlanned { plan: plan.clone() })?;
+        // The command names the journal that the save resolved, so it selects the plan from any directory.
+        saved = Some(match args.journal.directory {
+            Some(_) => Some(journal_directory(&args.journal)?),
+            None => None,
+        });
     }
     planned(emit(args.format, &plan, |out, plan| {
-        write_plan(out, plan, args.save.then_some(&args.journal))
+        write_plan(out, plan, saved.as_ref().map(Option::as_deref))
     }))
 }
 
@@ -183,7 +189,7 @@ fn plan_row(entry: &Entry) -> Vec<String> {
 fn write_plan(
     out: &mut impl Write,
     plan: &StoresPlan,
-    saved: Option<&crate::cli::JournalOption>,
+    saved: Option<Option<&std::path::Path>>,
 ) -> io::Result<()> {
     let header = ["STORE", "MEASURED", "BUDGET", "DECISION", "DETAIL"].map(str::to_owned);
     let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
@@ -209,25 +215,40 @@ fn write_plan(
         return writeln!(out, "Save the plan with --save to apply it.");
     };
     // The plan stands in the journal that the save named, so the command names that journal too.
-    match journal.directory.as_deref().map(|dir| dir.to_str()) {
+    match journal {
         None => writeln!(out, "Apply the plan with: suds stores --apply {}", plan.id),
-        Some(Some(dir)) => writeln!(
+        Some(dir) => writeln!(
             out,
             "Apply the plan with: suds stores --apply {} --journal {}",
             plan.id,
-            shell_quoted(dir)
-        ),
-        Some(None) => writeln!(
-            out,
-            "Apply the plan with: suds stores --apply {}, and the same --journal as the save",
-            plan.id
+            shell_word(dir.as_os_str())
         ),
     }
 }
 
-/// `text` as one word of a POSIX shell, inside single quotes.
-fn shell_quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
+/// `word` as one word of a POSIX shell that reads back as its exact bytes. A word of printable text stands in single
+/// quotes. Any other word takes dollar-single-quotes, with each byte outside printable ASCII as three octal digits, so
+/// no control byte reaches the terminal.
+fn shell_word(word: &std::ffi::OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(text) = word.to_str()
+        && !text.chars().any(char::is_control)
+    {
+        return format!("'{}'", text.replace('\'', "'\\''"));
+    }
+    let mut quoted = String::from("$'");
+    for byte in word.as_bytes() {
+        match byte {
+            b'\'' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(char::from(*byte));
+            }
+            b' '..=b'~' => quoted.push(char::from(*byte)),
+            _ => quoted.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 fn write_report(out: &mut impl Write, report: &StoresReport) -> io::Result<()> {
@@ -322,7 +343,10 @@ pub fn write_store_outcomes(out: &mut impl Write, stores: &[StoreOutcome]) -> io
 mod tests {
     use suds_core::stores::{StoreOutcome, TrimState};
 
-    use super::write_store_outcomes;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::{shell_word, write_store_outcomes};
     use crate::table::format_bytes;
 
     const MEASURED: u64 = 3 * 1024 * 1024 * 1024;
@@ -339,6 +363,21 @@ mod tests {
             budget_bytes: Some(BUDGET),
             deficit_bytes: None,
         }
+    }
+
+    /// Printable text stands in single quotes. A word with a control byte or outside UTF-8 spells each such byte in
+    /// octal, so the terminal shows no control byte, and the shell reads back the word's exact bytes.
+    #[test]
+    fn a_shell_word_keeps_its_bytes_and_shows_no_control() {
+        assert_eq!(shell_word(OsStr::new("/a journal's")), "'/a journal'\\''s'");
+        assert_eq!(
+            shell_word(OsStr::new("/a\r\x1b[2Jb")),
+            "$'/a\\015\\033[2Jb'"
+        );
+        assert_eq!(
+            shell_word(OsStr::from_bytes(b"/\xff'\\")),
+            "$'/\\377\\'\\\\'"
+        );
     }
 
     /// A trim that failed may have changed its store, so its row shows no size, while a trim that stopped before it

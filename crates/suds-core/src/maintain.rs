@@ -1851,9 +1851,14 @@ fn run_pending_evictions(
     let mut held: Vec<(usize, stores::StoreOutcome)> = Vec::new();
     let mut planned = Vec::new();
     for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
-        // A trim that the boundary refuses removes nothing, so no pass holds it, and its record ends.
+        // A trim that the boundary refuses removes nothing, so no pass holds it, and its record ends. The run measures
+        // no refused store, so an earlier slice's measure states nothing of it.
+        let trims = matches!(entry.decision, stores::Decision::Trim { .. });
         block_trim_inside_checkout(&mut entry);
         stores::block_trim_without_reader_exclusion(&mut entry);
+        if trims && matches!(entry.decision, stores::Decision::Blocked { .. }) {
+            entry.measured_bytes = None;
+        }
         if removes(&entry)
             && let Some(hold) = hold_reason(
                 own_pass

@@ -9,7 +9,7 @@
 Suds measures the storage that development leaves on a workstation and
 holds it to a ceiling. It finds each Git checkout, the build output
 beneath it, and each shared store and toolchain. Suds removes build output
-that no process uses and trims each store to a budget. Each removal runs
+that no process uses and holds each store to a budget. Each removal runs
 through a plan that a person approves, or that the owner's settings
 approve in advance. Agents that work in many worktrees fill a disk within
 days, and Suds bounds that growth.
@@ -112,8 +112,10 @@ nothing without `--apply`. The journal records each run, and
   overwrites nothing. It deletes only what a recorded reclaim plan names.
 - **A journal of each run**: the journal records each step of each run, and
   the `suds undo` command returns each entry that a run moved.
-- **Each store's own program**: Suds removes no entry of a store itself.
-  Go, pnpm, ccache, mise, and Docker each trim their own store.
+- **Each store's own program**: Suds removes the entries of Go's build cache
+  itself, because Go offers no trim to a size. Each other store's own program
+  trims it, once the program proves that it excludes the store's readers,
+  and no program of this release proves that.
 - **Metadata alone**: Suds reads metadata and directory listings, and it
   reads no extended attribute. The development profile opens the `.git`
   file of each linked checkout, and no other inspection opens a regular

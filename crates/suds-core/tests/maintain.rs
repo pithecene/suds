@@ -2924,6 +2924,10 @@ fn a_pending_trim_without_reader_exclusion_starts_no_program() {
     let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
     let outcome = pending_outcome(&report);
     assert_blocked(outcome, "cannot prove");
+    assert_eq!(
+        (outcome.measured_bytes, outcome.deficit_bytes),
+        (None, None)
+    );
     assert!(!log.exists());
     assert!(store.join("stale-a").exists());
 }

@@ -79,7 +79,64 @@ fn mount_points(tracker: &Arc<BudgetTracker>) -> Result<Vec<PathBuf>, String> {
             warnings.trim()
         ));
     }
-    parse_mount_listing(&output.stdout)
+    let lines = parse_mount_listing(&output.stdout)?;
+    confirmed_points(&lines, &|point| {
+        if tracker.is_stopped() {
+            return Err("the run's budget stopped while Suds read the mount table".to_owned());
+        }
+        names_its_mount(point)
+    })
+}
+
+/// Whether the system's own record of the filesystem at `point` names `point` as its mount point. A reading that no
+/// mount stands at reads as none.
+#[cfg(target_os = "macos")]
+fn names_its_mount(point: &Path) -> Result<bool, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let record = match rustix::fs::statfs(point) {
+        Ok(record) => record,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "could not read the mount at {}: {err}",
+                point.display()
+            ));
+        }
+    };
+    let named: Vec<u8> = record
+        .f_mntonname
+        .iter()
+        .take_while(|unit| **unit != 0)
+        .map(|unit| u8::from_ne_bytes(unit.to_ne_bytes()))
+        .collect();
+    Ok(named == point.as_os_str().as_bytes())
+}
+
+/// The confirmed mount point of each line of `lines`, each line's readings in order. The listing escapes nothing, so a
+/// mount point with a newline can split into fragments that each look whole. A line none of whose readings `is_mount`
+/// confirms therefore refuses the whole listing, since Suds cannot exclude a mount that it cannot read back.
+#[cfg(any(target_os = "macos", test))]
+fn confirmed_points(
+    lines: &[Vec<PathBuf>],
+    is_mount: &dyn Fn(&Path) -> Result<bool, String>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut points = Vec::new();
+    for readings in lines {
+        let mut confirmed = None;
+        for reading in readings {
+            if is_mount(reading)? {
+                confirmed = Some(reading.clone());
+                break;
+            }
+        }
+        let Some(point) = confirmed else {
+            return Err(format!(
+                "no reading of a line of the mount listing names a mount: {readings:?}"
+            ));
+        };
+        points.push(point);
+    }
+    Ok(points)
 }
 
 /// The mount points of a `/proc/self/mountinfo` table. The fifth field holds each mount point, with a space, a tab, a
@@ -129,14 +186,13 @@ fn unescape_octal(field: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The mount points of the listing of macOS's `mount`, one line of `SOURCE on POINT (OPTIONS)` for each mount. The
-/// listing escapes nothing, so a line whose source or point holds ` on /` has more than one reading, and the function
-/// returns each, so an ambiguous line can only add a mount beneath a root. A line without both parts, as a point with a
+/// The readings of each line of the listing of macOS's `mount`, one line of `SOURCE on POINT (OPTIONS)` for each
+/// mount. A line whose source or point holds ` on /` has more than one reading, and the function returns each. A line without both parts, as a point with a
 /// newline leaves, refuses the whole listing, since Suds cannot read its point back.
 #[cfg(any(target_os = "macos", test))]
-fn parse_mount_listing(listing: &[u8]) -> Result<Vec<PathBuf>, String> {
+fn parse_mount_listing(listing: &[u8]) -> Result<Vec<Vec<PathBuf>>, String> {
     use std::os::unix::ffi::OsStrExt;
-    let mut points = Vec::new();
+    let mut lines = Vec::new();
     for line in listing.split(|byte| *byte == b'\n') {
         if line.is_empty() {
             continue;
@@ -154,21 +210,25 @@ fn parse_mount_listing(listing: &[u8]) -> Result<Vec<PathBuf>, String> {
             return Err(unreadable());
         }
         let body = &line[..end];
+        let mut readings = Vec::new();
         for start in 0..body.len() {
             if body[start..].starts_with(b" on /") {
                 let point = &body[start + 4..];
-                points.push(PathBuf::from(std::ffi::OsStr::from_bytes(point)));
+                readings.push(PathBuf::from(std::ffi::OsStr::from_bytes(point)));
             }
         }
+        lines.push(readings);
     }
-    Ok(points)
+    Ok(lines)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{parse_mount_listing, parse_mountinfo};
+    use std::path::Path;
+
+    use super::{confirmed_points, parse_mount_listing, parse_mountinfo};
 
     /// The table's fifth field names each mount point, and an escaped space or backslash reads back as itself.
     #[test]
@@ -188,7 +248,7 @@ mod tests {
         assert!(parse_mountinfo(b"22 1 0:21\n").is_err());
     }
 
-    /// Each line of the listing names its mount point, and a line with two readings yields both.
+    /// Each line of the listing yields its readings, and a line with two readings yields both.
     #[test]
     fn a_mount_listing_names_each_mount_point() {
         let listing = b"/dev/disk3s1 on /System/Volumes/Data (apfs, local)\n\
@@ -197,10 +257,9 @@ mod tests {
         assert_eq!(
             parse_mount_listing(listing).unwrap(),
             vec![
-                PathBuf::from("/System/Volumes/Data"),
-                PathBuf::from("/System/Volumes/Data/home"),
-                PathBuf::from("/Volumes/x on /y"),
-                PathBuf::from("/y"),
+                vec![PathBuf::from("/System/Volumes/Data")],
+                vec![PathBuf::from("/System/Volumes/Data/home")],
+                vec![PathBuf::from("/Volumes/x on /y"), PathBuf::from("/y")],
             ]
         );
     }
@@ -211,5 +270,26 @@ mod tests {
         let listing = b"/dev/disk3s1 on /System/Volumes/Data (apfs, local)\n\
                         /dev/disk4s1 on /Volumes/a\nb (apfs, local)\n";
         assert!(parse_mount_listing(listing).is_err());
+    }
+
+    /// The system confirms one reading of each line, and a mount point whose newline splits it into two fragments that
+    /// each look whole leaves lines that no mount confirms, so the listing refuses.
+    #[test]
+    fn only_a_confirmed_reading_names_a_mount() {
+        let mounts = [
+            Path::new("/"),
+            Path::new("/y"),
+            Path::new("/Volumes/a (apfs)\n/dev/b on /c"),
+        ];
+        let is_mount = |point: &Path| Ok(mounts.contains(&point));
+        let listing = b"/dev/disk3s1 on / (apfs)\n//u@host/share on /Volumes/x on /y (smbfs)\n";
+        let lines = parse_mount_listing(listing).unwrap();
+        assert_eq!(
+            confirmed_points(&lines, &is_mount).unwrap(),
+            vec![PathBuf::from("/"), PathBuf::from("/y")]
+        );
+        let split = b"/dev/disk3s1 on / (apfs)\n/dev/a on /Volumes/a (apfs)\n/dev/b on /c (apfs)\n";
+        let lines = parse_mount_listing(split).unwrap();
+        assert!(confirmed_points(&lines, &is_mount).is_err());
     }
 }

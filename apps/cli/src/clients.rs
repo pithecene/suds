@@ -153,28 +153,23 @@ fn write_pressure(out: &mut impl Write, reading: &Pressure) -> io::Result<()> {
     // ceiling needs to learn that the filesystem drove it, because
     // reclaiming the arena may not lower it.
     let thresholds = Thresholds::default();
-    // An incomplete reading's usage is an estimate, so it names no cause, and its line says so.
+    // An incomplete reading's usage is a lower bound or an estimate, so it names no cause. The filesystem's figures come
+    // from a direct sample, so the line keeps them.
     if !reading.complete {
         return writeln!(
             out,
-            "{level}: an estimated {} of {} at {}, from an incomplete reading, and {limit}",
+            "{level}: {}development storage {} of {} at {}, from an incomplete reading that only estimates the usage, and {limit}",
+            filesystem_figures(reading).unwrap_or_default(),
             format_bytes(reading.usage_bytes),
             format_bytes(reading.ceiling_bytes),
             reading.observed_at
         );
     }
     let filesystem_drives = reading.filesystem_level(thresholds) > reading.arena_level(thresholds);
-    if let (true, Some(capacity), Some(available)) = (
-        filesystem_drives,
-        reading.filesystem_capacity_bytes,
-        reading.filesystem_available_bytes,
-    ) {
-        let used_percent = capacity.saturating_sub(available) * 100 / capacity.max(1);
+    if let (true, Some(figures)) = (filesystem_drives, filesystem_figures(reading)) {
         return writeln!(
             out,
-            "{level}: the filesystem is {used_percent}% full ({} free of {}); development storage {} of {} at {}, and {limit}",
-            format_bytes(available),
-            format_bytes(capacity),
+            "{level}: {figures}development storage {} of {} at {}, and {limit}",
             format_bytes(reading.usage_bytes),
             format_bytes(reading.ceiling_bytes),
             reading.observed_at
@@ -187,6 +182,18 @@ fn write_pressure(out: &mut impl Write, reading: &Pressure) -> io::Result<()> {
         format_bytes(reading.ceiling_bytes),
         reading.observed_at
     )
+}
+
+/// The used share and free bytes of the filesystem that the reading sampled, or none for a reading without them.
+fn filesystem_figures(reading: &Pressure) -> Option<String> {
+    let capacity = reading.filesystem_capacity_bytes?;
+    let available = reading.filesystem_available_bytes?;
+    let used_percent = capacity.saturating_sub(available) * 100 / capacity.max(1);
+    Some(format!(
+        "the filesystem is {used_percent}% full ({} free of {}), with ",
+        format_bytes(available),
+        format_bytes(capacity)
+    ))
 }
 
 pub fn maintain_command(args: &MaintainArgs) -> ExitCode {
@@ -561,7 +568,20 @@ mod tests {
         let full = reading(Level::Hard, Some(1900 * GIB), Some(19 * GIB));
         assert_eq!(
             printed(&full),
-            "hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB); development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling\n"
+            "hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB), with development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling\n"
+        );
+    }
+
+    /// An incomplete reading keeps the filesystem's direct sample, and its usage names no cause.
+    #[test]
+    fn an_incomplete_reading_keeps_the_filesystem_and_estimates_the_usage() {
+        let partial = Pressure {
+            complete: false,
+            ..reading(Level::Hard, Some(1900 * GIB), Some(19 * GIB))
+        };
+        assert_eq!(
+            printed(&partial),
+            "hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB), with development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, from an incomplete reading that only estimates the usage, and no filesystem limit enforces the ceiling\n"
         );
     }
 

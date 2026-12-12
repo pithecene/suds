@@ -116,7 +116,7 @@ the size, and its filesystem adds no level. When the filesystem drives the
 level, `suds pressure` names it first:
 
 ```text
-hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB); development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling
+hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB), with development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling
 ```
 
 The level rises immediately. It falls only after both the usage and the

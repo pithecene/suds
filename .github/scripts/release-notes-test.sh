@@ -16,13 +16,7 @@ directory="$(mktemp -d)"
 trap 'rm -rf "${directory}"' EXIT
 
 # The tags live in a repository of their own, which reads no configuration of
-# the person's, so a setting such as tag.gpgSign cannot change a case. An
-# inherited variable such as GIT_DIR would point every command, the script's
-# included, at another repository, so none of them survives.
-for variable in $(git rev-parse --local-env-vars); do
-    unset "${variable}"
-done
-repository="${directory}/repository"
+# the person's, so a setting such as tag.gpgSign cannot change a case.
 GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_NOSYSTEM=1
 GIT_COMMITTER_NAME="Release Notes Test"
@@ -30,7 +24,20 @@ GIT_COMMITTER_EMAIL="release-notes-test@example.invalid"
 GIT_AUTHOR_NAME="${GIT_COMMITTER_NAME}"
 GIT_AUTHOR_EMAIL="${GIT_COMMITTER_EMAIL}"
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL
-git init -q "${repository}"
+
+# An inherited variable such as GIT_DIR would point every command, the
+# script's included, at another repository, so none of them survives. The list
+# comes from an assignment of its own, so a failed lookup stops the test before
+# any write.
+variables="$(git rev-parse --local-env-vars)"
+for variable in ${variables}; do
+    unset "${variable}"
+done
+
+# A template directory that the environment names could still bring a
+# configuration into the repository, so the repository takes none.
+repository="${directory}/repository"
+git init -q --template= "${repository}"
 
 # A tag needs an object to name, and the empty tree needs no commit.
 tree="$(git -C "${repository}" hash-object -w -t tree /dev/null)"

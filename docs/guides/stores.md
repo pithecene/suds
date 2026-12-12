@@ -36,7 +36,8 @@ mise, Conan, uv, pip, npm, and ccache receive it in `GOCACHE`,
 `PIP_CACHE_DIR`, `npm_config_cache`, or `CCACHE_DIR`, and the command of
 pnpm receives it as an argument. ccache receives the budget in
 `CCACHE_MAXSIZE` for that run alone, so its configuration stays as it
-was. Each command runs in the root directory, so no project's
+was. ccache reads a limit of zero as no limit, so a budget below a
+kibibyte reaches ccache as one kibibyte. Each command runs in the root directory, so no project's
 configuration redirects it to another store. Docker's own builder bounds
 its cache with `--keep-storage`, and the buildx builder bounds it with
 `--max-used-space`, so Suds reads the command's help to choose.

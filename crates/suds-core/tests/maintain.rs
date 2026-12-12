@@ -2840,6 +2840,9 @@ fn a_store_that_lost_its_marker_before_its_trim_starts_no_program() {
     let gomod = root.join("gomod");
     fs::create_dir_all(gomod.join("cache/download")).unwrap();
     fs::write(gomod.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
+    // A payload outside the marker keeps the store over its budget once the marker is gone, so only the layout changes.
+    fs::create_dir_all(gomod.join("cache/vcs")).unwrap();
+    fs::write(gomod.join("cache/vcs/payload"), vec![1u8; 65536]).unwrap();
     // The ccache program removes the module cache's marker as it runs, and Go records each start.
     let go_log = root.join("go.log");
     let programs = root.join("programs");
@@ -2952,6 +2955,7 @@ fn a_trim_marks_the_published_reading_incomplete_before_its_program_starts() {
     let mut fixture = Fixture::new();
     let (store, _) = stale_ccache(&mut fixture);
     let pressure_path = fixture.directories.pressure();
+    fs::create_dir_all(pressure_path.parent().unwrap()).unwrap();
     let published = suds_core::pressure::Pressure {
         schema: suds_core::pressure::PRESSURE_SCHEMA.to_owned(),
         observed_at: "2096-10-02T07:06:40Z".to_owned(),

@@ -620,9 +620,6 @@ fn terminate_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// How long a worker waits for its output readers once the program's group has ended.
-const READER_SETTLE: Duration = Duration::from_millis(500);
-
 /// Why a drain of a reader's channel ended without the reader's result.
 enum Drain {
     Deadline,
@@ -653,10 +650,34 @@ fn receive_until<T>(
     }
 }
 
-fn read_bounded(mut stream: impl Read, limit: usize) -> Result<Vec<u8>, io::Error> {
+/// Reads `stream` to its end, or to one byte past `limit`, or until `stop` rises. The pipe reads without blocking, so a
+/// descendant that keeps its write end open holds the reader only until the worker raises `stop`.
+fn read_bounded<R: Read + std::os::fd::AsFd>(
+    mut stream: R,
+    limit: usize,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, io::Error> {
+    let flags = rustix::fs::fcntl_getfl(&stream)?;
+    rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
     let mut out = Vec::new();
-    let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    stream.by_ref().take(take_limit).read_to_end(&mut out)?;
+    let mut buffer = [0u8; 64 * 1024];
+    while out.len() <= limit {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = limit + 1 - out.len();
+                out.extend_from_slice(&buffer[..read.min(room)]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
     Ok(out)
 }
 
@@ -723,13 +744,18 @@ fn run_worker(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    // The worker raises the flag once the program's group has ended, so each reader ends then, whatever still holds
+    // its pipe.
+    let readers_stop = Arc::new(AtomicBool::new(false));
+    let out_stop = Arc::clone(&readers_stop);
+    let err_stop = Arc::clone(&readers_stop);
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
     let out_handle = stdout_pipe.and_then(|pipe| {
         std::thread::Builder::new()
             .name("suds-helper-out".to_owned())
             .spawn(move || {
-                let _ = out_tx.send(read_bounded(pipe, max_output));
+                let _ = out_tx.send(read_bounded(pipe, max_output, &out_stop));
             })
             .ok()
     });
@@ -737,24 +763,18 @@ fn run_worker(
         std::thread::Builder::new()
             .name("suds-helper-err".to_owned())
             .spawn(move || {
-                let _ = err_tx.send(read_bounded(pipe, max_output));
+                let _ = err_tx.send(read_bounded(pipe, max_output, &err_stop));
             })
             .ok()
     });
 
     // A descendant that left the group can keep a pipe open after the group's end, and its reader then sees no end of
-    // the stream. The worker waits for each reader a bounded moment and leaves the rest to end with their pipes, since a
-    // reader holds no lock and mutates nothing.
+    // the stream. The worker stops the readers, which read without blocking, and joins them, so none outlives the call.
     let join_readers = |out_handle: Option<std::thread::JoinHandle<()>>,
                         err_handle: Option<std::thread::JoinHandle<()>>| {
-        let settle_by = Instant::now() + READER_SETTLE;
+        readers_stop.store(true, Ordering::Release);
         for handle in [out_handle, err_handle].into_iter().flatten() {
-            while !handle.is_finished() && Instant::now() < settle_by {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+            let _ = handle.join();
         }
     };
 

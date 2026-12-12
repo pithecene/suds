@@ -3254,6 +3254,19 @@ fn a_binding_whose_question_the_launch_limit_refused_reads_as_stopped() {
 /// test does nothing where the variable names no program.
 #[test]
 fn a_real_ccache_trims_its_local_cache_to_the_budget() {
+    trim_a_real_ccache(64 * 1024);
+}
+
+/// A budget below a kibibyte trims a real ccache to its floor of one kibibyte, since ccache reads a limit of zero as
+/// no limit at all.
+#[test]
+fn a_real_ccache_under_a_zero_budget_keeps_no_result() {
+    trim_a_real_ccache(0);
+}
+
+/// Fills a local ccache through the ccache that `SUDS_TEST_CCACHE` names, trims it to `budget`, and checks the
+/// results that remain. Where the variable names no program, it does nothing.
+fn trim_a_real_ccache(budget: u64) {
     use suds_core::development::Environment;
     let Some(ccache) = std::env::var_os("SUDS_TEST_CCACHE").map(PathBuf::from) else {
         eprintln!("SUDS_TEST_CCACHE names no ccache, so the test does nothing");
@@ -3280,7 +3293,6 @@ fn a_real_ccache_trims_its_local_cache_to_the_budget() {
             .unwrap();
         assert!(compiled.success());
     }
-    let budget = 64 * 1024;
     let (device, inode) = directory_identity(&store).unwrap();
     let pending = suds_core::state::PendingEviction {
         id: "ccache.cache".to_owned(),
@@ -3346,7 +3358,7 @@ fn a_real_ccache_trims_its_local_cache_to_the_budget() {
     assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
     assert!(outcome.after_bytes < outcome.measured_bytes, "{outcome:?}");
     assert!(
-        results_bytes(&store) <= budget,
+        results_bytes(&store) <= budget.max(1024),
         "{} bytes of results remain",
         results_bytes(&store)
     );

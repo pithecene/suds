@@ -171,21 +171,37 @@ fn parse_lsof_with_uid(output: &[u8], this_user: u32) -> Liveness {
 /// A process that holds an entry beneath `store`: its working directory, its program, a file that it holds open, or a
 /// file that it maps. None where no process of this user holds one. A store's program removes what it chooses, and an
 /// idle modification time does not show that no build reads an entry, so a trim runs only where no process holds one.
-/// A process of this user that Suds cannot read could hold one, so it is an error. Suds skips its own process.
+/// A process of this user that Suds cannot read could hold one, so it is an error, as is any failure to read the
+/// process table but the end of a process or of a descriptor during the scan. Suds skips its own process. The scan
+/// checks the run's budget as it goes, so a stopped run releases its locks without finishing it.
 #[cfg(target_os = "linux")]
 pub fn holder_beneath(
     store: &Path,
-    _tracker: &std::sync::Arc<crate::budget::BudgetTracker>,
+    tracker: &std::sync::Arc<crate::budget::BudgetTracker>,
 ) -> Result<Option<String>, String> {
+    use std::io::BufRead;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
+    let gone = |err: &std::io::Error| {
+        err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc_esrch())
+    };
+    let stopped = || {
+        tracker
+            .is_stopped()
+            .then(|| "the run's budget stopped while Suds read the processes".to_owned())
+    };
     let this_user = std::fs::metadata("/proc/self")
         .map_err(|err| format!("could not read /proc/self: {err}"))?
         .uid();
     let own = std::process::id().to_string();
     let entries = std::fs::read_dir("/proc")
         .map_err(|err| format!("could not list the processes in /proc: {err}"))?;
-    for entry in entries.filter_map(Result::ok) {
+    for entry in entries {
+        if let Some(reason) = stopped() {
+            return Err(reason);
+        }
+        let entry = entry.map_err(|err| format!("could not list the processes in /proc: {err}"))?;
         let name = entry.file_name();
         let Some(process) = name
             .to_str()
@@ -201,7 +217,7 @@ pub fn holder_beneath(
         match std::fs::metadata(&path) {
             Ok(meta) if meta.uid() == this_user => {}
             Ok(_) => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if gone(&err) => continue,
             Err(err) => return Err(format!("could not read {}: {err}", path.display())),
         }
         let command = std::fs::read_to_string(path.join("comm"))
@@ -220,41 +236,79 @@ pub fn holder_beneath(
                         return Ok(Some(found));
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if gone(&err) => {}
                 Err(err) => return Err(unreadable(link, err)),
             }
         }
         let descriptors = match std::fs::read_dir(path.join("fd")) {
             Ok(descriptors) => descriptors,
             // A process that ended since the listing holds nothing.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if gone(&err) => continue,
             Err(err) => return Err(unreadable("open files", err)),
         };
-        for descriptor in descriptors.filter_map(Result::ok) {
-            if let Ok(held) = std::fs::read_link(descriptor.path())
-                && let Some(found) = holds(&held)
-            {
-                return Ok(Some(found));
+        for descriptor in descriptors {
+            if let Some(reason) = stopped() {
+                return Err(reason);
+            }
+            let descriptor = match descriptor {
+                Ok(descriptor) => descriptor,
+                Err(err) if gone(&err) => break,
+                Err(err) => return Err(unreadable("open files", err)),
+            };
+            match std::fs::read_link(descriptor.path()) {
+                Ok(held) => {
+                    if let Some(found) = holds(&held) {
+                        return Ok(Some(found));
+                    }
+                }
+                // A descriptor that closed since the listing holds nothing.
+                Err(err) if gone(&err) => {}
+                Err(err) => return Err(unreadable("open files", err)),
             }
         }
-        let maps = match std::fs::read_to_string(path.join("maps")) {
-            Ok(maps) => maps,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+        let maps = match std::fs::File::open(path.join("maps")) {
+            Ok(maps) => std::io::BufReader::new(maps),
+            Err(err) if gone(&err) => continue,
             Err(err) => return Err(unreadable("mapped files", err)),
         };
-        for line in maps.lines() {
-            // The sixth field names the mapped file, where the mapping has one.
-            if let Some(mapped) = line
-                .split_whitespace()
-                .nth(5)
-                .filter(|field| field.starts_with('/'))
-                && let Some(found) = holds(Path::new(mapped))
+        for line in maps.split(b'\n') {
+            let line = match line {
+                Ok(line) => line,
+                Err(err) if gone(&err) => break,
+                Err(err) => return Err(unreadable("mapped files", err)),
+            };
+            if let Some(mapped) = mapped_path(&line)
+                && let Some(found) = holds(Path::new(std::ffi::OsStr::from_bytes(mapped)))
             {
                 return Ok(Some(found));
             }
         }
     }
     Ok(None)
+}
+
+/// The error number of a process that no longer exists, which Linux returns for some reads of a process that ended
+/// during them.
+#[cfg(target_os = "linux")]
+fn libc_esrch() -> i32 {
+    rustix::io::Errno::SRCH.raw_os_error()
+}
+
+/// The path of the file that a record of `/proc/PID/maps` maps, or none for an anonymous mapping. The record holds five
+/// fields of fixed form, the range, the permissions, the offset, the device, and the inode, and its remainder past the
+/// spaces that align it is the path, spaces included.
+#[cfg(any(target_os = "linux", test))]
+fn mapped_path(record: &[u8]) -> Option<&[u8]> {
+    let mut rest = record;
+    for _ in 0..5 {
+        let start = rest.iter().position(|byte| *byte != b' ')?;
+        rest = &rest[start..];
+        let end = rest.iter().position(|byte| *byte == b' ')?;
+        rest = &rest[end..];
+    }
+    let start = rest.iter().position(|byte| *byte != b' ')?;
+    let path = &rest[start..];
+    path.starts_with(b"/").then_some(path)
 }
 
 /// A process that holds an entry beneath `store`, as the Linux form states, from `lsof`'s listing of each open file of
@@ -278,7 +332,7 @@ pub fn holder_beneath(
         .run(crate::helper::HelperSpec {
             operation: "lsof".to_owned(),
             program: PathBuf::from("/usr/sbin/lsof"),
-            args: ["-n", "-P", "-w", "-u", &this_user.to_string(), "-F", "pcn"]
+            args: ["-n", "-P", "-u", &this_user.to_string(), "-F", "pcn"]
                 .into_iter()
                 .map(OsString::from)
                 .collect(),
@@ -288,11 +342,14 @@ pub fn holder_beneath(
             stdin: None,
         })
         .map_err(|err| format!("could not run /usr/sbin/lsof: {err}"))?;
-    // The program exits with a failure when it cannot read one file, and it still lists the others.
-    if output.stdout.is_empty() {
+    // The program exits with a failure, or warns, when it cannot read a file, and it still lists the others. An entry
+    // that it could not read may lie beneath the store, so only a clean listing proves that no process holds one.
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || !warnings.trim().is_empty() {
         return Err(format!(
-            "/usr/sbin/lsof listed no open file: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "/usr/sbin/lsof could not list every open file ({}): {}",
+            output.status,
+            warnings.trim()
         ));
     }
     let own = std::process::id().to_string();
@@ -330,7 +387,23 @@ fn parse_lsof(output: &[u8]) -> Vec<PathBuf> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{Liveness, parse_lsof, parse_lsof_with_uid};
+    use super::{Liveness, mapped_path, parse_lsof, parse_lsof_with_uid};
+
+    /// A mapped file's path is the record's remainder past its five fields, spaces included, and an anonymous mapping
+    /// names none.
+    #[test]
+    fn a_mapped_path_keeps_its_spaces() {
+        let record = b"7f00-7f10 r--p 00000000 08:01 123                        /home/sam/build caches/go/x.so";
+        assert_eq!(
+            mapped_path(record),
+            Some(&b"/home/sam/build caches/go/x.so"[..])
+        );
+        assert_eq!(mapped_path(b"7f00-7f10 rw-p 00000000 00:00 0 "), None);
+        assert_eq!(
+            mapped_path(b"7f00-7f10 rw-p 00000000 00:00 0      [heap]"),
+            None
+        );
+    }
 
     #[test]
     fn finds_a_process_at_a_tree_or_beneath_it() {

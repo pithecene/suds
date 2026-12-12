@@ -1623,7 +1623,7 @@ fn maintain_locked(
         ProgramSelection::with_tracker(context.programs, &tracker)
             .bind(&mut stores_plan, context.programs);
         // The phase holds the registry's lock from each trim's final check through its program's end.
-        let registry_lock = lock_registry_for_trims(context, &tracker);
+        let mut registry_lock = None;
         let docker = &context.programs.docker;
         report.stores = Some(
             stores::apply_gated(
@@ -1634,7 +1634,7 @@ fn maintain_locked(
                 true,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
                 &mut |entry| {
-                    trim_gate(context, &tracker, &registry_lock, entry)?;
+                    trim_gate(context, &tracker, &mut registry_lock, entry)?;
                     observation.before_removal(&|pass| counted_entry(pass, entry))
                 },
             )
@@ -1713,6 +1713,13 @@ fn maintain_locked(
         if let (Some(_), Some(cause)) = (facts.stopped_in, tracker.stop_cause()) {
             report.outcome = stopped_outcome(cause);
         }
+    }
+    // A trim's gate marked the published reading after the run recorded it, and the report states the same reading
+    // unless a newer one replaced it.
+    if let Some(published) = read_pressure(&path)
+        && published.observed_at == report.pressure.observed_at
+    {
+        report.pressure = published;
     }
     report.entries_visited = tracker.entries_visited();
     report.directories_deferred = tracker.directories_deferred();
@@ -1812,9 +1819,9 @@ fn run_pending_evictions(
     let mut marked = false;
     let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
     // The phase holds the registry's lock from each trim's final check through its program's end.
-    let registry_lock = lock_registry_for_trims(context, tracker);
+    let mut registry_lock = None;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        trim_gate(context, tracker, &registry_lock, entry)?;
+        trim_gate(context, tracker, &mut registry_lock, entry)?;
         if let Some((cursor_path, cursor, judged)) = &own
             && !marked
             && counted_entry(judged, entry)?
@@ -1855,10 +1862,15 @@ fn lock_registry_for_trims(
     context: &Context<'_>,
     tracker: &Arc<BudgetTracker>,
 ) -> Result<registry::CoordinationLock, String> {
+    // The wait ends with the run's budget too, so a run with moments left spends no more on the lock.
+    let mut wait = std::time::Duration::from_secs(5);
+    if let Some(deadline) = tracker.budget().deadline {
+        wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
     registry::lock_bounded(
         &context.directories.registry(),
         tracker.cancel_flag(),
-        std::time::Duration::from_secs(5),
+        wait,
         "store trims",
     )
 }
@@ -1870,15 +1882,27 @@ fn lock_registry_for_trims(
 fn trim_gate(
     context: &Context<'_>,
     tracker: &Arc<BudgetTracker>,
-    registry: &Result<registry::CoordinationLock, String>,
+    registry: &mut Option<Result<registry::CoordinationLock, String>>,
     entry: &stores::Entry,
 ) -> Result<(), String> {
-    if !matches!(entry.decision, stores::Decision::Trim { .. }) {
-        return Ok(());
+    match entry.decision {
+        stores::Decision::Trim { .. } => {}
+        // Suds evicts from Go's build cache under Go's own policy, and the eviction changes what the published reading
+        // measured as a trim does.
+        stores::Decision::Evict { .. } => {
+            return invalidate_pressure(
+                &context.directories.pressure(),
+                entry.measured_bytes.unwrap_or(u64::MAX),
+            );
+        }
+        _ => return Ok(()),
     }
     let Some(path) = entry.path.as_ref() else {
         return Ok(());
     };
+    // The phase takes the lock at its first trim that reaches the gate, after the trim's preparation, and holds it
+    // from that check through the end of every later program.
+    let registry = registry.get_or_insert_with(|| lock_registry_for_trims(context, tracker));
     if let Err(reason) = registry {
         return Err(format!("Suds could not lock the registry: {reason}"));
     }
@@ -1913,7 +1937,11 @@ fn trim_gate(
             ));
         }
     }
-    invalidate_pressure(&context.directories.pressure())?;
+    // A store of unknown size could hold the whole usage.
+    invalidate_pressure(
+        &context.directories.pressure(),
+        entry.measured_bytes.unwrap_or(u64::MAX),
+    )?;
     Ok(())
 }
 
@@ -2004,20 +2032,24 @@ fn record_pending_evictions(
     state::write_pending_evictions(path, &pending)
 }
 
-/// Marks the published reading at `path` incomplete before a removal changes what it measured, so a run that removes
-/// and then stops before its next reading leaves no total that reads as current. The level stands, since a removal
-/// lowers the usage and a fall needs a complete reading.
-fn invalidate_pressure(path: &Path) -> Result<(), String> {
-    let Some(reading) = read_pressure(path) else {
-        return Ok(());
+/// Marks the published reading at `path` incomplete before a removal of at most `removed_bytes` changes what it
+/// measured, so a run that removes and then stops before its next reading leaves no total that reads as current. An
+/// incomplete reading's usage is a lower bound, so the usage falls by what the removal can free; the level stands,
+/// since a fall needs a complete reading. A reading that Suds cannot read refuses the removal, and only a missing one
+/// leaves nothing to mark.
+fn invalidate_pressure(path: &Path, removed_bytes: u64) -> Result<(), String> {
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("could not read {}: {err}", path.display())),
     };
-    if !reading.complete {
-        return Ok(());
-    }
+    let reading: Pressure = serde_json::from_slice(&text)
+        .map_err(|err| format!("could not read the reading in {}: {err}", path.display()))?;
     write_pressure(
         path,
         &Pressure {
             complete: false,
+            usage_bytes: reading.usage_bytes.saturating_sub(removed_bytes),
             ..reading
         },
     )

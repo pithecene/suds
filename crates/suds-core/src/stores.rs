@@ -648,13 +648,16 @@ impl Trim {
         };
         // Every check passed, so the trim will start its program. Only now may a pass in progress take the mark, which
         // a trim that Suds refused would spend for nothing.
-        before_start().map_err(TrimFailure::Refused)?;
-        // The gate read and wrote the cursors, and a stop during it holds the trim before its program starts.
-        if tracker.is_stopped() {
+        // The gate read and wrote the cursors and may have asked a program, so a stop during it, or a launch of its
+        // question that the run's limit refused, holds the trim as stopped whatever the gate answered.
+        let refused_before_gate = tracker.refused_launches();
+        let gate = before_start();
+        if tracker.is_stopped() || tracker.refused_launches() != refused_before_gate {
             return Err(TrimFailure::Stopped(
                 "the run's budget stopped before the trim started".to_owned(),
             ));
         }
+        gate.map_err(TrimFailure::Refused)?;
         // The program runs in a process group of its own under the run's budget. A cancellation, a terminal's
         // interrupt included, or the run's deadline kills the group, so an unattended run's trim ends within its
         // budget and the hold on the maintenance lock ends with it.
@@ -841,7 +844,11 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
             "the least recently used results beyond the budget",
         )
         .with("CCACHE_DIR", path?)
-        .setting("CCACHE_MAXSIZE", format!("{}Ki", budget / 1024)),
+        // ccache reads a limit of zero as no limit, so a budget below a kibibyte asks for the least that it states.
+        .setting(
+            "CCACHE_MAXSIZE",
+            format!("{}Ki", (budget / 1024).max(1)),
+        ),
         "mise.installs" => Trim::new(
             &programs.mise,
             vec![word("prune"), word("--yes")],
@@ -992,6 +999,17 @@ pub struct EngineUsage {
 /// Asks the container engine for its disk usage. The engine reports each
 /// size as a decimal figure with a unit.
 pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
+    engine_usage_with_tracker(docker, &BudgetTracker::new(Budget::default()))
+}
+
+/// Like [`engine_usage`], under the execution `tracker`. The question runs in a process group of its own within the
+/// runner's per-call timeout and output bound, and a termination signal or the tracker's stop kills the group, so a
+/// stalled engine holds no lock past the bound. Every measure of the engine, before a trim and after it, meets the
+/// same limits.
+pub(crate) fn engine_usage_with_tracker(
+    docker: &Path,
+    tracker: &Arc<BudgetTracker>,
+) -> Result<EngineUsage, String> {
     // An interrupt that comes after a trim's program exits reaches no program, so the query after the trim starts
     // only while no interrupt stands.
     if crate::helper::is_globally_cancelled() {
@@ -1000,9 +1018,23 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
             docker.display()
         ));
     }
-    let output = Command::new(docker)
-        .args(["system", "df", "--verbose", "--format", "{{json .}}"])
-        .output()
+    let runner = HelperRunner::new(HelperPolicy {
+        tracker: Some(Arc::clone(tracker)),
+        ..HelperPolicy::default()
+    });
+    let output = runner
+        .run(crate::helper::HelperSpec {
+            operation: "docker system df".to_owned(),
+            program: docker.to_path_buf(),
+            args: ["system", "df", "--verbose", "--format", "{{json .}}"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect(),
+            current_dir: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+        })
         .map_err(|err| format!("could not run {}: {err}", docker.display()))?;
     usage_of_answer(docker, &output.status, &output.stdout, &output.stderr)
 }
@@ -1762,6 +1794,10 @@ impl ProgramSelection {
             return listing.clone();
         }
         let writer = Executable::bind(&mise)?;
+        let refused_before = self
+            .tracker
+            .as_ref()
+            .map(|tracker| tracker.refused_launches());
         let listing = installed::Listing::read(&mise, &self.runner);
         // The listing takes two calls, and both must come from the same mise.
         if let Some(reason) = writer.refusal() {
@@ -1769,7 +1805,14 @@ impl ProgramSelection {
                 "mise changed while it listed its installations: {reason}"
             ));
         }
-        self.listing = Some((writer, listing.clone()));
+        // A listing that the run's stop or its launch limit cut short says nothing of mise, so a later store asks again
+        // and meets the same stop as a stop.
+        let cut_short = self.tracker.as_ref().is_some_and(|tracker| {
+            tracker.is_stopped() || Some(tracker.refused_launches()) != refused_before
+        });
+        if !cut_short {
+            self.listing = Some((writer, listing.clone()));
+        }
         listing
     }
 
@@ -2939,7 +2982,7 @@ pub(crate) fn measure_after_with_tracker(
     }
     // Only a person's run trims the container engine, and it reads the engine's usage after the trim as it read it
     // before, so both measures meet the same limits.
-    let usage = engine_usage(docker)?;
+    let usage = engine_usage_with_tracker(docker, tracker)?;
     Ok(match entry.id.as_str() {
         DOCKER_IMAGES => usage.images,
         DOCKER_BUILD_CACHE => usage.build_cache,

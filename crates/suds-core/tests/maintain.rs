@@ -2160,9 +2160,9 @@ fn assert_eviction_held_without_writes(fixture: &Fixture, settings: &Settings, s
         !format!("{result:?}").contains("maintain-evictions"),
         "{result:?}"
     );
-    // The run reached its scan after the held eviction, where the write of its own pass fails.
+    // The run reached its reading after the held eviction, where the write of the pressure fails.
     assert!(
-        format!("{result:?}").contains("maintain-cursor-reclaim"),
+        format!("{result:?}").contains("pressure.json"),
         "{result:?}"
     );
 }

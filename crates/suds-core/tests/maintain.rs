@@ -2160,6 +2160,11 @@ fn assert_eviction_held_without_writes(fixture: &Fixture, settings: &Settings, s
         !format!("{result:?}").contains("maintain-evictions"),
         "{result:?}"
     );
+    // The run reached its scan after the held eviction, where the write of its own pass fails.
+    assert!(
+        format!("{result:?}").contains("maintain-cursor-reclaim"),
+        "{result:?}"
+    );
 }
 
 /// Runs approved maintenance with `path` under `mode`, restores `restore`, and checks that the build state stayed and
@@ -2704,4 +2709,43 @@ fn a_held_eviction_keeps_the_pass_measure_in_the_report() {
         .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
     assert_eq!(measured.measured_bytes, Some(40 * GIB));
     assert_eq!(measured.deficit_bytes, Some(40 * GIB));
+}
+
+/// A cache whose eviction waits because Suds cannot read the observation's pass leaves the run incomplete, and a run
+/// that holds it in both of its store phases counts it once.
+#[test]
+fn an_unjudged_cache_counts_once_across_both_store_phases() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        std::slice::from_ref(&pending),
+    )
+    .unwrap();
+    let observation = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
+    fs::create_dir_all(observation.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&observation).status().unwrap();
+    assert!(made.success());
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    assert!(stale.iter().all(|path| path.exists()));
+    let unjudged: Vec<_> = report
+        .incomplete
+        .iter()
+        .filter(|reason| {
+            matches!(
+                reason,
+                suds_core::maintain::IncompleteReason::PendingStoresUnjudged { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        unjudged,
+        [&suds_core::maintain::IncompleteReason::PendingStoresUnjudged { count: 1 }],
+        "{:?}",
+        report.incomplete
+    );
 }

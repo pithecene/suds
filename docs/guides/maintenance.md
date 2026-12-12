@@ -172,9 +172,14 @@ The run's budget refuses a removal before it starts, so a checkout whose
 removal it refused lost nothing, and its count in the pass stands. Such a
 checkout returns to the pass's pending checkouts, and a later run of the
 pass retries it. A checkout that shares blocks with another unit keeps its
-place in the pass instead, and the next pass reclaims it: a second scan in
+place in the pass instead, and the next pass reconsiders its build state: a second scan in
 the same pass would meet blocks that the pass already charged, and the pass
-would end without a complete reading.
+would end without a complete reading. The next pass reconsiders the
+checkout's build state. Another refusal, such as the cap on one
+candidate's verification, would repeat in the same pass, so its checkout
+keeps its place too. A removal that began and failed may have changed what
+the pass counted, so it marks the pass. A cursor that Suds cannot read,
+such as a link or a FIFO in its place, fails the run before any removal.
 
 Each mode keeps its own pass. An observation continues its pass in
 `maintain-cursor-observe.json`. A run observes under `--observe`, under a

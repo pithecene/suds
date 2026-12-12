@@ -67,6 +67,12 @@ pub struct Removal {
     pub freed_bytes: u64,
     /// The reason that the run removed nothing at this path.
     pub refusal: Option<String>,
+    /// Whether the removal began to delete, so a refusal after it may follow a partial removal.
+    #[serde(skip)]
+    pub started: bool,
+    /// Whether the run's stop refused the removal before it began, so a later run may retry it.
+    #[serde(skip)]
+    pub stopped_by_run: bool,
 }
 
 /// What a run needs beside its plan: who approved it, how to observe the
@@ -202,6 +208,8 @@ pub fn apply_with_bounds(
                 removed: false,
                 freed_bytes: 0,
                 refusal: Some(reason),
+                started: false,
+                stopped_by_run: true,
             });
             continue;
         }
@@ -221,6 +229,8 @@ pub fn apply_with_bounds(
                 removed: true,
                 freed_bytes: candidate.allocated_bytes,
                 refusal: None,
+                started: false,
+                stopped_by_run: false,
             });
             continue;
         }
@@ -235,6 +245,8 @@ pub fn apply_with_bounds(
             // A removal needs one reason to refuse, and its last fact names it.
             every_reason: false,
         };
+        // Set immediately before the deletion, so a refusal states whether the tree may have changed.
+        let mut started = false;
         let outcome = match check(
             journal.directory(),
             candidate,
@@ -371,6 +383,7 @@ pub fn apply_with_bounds(
                     if crate::helper::is_globally_cancelled() {
                         return Err("stopped by a termination signal".to_owned());
                     }
+                    started = true;
                     remove(candidate, git, _coord).map(|()| checked.evidence)
                 })
             }
@@ -397,6 +410,9 @@ pub fn apply_with_bounds(
         if refusal.is_none() && candidate.subject == Subject::LinkedCheckout {
             gone.push(candidate.path.as_path());
         }
+        // A refusal before the deletion while the run stands stopped is the stop's, as every check of the stop refuses.
+        let stopped_by_run =
+            refusal.is_some() && !started && bounds.is_some_and(|b| b.tracker.is_stopped());
         removals.push(Removal {
             index,
             path: candidate.path.clone(),
@@ -407,6 +423,8 @@ pub fn apply_with_bounds(
                 0
             },
             refusal,
+            started,
+            stopped_by_run,
         });
     }
     removals.sort_by_key(|removal| removal.index);

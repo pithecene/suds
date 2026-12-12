@@ -811,8 +811,8 @@ struct RunFacts {
     post_scan_incomplete: bool,
     /// Whether the measurement after the reclamation completed, which supersedes the conditions of the scan slice.
     post_scan_complete: bool,
-    /// The evictions that waited because Suds could not read a pass that may have counted their cache.
-    unjudged_holds: usize,
+    /// The caches whose eviction waited because Suds could not read a pass that may have counted them, each once.
+    unjudged_stores: usize,
     /// The first phase whose work the budget's stop denied.
     stopped_in: Option<Phase>,
 }
@@ -866,9 +866,9 @@ fn conclude(
             count: unmeasured_pending,
         });
     }
-    if facts.unjudged_holds > 0 {
+    if facts.unjudged_stores > 0 {
         reasons.push(IncompleteReason::PendingStoresUnjudged {
-            count: facts.unjudged_holds,
+            count: facts.unjudged_stores,
         });
     }
     // A complete measurement after the reclamation reads every root again, so the slice's gaps and the cursor's
@@ -1055,25 +1055,22 @@ fn maintain_locked(
     // The evictions that an earlier slice measured run before the scan, which could otherwise spend the budget of
     // every run in a pass that no single run completes.
     let evictions_path = context.directories.maintain_evictions();
-    // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree.
-    let existing_cursor = state::read_maintain_cursor(&cursor_path)
+    // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree. It
+    // follows no link and waits for no writer. A pass that Suds cannot read may have counted what a removal changes,
+    // and a fresh pass would replace it, so such a cursor fails the run before any removal.
+    let existing_cursor = state::read_maintain_cursor_before_removal(&cursor_path)?
         .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
-    let (pending_stores, pending_unjudged) = if cursor_mode == MaintainCursorMode::Reclaim {
-        // The hold reads the pass through the reader that follows no link and waits for no writer, and a failure
-        // holds every eviction rather than read as no pass.
-        let judged = state::read_maintain_cursor_before_removal(&cursor_path).map(|cursor| {
-            cursor.filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode)
-        });
+    let (pending_stores, mut unjudged_stores) = if cursor_mode == MaintainCursorMode::Reclaim {
         run_pending_evictions(
             settings,
             context,
             &tracker,
             &evictions_path,
-            judged,
+            Ok(existing_cursor.clone()),
             &mut observation,
         )?
     } else {
-        (None, 0)
+        (None, Vec::new())
     };
     let stopped_before_scan = tracker.stop_cause().is_some();
     // A pending eviction changed the free space, so the reading after maintenance starts from a sample taken after it.
@@ -1171,7 +1168,7 @@ fn maintain_locked(
         earlier_slice_errors: prior_had_errors,
         earlier_slice_invalidated: prior_invalidated,
         post_scan_incomplete: false,
-        unjudged_holds: pending_unjudged,
+        unjudged_stores: 0,
         post_scan_complete: false,
         // A stop that the pending evictions met denied store work before the scan began.
         stopped_in: stopped_before_scan.then_some(Phase::Stores),
@@ -1439,6 +1436,7 @@ fn maintain_locked(
             &prior_store_measures,
             slice_measures.to_vec(),
         );
+        facts.unjudged_stores = unjudged_stores.len();
         conclude(
             &mut report,
             &facts,
@@ -1475,6 +1473,7 @@ fn maintain_locked(
             &prior_store_measures,
             slice_measures.to_vec(),
         );
+        facts.unjudged_stores = unjudged_stores.len();
         conclude(
             &mut report,
             &facts,
@@ -1548,22 +1547,26 @@ fn maintain_locked(
     // the next bounded run retries its reclamation instead of skipping it.
     let mut budget_deferred: HashSet<PathBuf> = HashSet::new();
     let mut reclaimed_paths: HashSet<PathBuf> = HashSet::new();
+    let mut partly_removed = false;
     for removal in &reclaim_report.removals {
         if removal.removed {
             if let Some(candidate) = plan.candidates.get(removal.index) {
                 reclaimed_paths.insert(candidate.path.as_path().to_path_buf());
             }
-        } else if removal
-            .refusal
-            .as_deref()
-            .is_some_and(|r| r.contains("budget"))
+        } else if removal.stopped_by_run
             && let Some(candidate) = plan.candidates.get(removal.index)
         {
             budget_deferred.insert(candidate.checkout.as_path().to_path_buf());
+        } else if removal.started {
+            // A deletion that began and failed may have changed the tree that the pass counted.
+            partly_removed = true;
         }
+        // Any other refusal, as the cap on one candidate's verification, removed nothing, and a retry in this pass
+        // would meet the same refusal, so the checkout keeps its place and the next pass reconsiders its build state.
     }
     let budget_deferred = retried_in_this_pass(budget_deferred, &shared_checkouts);
-    let invalidated_now = reclaimed_paths.iter().any(|p| shared_builds.contains(p));
+    let invalidated_now =
+        partly_removed || reclaimed_paths.iter().any(|p| shared_builds.contains(p));
     if !budget_deferred.is_empty() {
         completed_this_run.retain(|path| !budget_deferred.contains(path));
         remaining_pending.extend(budget_deferred);
@@ -1636,7 +1639,10 @@ fn maintain_locked(
                 }
                 Some(Hold::Counted(reason)) => reason,
                 Some(Hold::Unjudged(reason)) => {
-                    facts.unjudged_holds += 1;
+                    let identity = (entry.id.clone(), entry.path.clone());
+                    if !unjudged_stores.contains(&identity) {
+                        unjudged_stores.push(identity);
+                    }
                     reason
                 }
             };
@@ -1648,10 +1654,6 @@ fn maintain_locked(
         }
         if !held.is_empty() {
             record_pending_evictions(&evictions_path, &held, &budgets, initial_now)?;
-        }
-        // An eviction that this phase attempts ends any record of its cache, as each attempt ends its record.
-        if !attempted.is_empty() {
-            retire_pending_evictions(&evictions_path, &attempted)?;
         }
         let docker = &context.programs.docker;
         report.stores = Some(
@@ -1666,6 +1668,11 @@ fn maintain_locked(
             )
             .map_err(|err| err.to_string())?,
         );
+        // An eviction that this phase attempted ends any record of its cache, as each attempt ends its record. A run
+        // that fails before the attempt keeps the record for the next run.
+        if !attempted.is_empty() {
+            retire_pending_evictions(&evictions_path, &attempted)?;
+        }
         facts.end_phase(&tracker, Phase::Stores);
     }
 
@@ -1743,6 +1750,7 @@ fn maintain_locked(
     report.entries_visited = tracker.entries_visited();
     report.directories_deferred = tracker.directories_deferred();
     report.draining_workers = tracker.draining_workers();
+    facts.unjudged_stores = unjudged_stores.len();
     conclude(
         &mut report,
         &facts,
@@ -1768,10 +1776,10 @@ fn run_pending_evictions(
     path: &Path,
     pass: Result<Option<MaintainCursor>, String>,
     observation: &mut ObservationGuard,
-) -> Result<(Option<StoresReport>, usize), String> {
+) -> Result<(Option<StoresReport>, Vec<(String, Option<NativePath>)>), String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
-        return Ok((None, 0));
+        return Ok((None, Vec::new()));
     }
     let budgets = budgets_of(settings);
     let engine = Err("a pending eviction reads no container engine".to_owned());
@@ -1791,7 +1799,7 @@ fn run_pending_evictions(
             .filter(|cursor| !cursor.measurement_invalidated)
             .map(Pass::of)
     });
-    let mut unjudged = 0;
+    let mut unjudged: Vec<(String, Option<NativePath>)> = Vec::new();
     let mut waiting: Vec<PendingEviction> = Vec::new();
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
     // Go may have trimmed the cache, or the owner may have changed its budget, since.
@@ -1805,7 +1813,7 @@ fn run_pending_evictions(
             let reason = match hold {
                 Hold::Counted(reason) => reason,
                 Hold::Unjudged(reason) => {
-                    unjudged += 1;
+                    unjudged.push((entry.id.clone(), entry.path.clone()));
                     reason
                 }
             };
@@ -2095,7 +2103,7 @@ mod tests {
             earlier_slice_invalidated: false,
             post_scan_incomplete: false,
             post_scan_complete: true,
-            unjudged_holds: 0,
+            unjudged_stores: 0,
             stopped_in: None,
         }
     }

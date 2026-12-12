@@ -12,7 +12,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - **A pass that counted Go's build cache ends complete**: an eviction from the cache now waits while a pass in progress that counted the cache remains, the reclaiming run's own pass and an observation's pass alike, and keeps its record. The first run with the standing approval in which no such pass remains attempts it, and the report keeps the size that the pass measured beside the held eviction. Before this change, the eviction ran during the pass and left the pass's total stale. On a workspace whose every pass spans several runs, nearly every pass counted the cache above its budget, so no pass ended complete, and a held hard level never fell.
-- **A budget's stop leaves the pass complete**: a checkout that shares blocks with another unit, and whose removal the run's budget refused, keeps its place in the pass, and the next pass reclaims it. Before this change, the checkout returned to the pass's pending checkouts and marked the pass stale, so a pass in which the budget stopped such a removal ended without a complete reading.
+- **A budget's stop leaves the pass complete**: a checkout that shares blocks with another unit, and whose removal the run's budget refused, keeps its place in the pass, and the next pass reconsiders its build state. Before this change, the checkout returned to the pass's pending checkouts and marked the pass stale, so a pass in which the budget stopped such a removal ended without a complete reading.
 
 ## [0.1.16] - 2026-12-11
 

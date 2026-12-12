@@ -1941,62 +1941,101 @@ fn run_counted_pass(
     (report, cursor)
 }
 
-/// An unfinished pass still runs its pending eviction. The removal leaves the pass's total stale, so the pass carries
-/// the mark, and the run's reading counts none of the bytes of the earlier slices.
+/// An unfinished pass that counted the cache holds its pending eviction, since a removal would leave the pass's total
+/// stale and a stale pass never ends complete. The cache keeps every entry, the pass stays unmarked, and the record
+/// stays for a later run.
 #[test]
-fn an_unfinished_pass_runs_its_pending_eviction_and_marks_the_pass_stale() {
+fn an_unfinished_pass_that_counted_the_cache_holds_its_eviction() {
     let mut fixture = Fixture::new();
     let (stale, pending) = pending_cache(&mut fixture);
     let (report, after) = run_counted_pass(&mut fixture, &pending);
-    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(!report.pressure.complete);
-    assert!(
-        report.pressure.usage_bytes < 50 * GIB,
-        "{:?}",
-        report.pressure
-    );
-    assert!(after.measurement_invalidated);
+    assert_eq!(pending_outcome(&report).state, TrimState::Protected);
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(!after.measurement_invalidated);
+    let held = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions())
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, pending.id);
 }
 
-/// A removal that frees no bytes, as when the cache grows while Suds removes entries, still leaves the pass's total
-/// stale, so the pass carries the mark.
-#[test]
-fn a_removal_that_frees_no_bytes_still_marks_the_pass_stale() {
-    let mut fixture = Fixture::new();
-    let (stale, pending) = pending_cache(&mut fixture);
-    // An empty entry holds no blocks, so its removal frees nothing that a measure sees.
-    for path in &stale {
-        fs::write(path, "").unwrap();
+/// Runs slices until the run that clears the cursor at `cursor_path` ends the counted pass, and `after_end` slices more.
+/// It returns each run's state of the pending eviction, and the index of the run that ended the pass with whether its
+/// reading was complete.
+fn slices_through_the_pass_end(
+    fixture: &Fixture,
+    settings: &Settings,
+    cursor_path: &Path,
+    after_end: usize,
+) -> (Vec<Option<TrimState>>, Option<(usize, bool)>) {
+    let mut states = Vec::new();
+    let mut pass_end = None;
+    for run in 0..16 {
+        let report = run_one_slice(fixture, settings);
+        states.push(
+            report
+                .pending_stores
+                .as_ref()
+                .map(|pending| pending.stores[0].state),
+        );
+        if let Some((end, _)) = pass_end {
+            if run >= end + after_end {
+                break;
+            }
+            continue;
+        }
+        if suds_core::state::read_maintain_cursor(cursor_path).is_none() {
+            pass_end = Some((run, report.pressure.complete));
+            if after_end == 0 {
+                break;
+            }
+        }
     }
-    let (report, after) = run_counted_pass(&mut fixture, &pending);
-    assert_eq!(pending_outcome(&report).state, TrimState::FreedNothing);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(after.measurement_invalidated);
+    (states, pass_end)
 }
 
-/// An eviction that removes nothing leaves the pass whole. A pass that already counted a cache whose every entry a
-/// build used recently attempts the pending eviction. That same pass still finishes with a complete reading, so such
-/// attempts cannot hold every pass incomplete.
+/// A held eviction runs in the first run after its pass ends, before that run's slice starts the next pass. The pass
+/// that counted the cache therefore ends complete, and the removal leaves no pass stale.
 #[test]
-fn an_attempt_that_removes_nothing_lets_its_pass_finish_complete() {
+fn a_held_eviction_runs_once_its_pass_ends() {
+    let mut fixture = Fixture::new();
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
+    let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
+    let (states, pass_end) = slices_through_the_pass_end(&fixture, &settings, &cursor_path, 1);
+    let (end, complete) = pass_end.unwrap_or_else(|| panic!("the pass never ended: {states:?}"));
+    assert!(complete, "{states:?}");
+    assert!(
+        states[..=end]
+            .iter()
+            .all(|state| *state == Some(TrimState::Protected)),
+        "{states:?}"
+    );
+    assert_eq!(
+        states.get(end + 1),
+        Some(&Some(TrimState::Freed)),
+        "{states:?}"
+    );
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(
+        suds_core::state::read_maintain_cursor(&cursor_path)
+            .is_none_or(|cursor| !cursor.measurement_invalidated)
+    );
+}
+
+/// A pass that already counted a cache whose every entry a build used recently holds the pending eviction until it
+/// ends. It finishes with a complete reading, so a held eviction cannot hold every pass incomplete.
+#[test]
+fn a_pass_that_holds_its_eviction_finishes_complete() {
     let mut fixture = Fixture::new();
     let (stale, pending, settings) = recently_used_cache_over_budget(&mut fixture);
     let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
-    let mut attempts = Vec::new();
-    let mut pass_end = None;
-    for run in 0..16 {
-        let report = run_one_slice(&fixture, &settings);
-        if let Some(pending) = &report.pending_stores {
-            attempts.push((run, pending.stores[0].state));
-        }
-        // The run that clears the cursor ends the counted pass.
-        if suds_core::state::read_maintain_cursor(&cursor_path).is_none() {
-            pass_end = Some((run, report.pressure.complete));
-            break;
-        }
-    }
-    assert_eq!(attempts, [(0, TrimState::FreedNothing)]);
+    let (attempts, pass_end) = slices_through_the_pass_end(&fixture, &settings, &cursor_path, 0);
+    // Each run of the pass, its last included, holds the eviction.
+    assert!(
+        attempts
+            .iter()
+            .all(|state| *state == Some(TrimState::Protected)),
+        "{attempts:?}"
+    );
     assert_eq!(
         pass_end.map(|(_, complete)| complete),
         Some(true),
@@ -2005,15 +2044,16 @@ fn an_attempt_that_removes_nothing_lets_its_pass_finish_complete() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
-/// A stale mark that Suds cannot save refuses the eviction before its first removal, so the cache keeps every entry.
+/// A pass that counted the cache holds its eviction without a write: in a state directory that Suds cannot write, the
+/// cache keeps every entry and the record stays.
 #[test]
-fn a_stale_mark_that_cannot_be_saved_removes_nothing() {
+fn a_held_eviction_writes_nothing_in_the_state_directory() {
     let mut fixture = Fixture::new();
     let (stale, pending, settings) = cache_over_budget(&mut fixture);
     // A first run creates the journal and the locks, so only a new file in the state directory fails.
     run_one_slice(&fixture, &settings);
     counted_cache_pass(&fixture, &settings, &pending);
-    assert_eviction_refused_without_writes(&fixture, &settings, &stale, "maintain-cursor");
+    assert_eviction_held_without_writes(&fixture, &settings, &stale);
 }
 
 /// A pass that carries the stale mark already still needs a sync of its cursor's directory before the first removal, so
@@ -2092,15 +2132,10 @@ fn removal_refused(fixture: &Fixture, fragment: &str) -> bool {
         })
 }
 
-/// Runs one slice with the state directory open to reading alone, and checks that the eviction kept every entry
-/// of `stale` and failed for a reason that contains `fragment`. The superuser writes into every directory, so the
-/// check holds only for an ordinary user.
-fn assert_eviction_refused_without_writes(
-    fixture: &Fixture,
-    settings: &Settings,
-    stale: &[PathBuf],
-    fragment: &str,
-) {
+/// Runs one slice with the state directory open to reading alone, and checks that the eviction kept every entry of
+/// `stale` and that its record stays. The superuser writes into every directory, so the check holds only for an
+/// ordinary user.
+fn assert_eviction_held_without_writes(fixture: &Fixture, settings: &Settings, stale: &[PathBuf]) {
     use std::os::unix::fs::MetadataExt;
     let state = fixture.directories.state.clone();
     if fs::symlink_metadata(&state).unwrap().uid() == 0 {
@@ -2121,14 +2156,19 @@ fn assert_eviction_refused_without_writes(
     );
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(stale.iter().all(|path| path.exists()), "{result:?}");
-    let refused = read(&fixture.directories.journal())
-        .unwrap()
-        .into_iter()
-        .any(|record| {
-            matches!(record.event, Event::StoreTrimFailed { ref reason, .. }
-                if reason.contains(fragment))
-        });
-    assert!(refused, "{result:?}");
+    let held = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions())
+        .unwrap();
+    assert_eq!(held.len(), 1, "{result:?}");
+    // A rewrite of the record would fail in this directory, so a run that tried one would name the record.
+    assert!(
+        !format!("{result:?}").contains("maintain-evictions"),
+        "{result:?}"
+    );
+    // The run reached its reading after the held eviction, where the write of the pressure fails.
+    assert!(
+        format!("{result:?}").contains("pressure.json"),
+        "{result:?}"
+    );
 }
 
 /// Runs approved maintenance with `path` under `mode`, restores `restore`, and checks that the build state stayed and
@@ -2153,9 +2193,9 @@ fn assert_removal_refused_under_mode(
     assert!(removal_refused(fixture, fragment), "{result:?}");
 }
 
-/// Writes an observation's pass that counted the workspaces and no store, runs the pending eviction, and checks that
-/// it freed `stale` and marked the pass.
-fn assert_eviction_marks_a_workspace_observation(
+/// Writes an observation's pass that counted the workspaces and no store, runs maintenance over the pending eviction,
+/// and checks that the run held the eviction, so `stale` stands and the pass stays unmarked.
+fn assert_a_workspace_observation_holds_the_eviction(
     fixture: &Fixture,
     settings: &Settings,
     pending: &suds_core::state::PendingEviction,
@@ -2170,9 +2210,9 @@ fn assert_eviction_marks_a_workspace_observation(
     suds_core::state::write_maintain_cursor(&fixture.directories.maintain_cursor(Observe), &cursor)
         .unwrap();
     let report = run_over_pending(fixture, pending, true, 0).unwrap();
-    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(pass_of(fixture, Observe).unwrap().measurement_invalidated);
+    assert_eq!(pending_outcome(&report).state, TrimState::Protected);
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(!pass_of(fixture, Observe).unwrap().measurement_invalidated);
 }
 
 /// Runs approved maintenance on a thread, and fails the test where the run outlasts `limit` waiting on `waited`.
@@ -2181,7 +2221,16 @@ fn maintain_on_a_thread(
     limit: Duration,
     waited: &str,
 ) -> Result<suds_core::maintain::MaintenanceReport, String> {
-    let settings = fixture.settings(true);
+    maintain_settings_on_a_thread(fixture, fixture.settings(true), limit, waited)
+}
+
+/// Runs maintenance with `settings` as [`maintain_on_a_thread`] does.
+fn maintain_settings_on_a_thread(
+    fixture: &Fixture,
+    settings: suds_core::state::Settings,
+    limit: Duration,
+    waited: &str,
+) -> Result<suds_core::maintain::MaintenanceReport, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let directories = fixture.directories.clone();
     let environment = fixture.environment.clone();
@@ -2309,11 +2358,10 @@ fn alternating_modes_keep_each_others_progress_and_both_finish() {
     );
 }
 
-/// An observation counted a Go build cache, and a reclaiming run then evicts it. The eviction marks the observation's
-/// pass before its first removal, so the observation's resumed pass ends without a complete reading. Its next pass
-/// measures the cache again and completes.
+/// An observation counted a Go build cache, so a reclaiming run holds the cache's eviction until the observation's
+/// pass ends. The observation's pass stays unmarked and its resumed pass ends complete.
 #[test]
-fn an_eviction_marks_an_observation_that_counted_the_cache() {
+fn an_observation_that_counted_the_cache_holds_the_eviction() {
     use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
     let (stale, pending, settings) = cache_over_budget(&mut fixture);
@@ -2330,15 +2378,11 @@ fn an_eviction_marks_an_observation_that_counted_the_cache() {
     )
     .unwrap();
     let report = run_one_slice(&fixture, &settings);
-    assert_eq!(pending_outcome(&report).state, TrimState::Freed);
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
-    // The marked pass never reads complete, and the next pass reads complete.
-    let marked = observe_to_the_pass_end(&fixture, &settings);
-    assert!(marked.iter().all(|complete| !complete), "{marked:?}");
-    observe_one_slice(&fixture, &settings);
-    let next = observe_to_the_pass_end(&fixture, &settings);
-    assert_eq!(next.last(), Some(&true), "{next:?}");
+    assert_eq!(pending_outcome(&report).state, TrimState::Protected);
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    let resumed = observe_to_the_pass_end(&fixture, &settings);
+    assert_eq!(resumed.last(), Some(&true), "{resumed:?}");
 }
 
 /// An observation counted a checkout, and a reclaiming run then removes the checkout's build state. The removal marks
@@ -2374,9 +2418,10 @@ fn a_reclamation_marks_an_observation_only_where_it_counted_the_checkout() {
     assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
 }
 
-/// A mark on the observation's pass that Suds cannot save refuses the eviction, so the cache keeps every entry.
+/// An observation's pass that counted the cache holds its eviction without a write, in a state directory that Suds
+/// cannot write.
 #[test]
-fn an_observation_mark_that_cannot_be_saved_removes_nothing() {
+fn an_observation_holds_the_eviction_without_a_write() {
     let mut fixture = Fixture::new();
     let (stale, pending, settings) = cache_over_budget(&mut fixture);
     // A first run creates the journal and the locks, so only a new file in the state directory fails.
@@ -2393,7 +2438,7 @@ fn an_observation_mark_that_cannot_be_saved_removes_nothing() {
         std::slice::from_ref(&pending),
     )
     .unwrap();
-    assert_eviction_refused_without_writes(&fixture, &settings, &stale, "maintain-cursor-observe");
+    assert_eviction_held_without_writes(&fixture, &settings, &stale);
 }
 
 /// An observation's pass that carries the mark already still needs a sync of its directory before a removal of build
@@ -2447,10 +2492,10 @@ fn an_interrupted_removal_leaves_its_mark_and_the_next_pass_completes() {
     assert!(observe_one_slice(&fixture, &settings).pressure.complete);
 }
 
-/// A run that completes its pass alone reaches its stores phase, and its eviction there marks the observation's pass
-/// that counted the cache before the first removal.
+/// A run that completes its pass alone reaches its stores phase, and there it holds the eviction of a cache that the
+/// observation's pass counted. The cache keeps every entry, the pass stays unmarked, and a record names the cache.
 #[test]
-fn the_stores_phase_marks_an_observation_that_counted_the_cache() {
+fn the_stores_phase_holds_an_eviction_that_an_observation_counted() {
     use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
@@ -2476,9 +2521,13 @@ fn the_stores_phase_marks_an_observation_that_counted_the_cache() {
         .iter()
         .find(|outcome| outcome.store == "go.build-cache")
         .unwrap();
-    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    assert_eq!(outcome.state, TrimState::Protected, "{outcome:?}");
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    let held = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions())
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, "go.build-cache");
 }
 
 /// An observation's pass that Suds cannot read could resume once it can, so a reclaiming run removes nothing that the
@@ -2540,15 +2589,15 @@ fn a_removal_waits_until_the_state_directory_syncs() {
 
 /// A Go build cache beneath the workspace's root and outside every checkout counts in the workspace's own bytes. An
 /// observation that counted the workspaces therefore counted the cache, before any slice completed the store, and the
-/// eviction marks its pass.
+/// run holds the eviction.
 #[test]
-fn an_eviction_marks_an_observation_that_counted_the_cache_in_its_workspace() {
+fn an_observation_that_counted_the_cache_in_its_workspace_holds_the_eviction() {
     let mut fixture = Fixture::new();
     let workspace = fixture.repo.parent().unwrap().to_path_buf();
     let (stale, pending) = pending_cache_in(&mut fixture, &workspace);
     let mut settings = fixture.settings(true);
     settings.budgets.insert("go.build-cache".to_owned(), 0);
-    assert_eviction_marks_a_workspace_observation(&fixture, &settings, &pending, &stale);
+    assert_a_workspace_observation_holds_the_eviction(&fixture, &settings, &pending, &stale);
 }
 
 /// Runs approved maintenance over the fixture with `place` standing in for the observation's cursor, and returns the
@@ -2611,9 +2660,9 @@ fn a_fifo_in_place_of_the_observation_keeps_the_build_state() {
 }
 
 /// A Go build cache that `GOCACHE` names through a linked parent is still the cache beneath the workspace, so an
-/// observation that counted the workspaces counted it, and its eviction marks the pass.
+/// observation that counted the workspaces counted it, and the run holds its eviction.
 #[test]
-fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
+fn an_observation_that_counted_the_cache_through_a_link_holds_the_eviction() {
     let mut fixture = Fixture::new();
     let workspace = fixture.repo.parent().unwrap().to_path_buf();
     let (stale, mut pending) = pending_cache_in(&mut fixture, &workspace);
@@ -2628,5 +2677,157 @@ fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
     pending.path = suds_core::organize::native::NativePath::new(through_alias);
     let mut settings = fixture.settings(true);
     settings.budgets.insert("go.build-cache".to_owned(), 0);
-    assert_eviction_marks_a_workspace_observation(&fixture, &settings, &pending, &stale);
+    assert_a_workspace_observation_holds_the_eviction(&fixture, &settings, &pending, &stale);
+}
+
+/// A held eviction states no size of its own, so the report keeps the measure that the pass took of the cache, with
+/// its deficit, beside the held outcome.
+#[test]
+fn a_held_eviction_keeps_the_pass_measure_in_the_report() {
+    let mut fixture = Fixture::new();
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
+    let measure = suds_core::state::StoreMeasure {
+        id: "go.build-cache".to_owned(),
+        path: pending.path.clone(),
+        allocated_bytes: Some(40 * GIB),
+        unmeasured_reason: None,
+        budget_bytes: Some(0),
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let cursor = cursor_of_stores(
+        settings.roots.clone(),
+        vec!["go.build-cache".to_owned()],
+        50 * GIB,
+        vec![measure],
+    );
+    suds_core::state::write_maintain_cursor(
+        &fixture
+            .directories
+            .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
+        &cursor,
+    )
+    .unwrap();
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        std::slice::from_ref(&pending),
+    )
+    .unwrap();
+    let report = run_one_slice(&fixture, &settings);
+    assert_eq!(pending_outcome(&report).state, TrimState::Protected);
+    assert!(stale.iter().all(|path| path.exists()));
+    let measured = report
+        .unscheduled_stores
+        .iter()
+        .find(|store| store.store == "go.build-cache")
+        .unwrap_or_else(|| panic!("{:?}", report.unscheduled_stores));
+    assert_eq!(measured.measured_bytes, Some(40 * GIB));
+    assert_eq!(measured.deficit_bytes, Some(40 * GIB));
+}
+
+/// A cache whose eviction waits because Suds cannot read the observation's pass leaves the run incomplete, and a run
+/// that holds it in both of its store phases counts it once.
+#[test]
+fn an_unjudged_cache_counts_once_across_both_store_phases() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    // Two records of the one cache count once within the pending phase as across the phases.
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        &[pending.clone(), pending],
+    )
+    .unwrap();
+    let observation = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Observe);
+    fs::create_dir_all(observation.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&observation).status().unwrap();
+    assert!(made.success());
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    // Both store phases met the cache and held it, so the count of one proves that the run counts each cache once.
+    let held_in = |run: Option<&suds_core::stores::StoresReport>| {
+        run.is_some_and(|run| {
+            run.stores.iter().any(|outcome| {
+                outcome.store == "go.build-cache" && outcome.state == TrimState::Protected
+            })
+        })
+    };
+    assert!(
+        held_in(report.pending_stores.as_ref()),
+        "{:?}",
+        report.pending_stores
+    );
+    assert!(held_in(report.stores.as_ref()), "{:?}", report.stores);
+    let pending_states: Vec<_> = report
+        .pending_stores
+        .as_ref()
+        .map(|run| run.stores.iter().map(|outcome| outcome.state).collect())
+        .unwrap_or_default();
+    assert_eq!(pending_states, [TrimState::Protected, TrimState::Protected]);
+    assert!(stale.iter().all(|path| path.exists()));
+    let unjudged: Vec<_> = report
+        .incomplete
+        .iter()
+        .filter(|reason| {
+            matches!(
+                reason,
+                suds_core::maintain::IncompleteReason::PendingStoresUnjudged { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        unjudged,
+        [&suds_core::maintain::IncompleteReason::PendingStoresUnjudged { count: 1 }],
+        "{:?}",
+        report.incomplete
+    );
+}
+
+/// A pass over other roots that counted the cache holds its eviction too, since the pass stays on disk until a new
+/// pass replaces it, and a return to its roots would resume its total.
+#[test]
+fn a_pass_over_other_roots_holds_the_eviction() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    unfinished_pass_workspace(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    counted_cache_pass(&fixture, &settings, &pending);
+    let other = fs::canonicalize(fixture._dir.path())
+        .unwrap()
+        .join("other-root");
+    fs::create_dir_all(&other).unwrap();
+    settings.roots.push(other);
+    let report = run_one_slice(&fixture, &settings);
+    assert_eq!(pending_outcome(&report).state, TrimState::Protected);
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A run whose own cursor Suds cannot read without waiting, such as a FIFO in its place, fails before any removal. It
+/// waits for no writer, and it leaves the cache and its record unchanged.
+#[test]
+fn an_unreadable_reclaim_cursor_fails_the_run_before_any_removal() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let evictions = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&evictions, std::slice::from_ref(&pending)).unwrap();
+    let cursor = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim);
+    fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&cursor).status().unwrap();
+    assert!(made.success());
+    // A reader that waited for a writer would never return, so the run happens on a thread with a bound on the wait.
+    let result =
+        maintain_settings_on_a_thread(&fixture, settings, Duration::from_secs(60), "the cursor");
+    let error = result.expect_err("the run read an unreadable cursor as no pass");
+    assert!(error.contains("maintain-cursor-reclaim"), "{error}");
+    assert!(stale.iter().all(|path| path.exists()));
+    assert_eq!(
+        suds_core::state::read_pending_evictions(&evictions).unwrap(),
+        [pending]
+    );
 }

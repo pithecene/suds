@@ -2501,7 +2501,8 @@ fn a_termination_signal_during_the_lock_wait_alone() {
 }
 
 /// Applies a plan that removes a released checkout, with `cancel` run before the wait for the registry's lock, and
-/// checks that the cancellation refused the removal as the run's stop. It returns the run's tracker.
+/// checks that the cancellation refused the removal as the run's stop. The signal's test reads the tracker it returns
+/// to show that the stop came without the run's own flag.
 fn lock_wait_cancelled_by(
     cancel: &mut dyn FnMut(&suds_core::budget::BudgetTracker),
 ) -> std::sync::Arc<suds_core::budget::BudgetTracker> {

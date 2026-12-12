@@ -336,11 +336,13 @@ pub(crate) fn journal_directory(option: &JournalOption) -> Result<PathBuf, Strin
 }
 
 /// Appends `event`, a plan that a person may apply by its identifier, to
-/// the journal that `option` names.
-pub(crate) fn record_plan(option: &JournalOption, event: Event) -> Result<(), String> {
+/// the journal that `option` names, and returns the directory of the
+/// journal that accepted the event.
+pub(crate) fn record_plan(option: &JournalOption, event: Event) -> Result<PathBuf, String> {
     let directory = journal_directory(option)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
-    journal.append(event).map_err(|err| err.to_string())
+    journal.append(event).map_err(|err| err.to_string())?;
+    Ok(journal.directory().to_path_buf())
 }
 
 /// The working directory when any path is relative, and an empty path, to

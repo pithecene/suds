@@ -184,11 +184,18 @@ fn write_pressure(out: &mut impl Write, reading: &Pressure) -> io::Result<()> {
     )
 }
 
-/// The used share and free bytes of the filesystem that the reading sampled, or none for a reading without them.
+/// The used share and free bytes of the filesystem that the reading sampled, or none for a reading without them. A
+/// reading that an older release wrote may hold the free bytes alone, which still state the free space.
 fn filesystem_figures(reading: &Pressure) -> Option<String> {
-    let capacity = reading.filesystem_capacity_bytes?;
     let available = reading.filesystem_available_bytes?;
-    let used_percent = capacity.saturating_sub(available) * 100 / capacity.max(1);
+    let Some(capacity) = reading.filesystem_capacity_bytes else {
+        return Some(format!(
+            "the filesystem has {} free, with ",
+            format_bytes(available)
+        ));
+    };
+    let used = u128::from(capacity.saturating_sub(available));
+    let used_percent = used * 100 / u128::from(capacity.max(1));
     Some(format!(
         "the filesystem is {used_percent}% full ({} free of {}), with ",
         format_bytes(available),
@@ -582,6 +589,29 @@ mod tests {
         assert_eq!(
             printed(&partial),
             "hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB), with development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, from an incomplete reading that only estimates the usage, and no filesystem limit enforces the ceiling\n"
+        );
+    }
+
+    /// An incomplete reading that an older release wrote keeps its free bytes, and a capacity near the largest value
+    /// still yields its share.
+    #[test]
+    fn an_incomplete_reading_keeps_any_figure_of_the_filesystem() {
+        let older = Pressure {
+            complete: false,
+            ..reading(Level::Soft, None, Some(19 * GIB))
+        };
+        assert!(
+            printed(&older)
+                .starts_with("soft: the filesystem has 19.0 GiB free, with development storage")
+        );
+        let large = Pressure {
+            complete: false,
+            ..reading(Level::Hard, Some(u64::MAX), Some(u64::MAX / 100))
+        };
+        assert!(
+            printed(&large).starts_with("hard: the filesystem is 99% full"),
+            "{}",
+            printed(&large)
         );
     }
 

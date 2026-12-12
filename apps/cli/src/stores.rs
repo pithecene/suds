@@ -77,15 +77,15 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     let mut saved = None;
     if args.save {
         stores::seal(&mut plan)?;
-        record_plan(&args.journal, Event::StoresPlanned { plan: plan.clone() })?;
-        // The command names the journal that the save resolved, so it selects the plan from any directory.
-        saved = Some(match args.journal.directory {
-            Some(_) => Some(journal_directory(&args.journal)?),
-            None => None,
-        });
+        // The command names the journal that accepted the plan, so it selects the plan from any directory and under
+        // any environment.
+        saved = Some(record_plan(
+            &args.journal,
+            Event::StoresPlanned { plan: plan.clone() },
+        )?);
     }
     planned(emit(args.format, &plan, |out, plan| {
-        write_plan(out, plan, saved.as_ref().map(Option::as_deref))
+        write_plan(out, plan, saved.as_deref())
     }))
 }
 
@@ -189,7 +189,7 @@ fn plan_row(entry: &Entry) -> Vec<String> {
 fn write_plan(
     out: &mut impl Write,
     plan: &StoresPlan,
-    saved: Option<Option<&std::path::Path>>,
+    saved: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let header = ["STORE", "MEASURED", "BUDGET", "DECISION", "DETAIL"].map(str::to_owned);
     let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
@@ -214,27 +214,24 @@ fn write_plan(
     let Some(journal) = saved else {
         return writeln!(out, "Save the plan with --save to apply it.");
     };
-    // The plan stands in the journal that the save named, so the command names that journal too.
-    match journal {
-        None => writeln!(out, "Apply the plan with: suds stores --apply {}", plan.id),
-        Some(dir) => writeln!(
-            out,
-            "Apply the plan with: suds stores --apply {} --journal {}",
-            plan.id,
-            shell_word(dir.as_os_str())
-        ),
-    }
+    let (word, portable) = shell_word(journal.as_os_str());
+    let shell = if portable { "" } else { " in bash or zsh" };
+    writeln!(
+        out,
+        "Apply the plan{shell} with: suds stores --apply {} --journal {word}",
+        plan.id
+    )
 }
 
-/// `word` as one word of a POSIX shell that reads back as its exact bytes. A word of printable text stands in single
-/// quotes. Any other word takes dollar-single-quotes, with each byte outside printable ASCII as three octal digits, so
-/// no control byte reaches the terminal.
-fn shell_word(word: &std::ffi::OsStr) -> String {
+/// `word` as one word of a shell that reads back as its exact bytes, and whether every POSIX shell reads it. A word of
+/// printable text stands in single quotes. Any other word takes dollar-single-quotes, which bash and zsh read but dash
+/// does not, with each byte outside printable ASCII as three octal digits, so no control byte reaches the terminal.
+fn shell_word(word: &std::ffi::OsStr) -> (String, bool) {
     use std::os::unix::ffi::OsStrExt;
     if let Some(text) = word.to_str()
         && !text.chars().any(char::is_control)
     {
-        return format!("'{}'", text.replace('\'', "'\\''"));
+        return (format!("'{}'", text.replace('\'', "'\\''")), true);
     }
     let mut quoted = String::from("$'");
     for byte in word.as_bytes() {
@@ -248,7 +245,7 @@ fn shell_word(word: &std::ffi::OsStr) -> String {
         }
     }
     quoted.push('\'');
-    quoted
+    (quoted, false)
 }
 
 fn write_report(out: &mut impl Write, report: &StoresReport) -> io::Result<()> {
@@ -345,6 +342,7 @@ mod tests {
 
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
 
     use super::{shell_word, write_store_outcomes};
     use crate::table::format_bytes;
@@ -369,15 +367,26 @@ mod tests {
     /// octal, so the terminal shows no control byte, and the shell reads back the word's exact bytes.
     #[test]
     fn a_shell_word_keeps_its_bytes_and_shows_no_control() {
-        assert_eq!(shell_word(OsStr::new("/a journal's")), "'/a journal'\\''s'");
-        assert_eq!(
-            shell_word(OsStr::new("/a\r\x1b[2Jb")),
-            "$'/a\\015\\033[2Jb'"
-        );
-        assert_eq!(
-            shell_word(OsStr::from_bytes(b"/\xff'\\")),
-            "$'/\\377\\'\\\\'"
-        );
+        let words: [&[u8]; 4] = [b"/a journal's", b"/a\r\x1b[2Jb", b"/\xff'\\", b"/0\x017"];
+        for word in words {
+            let (quoted, portable) = shell_word(OsStr::from_bytes(word));
+            assert!(
+                quoted.bytes().all(|byte| (b' '..=b'~').contains(&byte)),
+                "{quoted}"
+            );
+            assert_eq!(
+                portable,
+                std::str::from_utf8(word).is_ok_and(|text| !text.chars().any(char::is_control))
+            );
+            // The shell that the hint names reads the word back as the path's exact bytes.
+            let shell = if portable { "/bin/sh" } else { "bash" };
+            let read = Command::new(shell)
+                .arg("-c")
+                .arg(format!("printf %s {quoted}"))
+                .output()
+                .unwrap();
+            assert_eq!(read.stdout, word, "{quoted}");
+        }
     }
 
     /// A trim that failed may have changed its store, so its row shows no size, while a trim that stopped before it

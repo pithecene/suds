@@ -1880,11 +1880,16 @@ fn record_pending_evictions(
     now: i64,
 ) -> Result<(), String> {
     // A directory without its program's marker proves no store, and a machine has no trim, so only a shared store that
-    // the scan recognized enters.
+    // the scan recognized enters. A store that no run can reduce, as Cargo's registry, keeps its size in the slice's
+    // report, with its time, rather than in a record that only repeats it.
     let caches: Vec<&Store> = measured
         .iter()
         .copied()
-        .filter(|store| store.status == StoreStatus::Present && store.class != StoreClass::Machine)
+        .filter(|store| {
+            store.status == StoreStatus::Present
+                && store.class != StoreClass::Machine
+                && stores::reduces(&store.id)
+        })
         .collect();
     if caches.is_empty() {
         return Ok(());

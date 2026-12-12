@@ -741,6 +741,40 @@ pub fn builder_budget_option(docker: &Path) -> &'static str {
     }
 }
 
+/// Whether a run can bring the store `id` within a budget: Suds evicts Go's build cache itself, and another store needs a
+/// trim of its own program. A store without either only reports its size, so no later run acts on a record of it.
+pub fn reduces(id: &str) -> bool {
+    if id == GO_BUILD_CACHE {
+        return true;
+    }
+    // The question names a placeholder for every program and path, since it asks only which stores have a trim.
+    let unnamed = PathBuf::new();
+    let programs = Programs {
+        go: unnamed.clone(),
+        pnpm: unnamed.clone(),
+        ccache: unnamed.clone(),
+        mise: unnamed.clone(),
+        docker: unnamed.clone(),
+        conan: unnamed.clone(),
+        uv: unnamed.clone(),
+        pip: unnamed.clone(),
+        npm: unnamed.clone(),
+        node: unnamed,
+        search: None,
+    };
+    let budgets = Budgets::default();
+    let engine = Err(String::new());
+    let inputs = Inputs {
+        budgets: &budgets,
+        programs: &programs,
+        engine: &engine,
+        builder_budget_option: "",
+        idle_seconds: 0,
+        now: 0,
+    };
+    trim_of(id, Some(Path::new("/placeholder/store")), 0, &inputs).is_some()
+}
+
 /// The trim that a store's own program offers, or none.
 fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> Option<Trim> {
     let programs = inputs.programs;
@@ -2849,6 +2883,29 @@ mod tests {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    /// A run reduces Go's build cache itself and each store that its program trims, and no store that only reports
+    /// its size.
+    #[test]
+    fn a_run_reduces_only_a_store_that_it_can_trim() {
+        for id in [
+            "go.build-cache",
+            "go.module-cache",
+            "ccache.cache",
+            "npm.cache",
+            "pnpm.store",
+        ] {
+            assert!(reduces(id), "{id}");
+        }
+        for id in [
+            "cargo.registry",
+            "sccache.cache",
+            "vcpkg.binary-cache",
+            "bazel.output-bases",
+        ] {
+            assert!(!reduces(id), "{id}");
+        }
+    }
 
     /// A Node that disappears after the run's last check leaves the command without a program, and no other Node
     /// that the search path holds stands in.

@@ -284,9 +284,10 @@ steps that succeeded, the bytes that it freed, and its outcome. A reclaim
 and a store trim also state whose approval admitted them: a person's, or
 the standing approval of `suds maintain`.
 
-The journal marks a run without a step as refused. Such a run refused
-nothing, so the history labels it as idle work, apart from a refusal. A run
-without a completion record shows as unfinished.
+The journal marks a run without a step as complete, and earlier releases
+marked one as refused. Such a run did nothing, so the history labels it as
+idle work under either status, apart from a refusal. A run without a
+completion record shows as unfinished.
 
 A selected run lists each of its steps in a pane. A step's row shows the
 end of its path, because the end tells two directories of one project

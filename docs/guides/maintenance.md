@@ -141,7 +141,10 @@ store's layout again and refuses the trim where a checkout that a client
 holds contains the store or lies inside it, or where a process of the user
 holds an entry beneath the store: its working directory, its program, an
 open file, or a mapped file. A process that Suds cannot read refuses the
-trim too. The lock holds until the program ends.
+trim too. The lock holds until the program ends. The gate also marks the
+published pressure reading incomplete, so a run that stops after a trim
+and before its next reading leaves no total that reads as current; the
+level stands until a complete reading.
 
 A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its

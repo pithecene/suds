@@ -1913,6 +1913,7 @@ fn trim_gate(
             ));
         }
     }
+    invalidate_pressure(&context.directories.pressure())?;
     Ok(())
 }
 
@@ -2001,6 +2002,25 @@ fn record_pending_evictions(
     });
     pending.extend(over);
     state::write_pending_evictions(path, &pending)
+}
+
+/// Marks the published reading at `path` incomplete before a removal changes what it measured, so a run that removes
+/// and then stops before its next reading leaves no total that reads as current. The level stands, since a removal
+/// lowers the usage and a fall needs a complete reading.
+fn invalidate_pressure(path: &Path) -> Result<(), String> {
+    let Some(reading) = read_pressure(path) else {
+        return Ok(());
+    };
+    if !reading.complete {
+        return Ok(());
+    }
+    write_pressure(
+        path,
+        &Pressure {
+            complete: false,
+            ..reading
+        },
+    )
 }
 
 /// The last reading that a maintenance run recorded, or none.

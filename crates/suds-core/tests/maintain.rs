@@ -2944,3 +2944,38 @@ fn a_store_that_a_process_holds_starts_no_trim() {
     assert!(!log.exists());
     assert!(store.join("stale-a").exists());
 }
+
+/// A trim marks the published pressure reading incomplete before its program removes anything, so a run that stops
+/// before its next reading leaves no pre-trim total that reads as current.
+#[test]
+fn a_trim_marks_the_published_reading_incomplete_before_its_program_starts() {
+    let mut fixture = Fixture::new();
+    let (store, _) = stale_ccache(&mut fixture);
+    let pressure_path = fixture.directories.pressure();
+    let published = suds_core::pressure::Pressure {
+        schema: suds_core::pressure::PRESSURE_SCHEMA.to_owned(),
+        observed_at: "2096-10-02T07:06:40Z".to_owned(),
+        level: suds_core::pressure::Level::Normal,
+        lower_since: None,
+        usage_bytes: 1,
+        ceiling_bytes: 1 << 40,
+        enforced: false,
+        filesystem_available_bytes: None,
+        filesystem_capacity_bytes: None,
+        complete: true,
+    };
+    fs::write(&pressure_path, serde_json::to_vec(&published).unwrap()).unwrap();
+    // The program records the reading that it finds as it starts.
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let seen = root.join("seen.json");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\n/bin/cp \"{}\" \"{}\"\n/bin/rm -f \"$CCACHE_DIR\"/stale-*\n",
+        pressure_path.display(),
+        seen.display()
+    );
+    support::program(&fixture.programs.ccache, &script, "755");
+    run_over_pending_ccache(&fixture, &pending_ccache(&store));
+    let seen: suds_core::pressure::Pressure =
+        serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+    assert!(!seen.complete, "{seen:?}");
+}

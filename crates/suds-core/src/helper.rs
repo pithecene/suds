@@ -620,6 +620,39 @@ fn terminate_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// How long a worker waits for its output readers once the program's group has ended.
+const READER_SETTLE: Duration = Duration::from_millis(500);
+
+/// Why a drain of a reader's channel ended without the reader's result.
+enum Drain {
+    Deadline,
+    Cancelled,
+    Disconnected,
+}
+
+/// The result that a reader sends on `receiver`, awaited until `until` and in short slices, so a cancellation ends
+/// the wait.
+fn receive_until<T>(
+    receiver: &mpsc::Receiver<T>,
+    until: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<T, Drain> {
+    loop {
+        if cancelled() {
+            return Err(Drain::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= until {
+            return Err(Drain::Deadline);
+        }
+        match receiver.recv_timeout((until - now).min(Duration::from_millis(20))) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Drain::Disconnected),
+        }
+    }
+}
+
 fn read_bounded(mut stream: impl Read, limit: usize) -> Result<Vec<u8>, io::Error> {
     let mut out = Vec::new();
     let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
@@ -709,13 +742,19 @@ fn run_worker(
             .ok()
     });
 
+    // A descendant that left the group can keep a pipe open after the group's end, and its reader then sees no end of
+    // the stream. The worker waits for each reader a bounded moment and leaves the rest to end with their pipes, since a
+    // reader holds no lock and mutates nothing.
     let join_readers = |out_handle: Option<std::thread::JoinHandle<()>>,
                         err_handle: Option<std::thread::JoinHandle<()>>| {
-        if let Some(handle) = out_handle {
-            let _ = handle.join();
-        }
-        if let Some(handle) = err_handle {
-            let _ = handle.join();
+        let settle_by = Instant::now() + READER_SETTLE;
+        for handle in [out_handle, err_handle].into_iter().flatten() {
+            while !handle.is_finished() && Instant::now() < settle_by {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     };
 
@@ -756,16 +795,29 @@ fn run_worker(
         }
     };
 
-    let drain_budget = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(50));
-    let stdout = match out_rx.recv_timeout(drain_budget) {
+    // The drain ends at the deadline, at least a moment after the exit, and it stops at a cancellation too, since a
+    // descendant that keeps a pipe open would otherwise hold it until the deadline.
+    let drain_until = deadline.max(Instant::now() + Duration::from_millis(50));
+    let cancelled = || {
+        slot_cancel.load(Ordering::Acquire)
+            || shared_cancel.load(Ordering::Acquire)
+            || is_globally_cancelled()
+    };
+    let stdout = match receive_until(&out_rx, drain_until, &cancelled) {
+        Err(Drain::Cancelled) => {
+            note_operation_cancel(slot_cancel, shared_cancel, notes);
+            terminate_group(&mut child);
+            join_readers(out_handle, err_handle);
+            return Err(HelperError::Cancelled {
+                operation: spec.operation,
+            });
+        }
         Ok(res) => res.map_err(|err| HelperError::SpawnFailed {
             operation: spec.operation.clone(),
             program: spec.program.clone(),
             reason: err.to_string(),
         })?,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+        Err(Drain::Deadline) => {
             notes.deadline_reached(deadline);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
@@ -776,7 +828,7 @@ fn run_worker(
             });
         }
         // A reader that exits without a result failed, and its time had not run out.
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(Drain::Disconnected) => {
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::SpawnFailed {
@@ -786,13 +838,21 @@ fn run_worker(
             });
         }
     };
-    let stderr = match err_rx.recv_timeout(drain_budget) {
+    let stderr = match receive_until(&err_rx, drain_until, &cancelled) {
+        Err(Drain::Cancelled) => {
+            note_operation_cancel(slot_cancel, shared_cancel, notes);
+            terminate_group(&mut child);
+            join_readers(out_handle, err_handle);
+            return Err(HelperError::Cancelled {
+                operation: spec.operation,
+            });
+        }
         Ok(res) => res.map_err(|err| HelperError::SpawnFailed {
             operation: spec.operation.clone(),
             program: spec.program.clone(),
             reason: err.to_string(),
         })?,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+        Err(Drain::Deadline) => {
             notes.deadline_reached(deadline);
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
@@ -803,7 +863,7 @@ fn run_worker(
             });
         }
         // A reader that exits without a result failed, and its time had not run out.
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(Drain::Disconnected) => {
             terminate_group(&mut child);
             join_readers(out_handle, err_handle);
             return Err(HelperError::SpawnFailed {
@@ -907,5 +967,35 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!((tracker.launches(), tracker.refused_launches()), (1, 1));
+    }
+
+    /// A program whose descendant leaves its group and keeps the output pipe open ends at the run's deadline: the
+    /// worker leaves the reader that waits on that pipe, and the run holding a lock does not wait past its budget.
+    #[test]
+    fn a_descendant_that_keeps_the_pipe_open_holds_no_run_past_its_deadline() {
+        let runner = HelperRunner::new(HelperPolicy {
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            ..HelperPolicy::default()
+        });
+        let spec = HelperSpec {
+            operation: "escaped descendant".to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "/usr/bin/perl -e 'use POSIX qw(setsid); setsid(); sleep 10' &".into(),
+            ],
+            current_dir: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+        };
+        let started = Instant::now();
+        let result = runner.run_holding(spec, ());
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(HelperError::TimedOut { .. })),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 }

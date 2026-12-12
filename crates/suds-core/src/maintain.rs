@@ -2107,7 +2107,7 @@ pub fn store_gate(
     );
     if let Some((point, root)) = crate::mounts::mount_beneath(&roots, tracker)? {
         return Err(format!(
-            "{} is a mount point at or beneath {}, so Suds cannot exclude an overlap of the store and a held checkout",
+            "the mount table lists {} at or beneath {}, so Suds cannot exclude an overlap of the store and a held checkout",
             point.display(),
             root.display()
         ));

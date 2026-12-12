@@ -77,15 +77,14 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     let mut saved = None;
     if args.save {
         stores::seal(&mut plan)?;
-        // The command names the journal that accepted the plan, so it selects the plan from any directory and under
-        // any environment.
-        saved = Some(record_plan(
-            &args.journal,
-            Event::StoresPlanned { plan: plan.clone() },
-        )?);
+        // A named journal stands apart from the state directory, so the command names the directory that accepted the
+        // plan. The default journal lies in the state directory, so the command names none: an apply under another
+        // state directory then finds no plan, rather than one whose registry and pressure lie elsewhere.
+        let accepted = record_plan(&args.journal, Event::StoresPlanned { plan: plan.clone() })?;
+        saved = Some(args.journal.directory.as_ref().map(|_| accepted));
     }
     planned(emit(args.format, &plan, |out, plan| {
-        write_plan(out, plan, saved.as_deref())
+        write_plan(out, plan, saved.as_ref().map(Option::as_deref))
     }))
 }
 
@@ -189,7 +188,7 @@ fn plan_row(entry: &Entry) -> Vec<String> {
 fn write_plan(
     out: &mut impl Write,
     plan: &StoresPlan,
-    saved: Option<&std::path::Path>,
+    saved: Option<Option<&std::path::Path>>,
 ) -> io::Result<()> {
     let header = ["STORE", "MEASURED", "BUDGET", "DECISION", "DETAIL"].map(str::to_owned);
     let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
@@ -213,6 +212,9 @@ fn write_plan(
     )?;
     let Some(journal) = saved else {
         return writeln!(out, "Save the plan with --save to apply it.");
+    };
+    let Some(journal) = journal else {
+        return writeln!(out, "Apply the plan with: suds stores --apply {}", plan.id);
     };
     let (word, portable) = shell_word(journal.as_os_str());
     let shell = if portable { "" } else { " in bash or zsh" };

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::budget::BudgetTracker;
 
-/// The first mount point that lies at or beneath one of `roots`, with that root, or none. A mount at or beneath a root
+/// The first mount that the system's table lists at or beneath one of `roots`, with that root, or none. A mount at or beneath a root
 /// can carry another directory's entries into it, so paths alone cannot exclude an overlap. A root that no longer
 /// exists holds no mount.
 pub fn mount_beneath(
@@ -26,9 +26,16 @@ pub fn mount_beneath(
     #[cfg(target_os = "macos")]
     let beneath = {
         let listing = mount_listing(tracker)?;
-        move |spelling: &Path| listing_beneath(&listing, spelling)
+        let starts = point_starts(&listing);
+        move |spelling: &Path| listing_beneath(&listing, &starts, spelling)
     };
     for root in roots {
+        if tracker.is_stopped() {
+            return Err(
+                "the run's budget stopped while Suds compared the mount table with a root"
+                    .to_owned(),
+            );
+        }
         let resolved = match std::fs::canonicalize(root) {
             Ok(resolved) => resolved,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -143,31 +150,39 @@ fn unescape_octal(field: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The mount point of the first record of macOS's `mount` listing at or beneath `spelling`, or none. The listing
-/// escapes nothing, so Suds cannot know a record's bounds, but each record reads `SOURCE on POINT (OPTIONS)`. Every
-/// point follows some ` on `, so a ` on ` that the spelling follows up to a slash, a space, or a line's end marks a
-/// mount at or beneath it. A name that holds ` on ` or a newline can only add a mark, which refuses the mutation.
+/// Each offset of macOS's `mount` listing that follows a ` on `, where a record's point may begin.
 #[cfg(any(target_os = "macos", test))]
-fn listing_beneath(listing: &[u8], spelling: &Path) -> Option<PathBuf> {
+fn point_starts(listing: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    for start in 0..listing.len() {
+        if listing[start..].starts_with(b" on ") {
+            starts.push(start + 4);
+        }
+    }
+    starts
+}
+
+/// The text of the first record of macOS's `mount` listing that may name a mount at or beneath `spelling`, or none.
+/// The listing escapes nothing, so Suds cannot know a record's bounds, but each record reads `SOURCE on POINT
+/// (OPTIONS)`. Every point follows some ` on `, so a ` on ` that the spelling follows up to a slash, a space, or a
+/// newline marks a mount at or beneath it. Suds reads the whole listing, as a point or a root may hold a newline.
+#[cfg(any(target_os = "macos", test))]
+fn listing_beneath(listing: &[u8], starts: &[usize], spelling: &Path) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let wanted = spelling.as_os_str().as_bytes();
-    for line in listing.split(|byte| *byte == b'\n') {
-        for start in 0..line.len() {
-            let Some(rest) = line[start..].strip_prefix(b" on ") else {
-                continue;
-            };
-            if !rest.starts_with(wanted)
-                || !matches!(rest.get(wanted.len()), None | Some(b'/' | b' '))
-            {
-                continue;
-            }
-            // The report names the point up to its options where the line shows them past the spelling.
-            let end = match rest.windows(2).rposition(|pair| pair == b" (") {
-                Some(end) if end >= wanted.len() => end,
-                _ => rest.len(),
-            };
-            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(&rest[..end])));
+    for start in starts {
+        let rest = &listing[*start..];
+        if !rest.starts_with(wanted)
+            || !matches!(rest.get(wanted.len()), None | Some(b'/' | b' ' | b'\n'))
+        {
+            continue;
         }
+        // The report quotes the text from the spelling to the end of the spelling's line.
+        let end = rest[wanted.len()..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(rest.len(), |offset| wanted.len() + offset);
+        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(&rest[..end])));
     }
     None
 }
@@ -176,7 +191,7 @@ fn listing_beneath(listing: &[u8], spelling: &Path) -> Option<PathBuf> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{listing_beneath, parse_mountinfo};
+    use super::{listing_beneath, parse_mountinfo, point_starts};
 
     /// The table's fifth field names each mount point, and an escaped space or backslash reads back as itself.
     #[test]
@@ -197,7 +212,7 @@ mod tests {
     }
 
     fn beneath(listing: &[u8], spelling: &str) -> Option<PathBuf> {
-        listing_beneath(listing, Path::new(spelling))
+        listing_beneath(listing, &point_starts(listing), Path::new(spelling))
     }
 
     /// A record at or beneath a spelling marks it, and a sibling whose name only begins with the spelling does not.
@@ -205,13 +220,15 @@ mod tests {
     fn a_listing_marks_a_mount_at_or_beneath_a_spelling() {
         let listing = b"/dev/disk3s1 on /System/Volumes/Data (apfs, local)\n\
                         map auto_home on /System/Volumes/Data/home (autofs, automounted)\n";
-        let home = Some(PathBuf::from("/System/Volumes/Data/home"));
+        let home = Some(PathBuf::from(
+            "/System/Volumes/Data/home (autofs, automounted)",
+        ));
         assert_eq!(beneath(listing, "/System/Volumes/Data/home"), home);
         assert_eq!(beneath(listing, "/System/Volumes/Data/hom"), None);
         assert_eq!(beneath(listing, "/Users/a"), None);
         assert_eq!(
             beneath(listing, "/System/Volumes"),
-            Some(PathBuf::from("/System/Volumes/Data"))
+            Some(PathBuf::from("/System/Volumes/Data (apfs, local)"))
         );
     }
 
@@ -219,20 +236,26 @@ mod tests {
     #[test]
     fn each_reading_of_an_ambiguous_line_marks_its_spelling() {
         let listing = b"//u@host/share on /Volumes/x on /y (smbfs)\n";
-        assert_eq!(beneath(listing, "/y"), Some(PathBuf::from("/y")));
+        assert_eq!(beneath(listing, "/y"), Some(PathBuf::from("/y (smbfs)")));
         assert_eq!(
             beneath(listing, "/Volumes/x"),
-            Some(PathBuf::from("/Volumes/x on /y"))
+            Some(PathBuf::from("/Volumes/x on /y (smbfs)"))
         );
     }
 
-    /// A point that holds a newline splits its record into lines that each look whole, and the line that begins the
-    /// point still marks the spelling that it lies beneath.
+    /// A point that holds a newline splits its record into lines that each look whole. The text that begins the point
+    /// still marks the spelling that it lies beneath, and a spelling with a newline of its own matches across lines.
     #[test]
     fn a_point_split_by_a_newline_still_marks_its_spelling() {
         let split = b"/dev/disk4s1 on /r/a (apfs)\n/dev/b on /c (apfs, local)\n";
-        assert_eq!(beneath(split, "/r"), Some(PathBuf::from("/r/a")));
+        assert_eq!(beneath(split, "/r"), Some(PathBuf::from("/r/a (apfs)")));
         let at_the_root = b"/dev/disk4s1 on /r\nb (apfs, local)\n";
         assert_eq!(beneath(at_the_root, "/r"), Some(PathBuf::from("/r")));
+        let beneath_a_split_root = b"/dev/disk4s1 on /r\nb/c (apfs, local)\n";
+        assert_eq!(
+            beneath(beneath_a_split_root, "/r\nb"),
+            Some(PathBuf::from("/r\nb/c (apfs, local)"))
+        );
+        assert_eq!(beneath(beneath_a_split_root, "/r\nbc"), None);
     }
 }

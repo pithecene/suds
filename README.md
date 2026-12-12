@@ -9,8 +9,9 @@
 Suds measures the storage that development leaves on a workstation and
 holds it to a ceiling. It finds each Git checkout, the build output
 beneath it, and each shared store and toolchain. Suds removes build output
-that no process uses, measures each store against a budget, and evicts the
-eligible entries of Go's build cache. Each removal runs
+that no process uses. It measures each shared store, compares each store
+that has a budget with it, and evicts the eligible entries of Go's build
+cache. Each removal runs
 through a plan that a person approves, or that the owner's settings
 approve in advance. Agents that work in many worktrees fill a disk within
 days, and Suds bounds that growth.

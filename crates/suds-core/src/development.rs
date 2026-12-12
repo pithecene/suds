@@ -792,7 +792,12 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
                 .path("CCACHE_DIR")
                 .or_else(|| environment.cache_home().map(|cache| cache.join("ccache"))),
             markers: Vec::new(),
-            any_marker: Vec::new(),
+            // ccache tags each of its sixteen first-level directories, so one tag proves the layout, and a directory
+            // that a variable names by mistake reads as unrecognized.
+            any_marker: CCACHE_LEVELS
+                .iter()
+                .map(|level| format!("{level}/CACHEDIR.TAG"))
+                .collect(),
         },
         StoreSpec {
             id: "vcpkg.binary-cache",
@@ -940,6 +945,11 @@ pub fn store_locations(environment: &Environment) -> Vec<PathBuf> {
         .filter(|path| fs::symlink_metadata(path).is_ok())
         .collect()
 }
+
+/// The first-level directories of a ccache store, each of which ccache tags as a cache directory.
+const CCACHE_LEVELS: [&str; 16] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+];
 
 /// What a directory's own layout proves about it.
 enum Claim {

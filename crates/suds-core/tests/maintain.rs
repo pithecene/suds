@@ -2636,7 +2636,12 @@ fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
 fn stale_ccache(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
     let store = root.join("ccache");
-    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(store.join("0")).unwrap();
+    fs::write(
+        store.join("0/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
     for name in ["stale-a", "stale-b", "stale-c"] {
         fs::write(store.join(name), vec![1u8; 65536]).unwrap();
     }

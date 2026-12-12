@@ -642,15 +642,25 @@ impl Trim {
             per_call_timeout: TRIM_TIMEOUT,
             ..HelperPolicy::default()
         });
-        let output = runner.run(spec).map_err(|err| match err {
-            HelperError::Cancelled { .. } | HelperError::BudgetExhausted { .. } => {
-                TrimFailure::Stopped(format!("the run's budget stopped the trim: {err}"))
-            }
-            HelperError::SpawnFailed { .. } => TrimFailure::Launch(err.to_string()),
-            HelperError::TimedOut { .. } | HelperError::OutputExceeded { .. } => {
-                TrimFailure::Run(err.to_string())
-            }
-        })?;
+        // The run waits until the killed group is reaped, so no program of the trim outlives the run's hold on the
+        // maintenance lock.
+        let output = runner
+            .run_holding(spec, ())
+            .map(|(output, ())| output)
+            .map_err(|err| match err {
+                HelperError::Cancelled { .. } | HelperError::BudgetExhausted { .. } => {
+                    TrimFailure::Stopped(format!("the run's budget stopped the trim: {err}"))
+                }
+                // The run's deadline reached while the program ran reads as a timeout of the call, and the tracker
+                // notes the run's stop. A timeout without that stop is the trim's own bound.
+                HelperError::TimedOut { .. } if tracker.is_stopped() => {
+                    TrimFailure::Stopped(format!("the run's budget stopped the trim: {err}"))
+                }
+                HelperError::SpawnFailed { .. } => TrimFailure::Launch(err.to_string()),
+                HelperError::TimedOut { .. } | HelperError::OutputExceeded { .. } => {
+                    TrimFailure::Run(err.to_string())
+                }
+            })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())

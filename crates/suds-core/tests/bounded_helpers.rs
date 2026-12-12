@@ -806,7 +806,7 @@ fn exhausted_post_observation_preserves_lower_since_and_recovers() {
 }
 
 #[test]
-fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters() {
+fn verification_debits_shared_budget_and_maintain_trims_through_bounded_programs() {
     let tmp = TempDir::new().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let workspace = base.join("workspace");
@@ -814,7 +814,8 @@ fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters(
     init_cargo_repo(&repo, "target/\n");
     let target = populate_cargo_target(&repo, 45);
 
-    // Stub docker and ccache scripts that leave markers if automatic maintain calls them.
+    // Stub docker and ccache scripts that leave markers when automatic maintenance calls them. The stub of ccache
+    // answers the selection's question of its version without a marker.
     let docker_marker = base.join("docker-called");
     let ccache_marker = base.join("ccache-called");
     let stub_docker = base.join("stub-docker");
@@ -826,7 +827,10 @@ fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters(
     .unwrap();
     fs::write(
         &stub_ccache,
-        format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", ccache_marker.display()),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'ccache version 4.9.0'; exit 0; fi\ntouch \"{}\"\nexit 0\n",
+            ccache_marker.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&stub_docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -892,8 +896,9 @@ fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters(
         "candidate whose verification exhausts shared budget must stay intact"
     );
 
-    // Clear cursor so the ample pass starts a fresh full pass and confirms
-    // automatic maintenance never invokes docker or external store trims.
+    // Clear cursor so the ample pass starts a fresh full pass and confirms that
+    // automatic maintenance reads no container engine and trims ccache
+    // through its own program under the run's budget.
     let _ = suds_core::state::clear_maintain_cursor(
         &dirs.maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim),
     );
@@ -902,11 +907,13 @@ fn verification_debits_shared_budget_and_maintain_skips_external_store_adapters(
         now
     });
     assert!(!target.exists());
-    assert!(full.stores.as_ref().is_some_and(|s| s.trims.is_empty()));
+    let stores = full.stores.as_ref().unwrap();
+    assert_eq!(stores.trims.len(), 1, "{:?}", stores.trims);
+    assert_eq!(stores.trims[0].store, "ccache.cache");
     assert!(!docker_marker.exists(), "maintain must not run docker");
     assert!(
-        !ccache_marker.exists(),
-        "maintain must not run external store trim subprocesses"
+        ccache_marker.exists(),
+        "maintain must trim ccache through its program"
     );
 }
 

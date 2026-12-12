@@ -117,13 +117,15 @@ checks, so a trim that its checks refuse marks nothing. A refusal by the
 mark itself, as when Suds marks one pass and cannot mark the other, keeps
 the mark that it wrote, which costs that pass only a new measurement.
 
-The apply holds the lock until each program exits. Each program shares
-the process group of Suds. While Suds runs in the terminal's foreground,
-a terminal's interrupt reaches the program and each process that it
-starts in that group. A process that leaves the group or ignores the
-interrupt can keep the apply waiting. Once Suds has seen an interrupt, the
-apply starts no further query of Docker's usage. No scheduled run starts a
-program of this kind.
+The apply holds the lock until each program exits and Suds has reaped it.
+Each program runs in a process group of its own. A terminal's interrupt
+reaches Suds, which then kills the program's group and waits for it before
+the apply ends, and so does the deadline of a scheduled run. A process that
+leaves the group can outlive the kill. Once Suds has seen an interrupt, the
+apply starts no further query of Docker's usage. A scheduled run with the
+standing approval starts these programs too, as
+[Maintenance](maintenance.md) describes, but it reads no container engine,
+so it trims none of Docker's storage.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a
@@ -143,6 +145,8 @@ Suds reports these stores and trims none of them:
   own stores, and vcpkg offers no trim. `bazel clean --expunge` removes one
   workspace's output base, and Bazel offers no trim of them all.
 - A store whose directory lacks its program's marker has no proven owner.
+  ccache tags each of its first-level directories, `0` to `f`, with
+  `CACHEDIR.TAG`, so a ccache store needs one of those tags.
 - A named Docker volume that no container uses may hold data that nothing
   regenerates. The plan lists each one as `awaits_person`, and Suds removes
   none.

@@ -1545,8 +1545,8 @@ fn maintain_locked(
             budget_deferred.insert(candidate.checkout.as_path().to_path_buf());
         }
     }
-    let invalidated_now = reclaimed_paths.iter().any(|p| shared_builds.contains(p))
-        || budget_deferred.iter().any(|p| shared_checkouts.contains(p));
+    let budget_deferred = retried_in_this_pass(budget_deferred, &shared_checkouts);
+    let invalidated_now = reclaimed_paths.iter().any(|p| shared_builds.contains(p));
     if !budget_deferred.is_empty() {
         completed_this_run.retain(|path| !budget_deferred.contains(path));
         remaining_pending.extend(budget_deferred);
@@ -1939,9 +1939,36 @@ fn write_pressure(path: &Path, reading: &Pressure) -> Result<(), String> {
     write_staged(path, &text).map_err(failed)
 }
 
+/// The checkouts whose removal the run's budget refused that a later run of this pass retries. Every such refusal comes
+/// before the removal, so the run removed nothing of the checkout and the pass's count of it stands. A checkout that
+/// shares blocks with another unit therefore keeps its place in the pass, and the next pass reclaims it: a second scan
+/// in this pass would meet blocks that the pass already charged and count them nowhere, which would leave the pass
+/// stale, and a stale pass never ends in a complete reading.
+fn retried_in_this_pass(
+    budget_deferred: HashSet<PathBuf>,
+    shared_checkouts: &HashSet<PathBuf>,
+) -> HashSet<PathBuf> {
+    budget_deferred
+        .into_iter()
+        .filter(|checkout| !shared_checkouts.contains(checkout))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checkout that shares blocks keeps its place in the pass when the budget refuses its removal, and another
+    /// returns to the pass's pending checkouts.
+    #[test]
+    fn only_an_unshared_checkout_is_retried_in_its_pass() {
+        let shared = PathBuf::from("/work/shared");
+        let alone = PathBuf::from("/work/alone");
+        let deferred: HashSet<PathBuf> = [shared.clone(), alone.clone()].into_iter().collect();
+        let shared_checkouts: HashSet<PathBuf> = [shared].into_iter().collect();
+        let retried = retried_in_this_pass(deferred, &shared_checkouts);
+        assert_eq!(retried, [alone].into_iter().collect());
+    }
 
     /// The report of a complete run that touched nothing.
     fn complete_report(tracker: &BudgetTracker) -> MaintenanceReport {

@@ -168,6 +168,14 @@ nothing when the sync fails. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails a run with the standing approval,
 which reads the record.
 
+The run's budget refuses a removal before it starts, so a checkout whose
+removal it refused lost nothing, and its count in the pass stands. Such a
+checkout returns to the pass's pending checkouts, and a later run of the
+pass retries it. A checkout that shares blocks with another unit keeps its
+place in the pass instead, and the next pass reclaims it: a second scan in
+the same pass would meet blocks that the pass already charged, and the pass
+would end without a complete reading.
+
 Each mode keeps its own pass. An observation continues its pass in
 `maintain-cursor-observe.json`. A run observes under `--observe`, under a
 pause, or without the standing approval. A run with the standing

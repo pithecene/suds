@@ -272,19 +272,44 @@ pub fn holder_beneath(
             Err(err) => return Err(unreadable("mapped files", err)),
         };
         for line in maps.split(b'\n') {
+            if let Some(reason) = stopped() {
+                return Err(reason);
+            }
             let line = match line {
                 Ok(line) => line,
                 Err(err) if gone(&err) => break,
                 Err(err) => return Err(unreadable("mapped files", err)),
             };
-            if let Some(mapped) = mapped_path(&line)
-                && let Some(found) = holds(Path::new(std::ffi::OsStr::from_bytes(mapped)))
-            {
-                return Ok(Some(found));
+            // Procfs spells a newline in the path as `\012` and leaves a literal backslash unchanged. The scan
+            // therefore checks the path in both readings, and a file beneath the store under either one holds the
+            // store.
+            if let Some(mapped) = mapped_path(&line) {
+                for spelling in [mapped.to_vec(), unescape_newlines(mapped)] {
+                    if let Some(found) = holds(Path::new(std::ffi::OsStr::from_bytes(&spelling))) {
+                        return Ok(Some(found));
+                    }
+                }
             }
         }
     }
     Ok(None)
+}
+
+/// The path in `spelled` with each `\012` that procfs writes for a newline read back as the newline.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_newlines(spelled: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(spelled.len());
+    let mut rest = spelled;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(b"\\012") {
+            path.push(b'\n');
+            rest = after;
+        } else {
+            path.push(rest[0]);
+            rest = &rest[1..];
+        }
+    }
+    path
 }
 
 /// The error number of a process that no longer exists, which Linux returns for some reads of a process that ended
@@ -387,7 +412,7 @@ fn parse_lsof(output: &[u8]) -> Vec<PathBuf> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{Liveness, mapped_path, parse_lsof, parse_lsof_with_uid};
+    use super::{Liveness, mapped_path, parse_lsof, parse_lsof_with_uid, unescape_newlines};
 
     /// A mapped file's path is the record's remainder past its five fields, spaces included, and an anonymous mapping
     /// names none.
@@ -403,6 +428,15 @@ mod tests {
             mapped_path(b"7f00-7f10 rw-p 00000000 00:00 0      [heap]"),
             None
         );
+    }
+
+    /// Procfs writes a newline in a mapped path as `\012`, and the scan reads it back, leaving every other byte as it
+    /// came.
+    #[test]
+    fn a_mapped_path_reads_its_escaped_newline_back() {
+        assert_eq!(unescape_newlines(b"/s/a\\012b/f"), b"/s/a\nb/f".to_vec());
+        assert_eq!(unescape_newlines(b"/s/\\01/f\\"), b"/s/\\01/f\\".to_vec());
+        assert_eq!(unescape_newlines(b""), Vec::<u8>::new());
     }
 
     #[test]

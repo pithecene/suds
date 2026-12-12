@@ -319,22 +319,9 @@ pub struct PendingEviction {
 /// Reads the pending evictions at `path`, where a link never stands in for the file. A missing or damaged file holds
 /// none, and the next slice that measures a store above its budget records it again. Any other failure is an error.
 pub fn read_pending_evictions(path: &Path) -> Result<Vec<PendingEviction>, String> {
-    let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
-    let mut file = match OpenOptions::new()
-        .read(true)
-        // A FIFO in place of the file would hold the maintenance lock open, so the open never waits for a writer.
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(failed(err)),
+    let Some(text) = read_state_file(path)? else {
+        return Ok(Vec::new());
     };
-    if !file.metadata().map_err(failed)?.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let mut text = Vec::new();
-    file.read_to_end(&mut text).map_err(failed)?;
     Ok(serde_json::from_slice::<PendingEvictions>(&text)
         .ok()
         .filter(|pending| pending.schema == MAINTAIN_EVICTIONS_SCHEMA)
@@ -377,10 +364,15 @@ fn parse_maintain_cursor(text: &[u8]) -> Option<MaintainCursor> {
 /// holds no pass that a later run resumes, so it reads as none. Any other failure, a link, a FIFO, or another file
 /// that is no regular file is an error, since a pass that Suds cannot read now could resume once Suds reads it.
 pub fn read_maintain_cursor_before_removal(path: &Path) -> Result<Option<MaintainCursor>, String> {
+    Ok(read_state_file(path)?.and_then(|text| parse_maintain_cursor(&text)))
+}
+
+/// The contents of the file of Suds' state at `path`, or none when no entry stands there. A link, a FIFO, or another
+/// entry that is no regular file is an error. A FIFO would hold the maintenance lock open, so the open never waits.
+pub fn read_state_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let failed = |err: io::Error| format!("could not read {}: {err}", path.display());
     let mut file = match OpenOptions::new()
         .read(true)
-        // A FIFO in place of the cursor would hold the maintenance lock open, so the open never waits for a writer.
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
         .open(path)
     {
@@ -393,7 +385,7 @@ pub fn read_maintain_cursor_before_removal(path: &Path) -> Result<Option<Maintai
     }
     let mut text = Vec::new();
     file.read_to_end(&mut text).map_err(failed)?;
-    Ok(parse_maintain_cursor(&text))
+    Ok(Some(text))
 }
 
 /// Atomically writes `cursor` to `path`.

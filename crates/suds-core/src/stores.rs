@@ -2951,6 +2951,17 @@ pub(crate) fn checkout_beneath(
     path: &Path,
     tracker: &Arc<BudgetTracker>,
 ) -> Result<Option<PathBuf>, String> {
+    // The survey reads the entries beneath its start alone, so the store's own `.git` entry needs a check of its own.
+    match fs::symlink_metadata(path.join(".git")) {
+        Ok(_) => return Ok(Some(path.to_path_buf())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "Suds could not read whether {} is a checkout: {err}",
+                path.display()
+            ));
+        }
+    }
     let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
     let (_, survey, repositories) = development::survey_tree_with(path, &mut scan, &mut |_, _| {});
     if let Some(repository) = repositories.into_iter().next() {

@@ -661,7 +661,9 @@ fn read_bounded<R: Read + std::os::fd::AsFd>(
     rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
     let mut out = Vec::new();
     let mut buffer = [0u8; 64 * 1024];
-    while out.len() <= limit {
+    // The worker raises `stop` only on a path that discards the output, so the reader ends immediately, even while a
+    // descendant keeps the pipe readable.
+    while out.len() <= limit && !stop.load(Ordering::Acquire) {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
@@ -670,9 +672,6 @@ fn read_bounded<R: Read + std::os::fd::AsFd>(
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(err) => return Err(err),
@@ -832,11 +831,17 @@ fn run_worker(
                 operation: spec.operation,
             });
         }
-        Ok(res) => res.map_err(|err| HelperError::SpawnFailed {
-            operation: spec.operation.clone(),
-            program: spec.program.clone(),
-            reason: err.to_string(),
-        })?,
+        Ok(Ok(output)) => output,
+        // A reader that failed leaves the other running, so the worker stops and joins both before it returns.
+        Ok(Err(err)) => {
+            terminate_group(&mut child);
+            join_readers(out_handle, err_handle);
+            return Err(HelperError::SpawnFailed {
+                operation: spec.operation,
+                program: spec.program,
+                reason: err.to_string(),
+            });
+        }
         Err(Drain::Deadline) => {
             notes.deadline_reached(deadline);
             terminate_group(&mut child);
@@ -867,11 +872,17 @@ fn run_worker(
                 operation: spec.operation,
             });
         }
-        Ok(res) => res.map_err(|err| HelperError::SpawnFailed {
-            operation: spec.operation.clone(),
-            program: spec.program.clone(),
-            reason: err.to_string(),
-        })?,
+        Ok(Ok(output)) => output,
+        // A reader that failed leaves the other running, so the worker stops and joins both before it returns.
+        Ok(Err(err)) => {
+            terminate_group(&mut child);
+            join_readers(out_handle, err_handle);
+            return Err(HelperError::SpawnFailed {
+                operation: spec.operation,
+                program: spec.program,
+                reason: err.to_string(),
+            });
+        }
         Err(Drain::Deadline) => {
             notes.deadline_reached(deadline);
             terminate_group(&mut child);

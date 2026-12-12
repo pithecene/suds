@@ -86,14 +86,23 @@ fn stores_root() -> &'static Path {
 
 /// The fixture's store `id` as a directory that stands, as the scan finds a present store, so a plan binds its
 /// identity. npm's cache holds `_cacache`, and pnpm's store holds the layout that the stub of pnpm names.
+/// The store `id` of the shared fixture, with the markers that prove its layout, so a trim reaches its program.
 fn fixture_store(id: &str) -> PathBuf {
     let path = stores_root().join(id);
-    let inner = match id {
-        "npm.cache" => path.join("_cacache"),
-        "pnpm.store" => path.join("v10"),
-        _ => path.clone(),
+    let (directory, file) = match id {
+        "npm.cache" => ("_cacache", None),
+        "pnpm.store" => ("v10", None),
+        "go.module-cache" => ("cache/download", None),
+        "pip.cache" => ("http-v2", None),
+        "ccache.cache" => ("0", Some("0/CACHEDIR.TAG")),
+        "conan.cache" => ("p", Some("p/cache.sqlite3")),
+        "uv.cache" => ("archive-v0", Some("CACHEDIR.TAG")),
+        _ => ("", None),
     };
-    fs::create_dir_all(inner).unwrap();
+    fs::create_dir_all(path.join(directory)).unwrap();
+    if let Some(file) = file {
+        fs::write(path.join(file), b"").unwrap();
+    }
     path
 }
 
@@ -2859,7 +2868,8 @@ fn ccache_trim_copying(root: &Path, observation: &Path, copied: &Path) -> Stores
 /// A store of ccache at its own directory, and the ccache whose trim runs the shell commands `body`.
 fn ccache_trim(root: &Path, body: &str) -> StoresPlan {
     let store_path = root.join("ccache-store");
-    fs::create_dir_all(&store_path).unwrap();
+    fs::create_dir_all(store_path.join("0")).unwrap();
+    fs::write(store_path.join("0/CACHEDIR.TAG"), b"").unwrap();
     let ccache = root.join("ccache");
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\n{body}\n"
@@ -3523,4 +3533,45 @@ fn a_marker_proves_the_layout_only_with_its_own_kind_and_directories() {
     fs::remove_file(gomod.join("cache/download")).unwrap();
     fs::create_dir_all(gomod.join("cache/download")).unwrap();
     assert!(store_layout(&environment, "go.module-cache", &gomod).is_ok());
+}
+
+/// A module cache that is itself a checkout keeps a person's `go clean -modcache` from starting, since the program
+/// would remove the checkout with the cache.
+#[test]
+fn a_persons_whole_store_trim_of_a_checkout_starts_no_program() {
+    let stubs = Stubs::new();
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let gomod = root.join("gomod");
+    fs::create_dir_all(gomod.join("cache/download")).unwrap();
+    fs::create_dir(gomod.join(".git")).unwrap();
+    let mut scanned = scan(vec![store(
+        "go.module-cache",
+        Ecosystem::Go,
+        11,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path.clone_from(&gomod);
+    let plan = plan(&scanned, &stubs.programs(), NOW);
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    let go = outcome(&report, "go.module-cache");
+    assert_eq!(go.state, TrimState::Blocked, "{go:?}");
+    assert!(
+        go.reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("lies inside the store")),
+        "{go:?}"
+    );
+    // The scan plans Docker's trims too, and only the program of the module cache stays unstarted.
+    let log = stubs.log();
+    assert!(log.iter().all(|line| !line.starts_with("go ")), "{log:?}");
 }

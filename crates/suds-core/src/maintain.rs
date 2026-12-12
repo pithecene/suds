@@ -2095,10 +2095,8 @@ fn record_pending_evictions(
 /// since a fall needs a complete reading. A reading that Suds cannot read refuses the removal, and only a missing one
 /// leaves nothing to mark.
 fn invalidate_pressure(path: &Path, removed_bytes: u64) -> Result<(), String> {
-    let text = match fs::read(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("could not read {}: {err}", path.display())),
+    let Some(text) = crate::state::read_state_file(path)? else {
+        return Ok(());
     };
     let reading: Pressure = serde_json::from_slice(&text)
         .map_err(|err| format!("could not read the reading in {}: {err}", path.display()))?;
@@ -2109,7 +2107,10 @@ fn invalidate_pressure(path: &Path, removed_bytes: u64) -> Result<(), String> {
             usage_bytes: reading.usage_bytes.saturating_sub(removed_bytes),
             ..reading
         },
-    )
+    )?;
+    // The rename reaches the disk with its directory, so a removal that survives a power loss never leaves the old
+    // complete reading in place.
+    crate::state::sync_parent(path)
 }
 
 /// The last reading that a maintenance run recorded, or none.

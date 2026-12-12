@@ -2106,6 +2106,8 @@ fn assert_eviction_refused_without_writes(
     if fs::symlink_metadata(&state).unwrap().uid() == 0 {
         return;
     }
+    // Without a published reading, the eviction has no reading to mark, so the refusal comes from the write it tests.
+    fs::remove_file(fixture.directories.pressure()).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
     let mut clock = || LATER;
     let result = suds_core::maintain::maintain_with_budget(
@@ -2988,14 +2990,28 @@ fn a_trim_marks_the_published_reading_incomplete_before_its_program_starts() {
 /// program would remove the checkout with the cache.
 #[test]
 fn a_whole_store_trim_over_an_unregistered_checkout_starts_no_program() {
+    whole_store_trim_over_a_checkout_at("project", "lies inside the store");
+}
+
+/// A module cache that is itself a checkout keeps a scheduled `go clean -modcache` from starting, since a checkout
+/// contains the store.
+#[test]
+fn a_whole_store_trim_of_a_store_that_is_a_checkout_starts_no_program() {
+    whole_store_trim_over_a_checkout_at("", "a checkout contains");
+}
+
+/// Plans the module cache's trim with a checkout at `checkout` beneath the cache, and checks that the program never
+/// starts, that the refusal names `fragment`, and that the checkout keeps its file.
+fn whole_store_trim_over_a_checkout_at(checkout: &str, fragment: &str) {
     use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
     let gomod = root.join("gomod");
     fs::create_dir_all(gomod.join("cache/download")).unwrap();
     fs::write(gomod.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
-    fs::create_dir_all(gomod.join("project/.git")).unwrap();
-    fs::write(gomod.join("project/main.go"), "package main\n").unwrap();
+    let project = gomod.join(checkout);
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join("main.go"), "package main\n").unwrap();
     let go_log = root.join("go.log");
     let programs = root.join("programs");
     fs::create_dir_all(&programs).unwrap();
@@ -3031,9 +3047,9 @@ fn a_whole_store_trim_over_an_unregistered_checkout_starts_no_program() {
         outcome
             .reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("lies inside the store")),
+            .is_some_and(|reason| reason.contains(fragment)),
         "{outcome:?}"
     );
     assert!(!go_log.exists());
-    assert!(gomod.join("project/main.go").exists());
+    assert!(project.join("main.go").exists());
 }

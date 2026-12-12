@@ -2414,3 +2414,137 @@ fn a_termination_signal_during_the_gate_alone() {
     assert!(first.path.as_path().exists());
     assert!(report.removals.iter().all(|removal| !removal.removed));
 }
+
+/// A launch that the launch limit refuses during a removal's verification refuses the removal, and the checkout returns
+/// to no pass. The limit is no stop of the run, so the run records no stop cause.
+#[test]
+fn a_launch_limit_refusal_in_verification_leaves_the_checkout_in_place() {
+    use std::sync::Arc;
+    use suds_core::helper::{HelperPolicy, HelperRunner};
+
+    let (removal, tracker) = remove_a_released_checkout(
+        &|tracker| {
+            Git::default().with_runner(HelperRunner::new(HelperPolicy {
+                max_launches: Some(0),
+                tracker: Some(Arc::clone(tracker)),
+                ..HelperPolicy::default()
+            }))
+        },
+        &mut |_| {},
+    );
+    assert!(
+        removal
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("launch limit of 0 reached")),
+        "{removal:?}"
+    );
+    assert!(!removal.stopped_by_run, "{removal:?}");
+    assert_eq!(tracker.stop_cause(), None);
+}
+
+/// A cancellation that ends the wait for the registry's lock is the run's stop, and the run records its cause. The
+/// refused removal reads as stopped by the run, so its checkout returns to the pass for a later run.
+#[test]
+fn a_cancellation_during_the_lock_wait_reads_as_the_run_stop() {
+    use std::sync::atomic::Ordering;
+    lock_wait_cancelled_by(&mut |tracker| tracker.cancel_flag().store(true, Ordering::Release));
+}
+
+/// A termination signal that ends the wait for the registry's lock is the run's stop, though the run's own flag stays
+/// clear: the executor reads the cause from the lock's outcome, not from its flag.
+#[test]
+fn a_termination_signal_during_the_lock_wait_reads_as_the_run_stop() {
+    support::run_alone("a_termination_signal_during_the_lock_wait_alone");
+}
+
+#[test]
+#[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
+fn a_termination_signal_during_the_lock_wait_alone() {
+    use std::sync::atomic::Ordering;
+    if std::env::var_os(support::ALONE).is_none() {
+        return;
+    }
+    let tracker = lock_wait_cancelled_by(&mut |_| suds_core::helper::request_global_cancel());
+    assert!(!tracker.cancel_flag().load(Ordering::Acquire));
+}
+
+/// Applies a plan that removes a released checkout, with `cancel` run before the wait for the registry's lock, and
+/// checks that the cancellation refused the removal as the run's stop. The signal's test reads the tracker it returns
+/// to show that the stop came without the run's own flag.
+fn lock_wait_cancelled_by(
+    cancel: &mut dyn FnMut(&suds_core::budget::BudgetTracker),
+) -> std::sync::Arc<suds_core::budget::BudgetTracker> {
+    let (removal, tracker) = remove_a_released_checkout(&|_| Git::default(), cancel);
+    assert!(
+        removal
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("cancelled waiting for coordination lock")),
+        "{removal:?}"
+    );
+    assert!(removal.stopped_by_run, "{removal:?}");
+    assert_eq!(
+        tracker.stop_cause(),
+        Some(suds_core::budget::StopCause::Cancelled)
+    );
+    tracker
+}
+
+/// Applies, within bounds, a plan that removes a released checkout through the Git that `git` builds for the run's
+/// tracker, with `before_lock` run before the wait for the registry's lock. It checks that the checkout stays and
+/// returns the checkout's removal with the run's tracker.
+fn remove_a_released_checkout(
+    git: &dyn Fn(&std::sync::Arc<suds_core::budget::BudgetTracker>) -> Git,
+    before_lock: &mut dyn FnMut(&suds_core::budget::BudgetTracker),
+) -> (
+    suds_core::reclaim::execute::Removal,
+    std::sync::Arc<suds_core::budget::BudgetTracker>,
+) {
+    use std::sync::Arc;
+    use suds_core::budget::{Budget, BudgetTracker};
+    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
+
+    let fixture = Fixture::new();
+    fixture.record(&fixture.linked, registry::Event::Released);
+    let plan = fixture.plan(&nobody(), false);
+    assert_eq!(find(&plan, &fixture.linked).decision, Decision::Remove);
+    let tracker = BudgetTracker::new(Budget::default());
+    let bounds = ExecutionBounds {
+        tracker: Arc::clone(&tracker),
+        lock_timeout: std::time::Duration::from_secs(2),
+        max_entries_per_candidate: None,
+    };
+    let git = git(&tracker);
+    let mut hook = |_: &suds_core::reclaim::plan::Candidate| before_lock(&tracker);
+    let registry_path = fixture.registry();
+    let mut journal = open_journal(&fixture.journal);
+    let report = apply_with_bounds(
+        &mut journal,
+        &plan,
+        Conditions {
+            authority: Authority::Person,
+            observe: &mut nobody,
+            registry: &mut || fixture.standings(),
+            registry_path: Some(&registry_path),
+            git: &git,
+            now: now() + 2 * IDLE_SECONDS,
+        },
+        ApplyHooks {
+            before_lock: Some(&mut hook),
+            under_lock_before_remove: None,
+            before_removal: None,
+        },
+        Some(&bounds),
+    )
+    .unwrap();
+    assert!(fixture.linked.exists());
+    let removal = report
+        .removals
+        .iter()
+        .find(|r| r.path.as_path() == fixture.linked)
+        .unwrap()
+        .clone();
+    assert!(!removal.removed);
+    (removal, tracker)
+}

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::budget::BudgetTracker;
+use crate::budget::{BudgetTracker, StopCause};
 use crate::coordination::Mutation;
 
 use crate::development::{self, Ecosystem};
@@ -67,6 +67,12 @@ pub struct Removal {
     pub freed_bytes: u64,
     /// The reason that the run removed nothing at this path.
     pub refusal: Option<String>,
+    /// Whether the removal began to delete, so a refusal after it may follow a partial removal.
+    #[serde(skip)]
+    pub started: bool,
+    /// Whether the run's stop refused the removal before it began, so a later run may retry it.
+    #[serde(skip)]
+    pub stopped_by_run: bool,
 }
 
 /// What a run needs beside its plan: who approved it, how to observe the
@@ -202,6 +208,8 @@ pub fn apply_with_bounds(
                 removed: false,
                 freed_bytes: 0,
                 refusal: Some(reason),
+                started: false,
+                stopped_by_run: true,
             });
             continue;
         }
@@ -221,6 +229,8 @@ pub fn apply_with_bounds(
                 removed: true,
                 freed_bytes: candidate.allocated_bytes,
                 refusal: None,
+                started: false,
+                stopped_by_run: false,
             });
             continue;
         }
@@ -235,6 +245,8 @@ pub fn apply_with_bounds(
             // A removal needs one reason to refuse, and its last fact names it.
             every_reason: false,
         };
+        // Set immediately before the deletion, so a refusal states whether the tree may have changed.
+        let mut started = false;
         let outcome = match check(
             journal.directory(),
             candidate,
@@ -285,12 +297,22 @@ pub fn apply_with_bounds(
                         hook(candidate);
                     }
                     let _coord = match (registry_path, bounds) {
-                        (Some(path), Some(bounds)) => Some(registry::lock_bounded(
-                            path,
-                            bounds.tracker.cancel_flag(),
-                            bounds.lock_timeout,
-                            &run,
-                        )?),
+                        (Some(path), Some(bounds)) => Some(
+                            registry::lock_bounded_wait(
+                                path,
+                                bounds.tracker.cancel_flag(),
+                                bounds.lock_timeout,
+                                &run,
+                            )
+                            .map_err(|wait| {
+                                // A cancellation that ended the wait, the run's own or the process's, is the run's
+                                // stop, and the run records it as it records a check that meets the stop.
+                                if matches!(wait, registry::LockWait::Cancelled(_)) {
+                                    bounds.tracker.note_stop(StopCause::Cancelled);
+                                }
+                                wait.into_reason()
+                            })?,
+                        ),
                         (Some(path), None) => Some(registry::lock(path)?),
                         (None, _) => None,
                     };
@@ -371,10 +393,18 @@ pub fn apply_with_bounds(
                     if crate::helper::is_globally_cancelled() {
                         return Err("stopped by a termination signal".to_owned());
                     }
+                    started = true;
                     remove(candidate, git, _coord).map(|()| checked.evidence)
                 })
             }
         };
+        // A refusal before the deletion is the run's own stop only where a check met the stop and recorded its cause,
+        // so the run reads that record and samples no clock. Any other refusal, a refused helper launch included,
+        // leaves the checkout in its place. A retry in the same pass could meet the same refusal in every run and keep
+        // the pass from ending, and the next pass reconsiders the checkout anyway.
+        let stopped_by_run = outcome.is_err()
+            && !started
+            && bounds.is_some_and(|b| b.tracker.stop_cause().is_some());
         let refusal = match outcome {
             Ok(evidence) => {
                 journal.append(Event::Removed {
@@ -407,6 +437,8 @@ pub fn apply_with_bounds(
                 0
             },
             refusal,
+            started,
+            stopped_by_run,
         });
     }
     removals.sort_by_key(|removal| removal.index);

@@ -151,15 +151,25 @@ stores phase. A run that measures Go's build cache whole above its budget,
 and that skips its stores phase, records the cache in
 `maintain-evictions.json` in the state directory. It records a store that
 another program trims only where that program qualifies, and no program of
-this release qualifies. The next run with the
-standing approval evicts or trims it before its scan, as `pending_stores`
-in its report shows, although the pass that the run continues stays
-unfinished. That run measures the store again first, and it measures and trims
-each store before it measures the next. So a store whose measure spends the
-budget leaves the trims before it done. The run keeps the entries
-of Go's build cache that a build used within the idle time. It also keeps
-any other store whose newest change falls within the idle time, as the
-stores phase keeps one. The record binds the
+this release qualifies. A later run with the standing approval attempts the
+eviction or the trim before its scan, as `pending_stores` in its report
+shows. A pass in progress that counted the store holds the removal: the
+reclaim pass on disk, which may cover other roots than the run's, or an
+observation's pass. A removal would leave that pass's total stale. A stale
+pass never ends in a complete reading, so a held level could then never
+fall. A held removal reads as protected in the report beside the size that
+the pass measured, and keeps its record. The first run with the standing
+approval in which no such pass remains attempts it, and a run that observes
+never attempts it. A run that finishes its pass alone also holds a removal
+from a store that an observation's pass counted, and records the store for
+a later run. A pass that already carries the stale mark holds nothing, since
+a removal loses it nothing more. The run that attempts the removal measures
+the store again first, and it measures and trims each store before it
+measures the next. So a store whose measure spends the budget leaves the
+removals before it done. The run keeps the entries of Go's build cache that a
+build used within the idle time. It also keeps any other store whose newest
+change falls within the idle time, as the stores phase keeps one. The record
+binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the store, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a store that outgrew
@@ -171,15 +181,21 @@ the report then states the cache's size as unknown. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. A removal from a cache that the pass in
-progress already counted leaves the pass's total stale. Immediately before
-its first removal, the run saves that mark in the pass's cursor and syncs
-the cursor's directory, and it removes nothing when either fails. The pass still finishes its traversal,
-but its readings count only each run's own bytes and never pass for
-complete, so the next pass measures the storage again. An eviction in which
-no entry reaches its removal saves no mark. A link, a FIFO, or another file that Suds
+own measure of the cache succeeds. Immediately before its first removal, the run syncs the state directory, so a stale mark that an earlier run saved survives any power loss that keeps the removal. A run whose sync fails removes nothing. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails a run with the standing approval,
 which reads the record.
+
+The run's budget refuses a removal before it starts, so a checkout whose
+removal it refused lost nothing, and its count in the pass stands. Such a
+checkout returns to the pass's pending checkouts, and a later run of the
+pass retries it. A checkout that shares blocks with another unit keeps its place in the pass instead, and the next pass reconsiders its build state. A second scan in the same pass would meet blocks that the pass already charged, and the pass would end without a complete reading. The next pass reconsiders the
+checkout's build state. Another refusal, such as the cap on one
+candidate's verification, would repeat in the same pass, so its checkout
+keeps its place too. A launch that the run's limit refused keeps the checkout in its place as well. Only a refusal where a check met the run's stop sends the checkout back for a later run. A removal that
+began and failed may have changed what the pass counted, so it marks the
+pass. A run of either mode whose own cursor Suds cannot read, such as a
+link or a FIFO in its place, fails before any removal. A reclaiming run that cannot read the observation's cursor holds each eviction of Go's cache that the observation might have counted, a pending one or one that the stores phase finds over its budget. Each eviction that the run holds because it could not judge the pass leaves the run incomplete with `pending_stores_unjudged`. An eviction held
+because the run's own pass counted the cache adds no such reason. The run refuses a checkout removal that meets the unreadable cursor, as `removals_failed` reports.
 
 Each mode keeps its own pass. An observation continues its pass in
 `maintain-cursor-observe.json`. A run observes under `--observe`, under a
@@ -188,11 +204,10 @@ approval continues its pass in `maintain-cursor-reclaim.json`. Neither mode
 resumes the other's pass, since an observation considers no checkout for
 removal. Runs that alternate between the modes therefore keep each other's
 progress, and the end of one pass leaves the other in place. A run with
-the standing approval may remove what the observation's pass counted: an
-entry of a store, or the build state of a checkout. Before the first entry
-of such a store goes, and before each such build state goes, the run saves
-the same mark in that pass, unless the pass carries it already, and syncs
-its directory. It removes nothing when either fails. An earlier release
+the standing approval may remove the build state of a checkout that the
+observation's pass counted. Before each such build state goes, the run
+saves the same mark in that pass, unless the pass carries it already, and
+syncs its directory. It holds an eviction from a cache that the pass counted instead, as the pending evictions describe. The run removes nothing when either fails. An earlier release
 kept one cursor, `maintain-cursor.json`, for both modes, and Suds no longer
 reads it.
 

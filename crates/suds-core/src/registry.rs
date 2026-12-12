@@ -670,32 +670,60 @@ pub fn lock_bounded(
     timeout: Duration,
     operation: &str,
 ) -> Result<CoordinationLock, String> {
+    lock_bounded_wait(path, cancel, timeout, operation).map_err(LockWait::into_reason)
+}
+
+/// Why a bounded wait for the coordination lock ended without it.
+#[derive(Debug)]
+pub enum LockWait {
+    /// The caller's flag or the process's cancellation ended the wait.
+    Cancelled(String),
+    /// The wait timed out, or Suds could not open or lock the file.
+    Failed(String),
+}
+
+impl LockWait {
+    pub fn into_reason(self) -> String {
+        match self {
+            LockWait::Cancelled(reason) | LockWait::Failed(reason) => reason,
+        }
+    }
+}
+
+/// As `lock_bounded`, with the cause of a refusal stated, so a caller tells a cancellation from a failure without
+/// reading the flags again after the wait.
+pub fn lock_bounded_wait(
+    path: &Path,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    operation: &str,
+) -> Result<CoordinationLock, LockWait> {
     let lock_path = path.with_extension("lock");
-    let file = open_lock_file(&lock_path)?;
+    let file = open_lock_file(&lock_path).map_err(LockWait::Failed)?;
     let deadline = Instant::now().checked_add(timeout);
     loop {
         if cancel.load(Ordering::Acquire) || crate::helper::is_globally_cancelled() {
-            return Err(format!(
+            return Err(LockWait::Cancelled(format!(
                 "cancelled waiting for coordination lock {} for {operation}",
                 lock_path.display()
-            ));
+            )));
         }
         match file.try_lock() {
             Ok(()) => return Ok(CoordinationLock { _file: file }),
             Err(fs::TryLockError::WouldBlock) => {
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return Err(format!(
+                    return Err(LockWait::Failed(format!(
                         "timed out waiting for coordination lock {} for {operation}",
                         lock_path.display()
-                    ));
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(fs::TryLockError::Error(err)) => {
-                return Err(format!(
+                return Err(LockWait::Failed(format!(
                     "could not lock {} for {operation}: {err}",
                     lock_path.display()
-                ));
+                )));
             }
         }
     }
@@ -1577,5 +1605,30 @@ mod tests {
 
         fs::write(&path, b"damaged\n").unwrap();
         assert!(reading(&path).is_err());
+    }
+
+    /// A bounded wait for the lock states its cause: the caller's cancellation reads as one, and a timeout as a
+    /// failure, so the caller reads no flag again after the wait.
+    #[test]
+    fn a_bounded_lock_wait_states_whether_a_cancellation_ended_it() {
+        use std::sync::atomic::AtomicBool;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("registry.jsonl");
+        let cancelled = super::lock_bounded_wait(
+            &path,
+            &AtomicBool::new(true),
+            std::time::Duration::from_secs(1),
+            "a test",
+        );
+        assert!(matches!(cancelled, Err(super::LockWait::Cancelled(_))));
+        let held = super::lock(&path).unwrap();
+        let timed_out = super::lock_bounded_wait(
+            &path,
+            &AtomicBool::new(false),
+            std::time::Duration::from_millis(50),
+            "a test",
+        );
+        assert!(matches!(timed_out, Err(super::LockWait::Failed(_))));
+        drop(held);
     }
 }

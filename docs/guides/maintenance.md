@@ -143,7 +143,12 @@ build used within the idle time. The record binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the cache, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a cache that outgrew
-the budget cannot spend every later run's budget before its scan. The
+the budget cannot spend every later run's budget before its scan. A pass
+in progress that already counted the cache holds its eviction, and so does
+an observation's pass that counted it: a removal would leave that pass's
+total stale, and a stale pass never ends in a complete reading, so a held
+level could never fall. The record then stays, and the first run after
+that pass ends evicts the cache before its slice starts the next pass. The
 run's budget and its cancellation bound every eviction of the cache, as
 they bound the scan. A stop before the first removal leaves the cache as
 the run measured it. A stop after a removal ends the eviction there, and
@@ -151,8 +156,9 @@ the report then states the cache's size as unknown. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. A removal from a cache that the pass in
-progress already counted leaves the pass's total stale. Immediately before
+own measure of the cache succeeds. A removal from a cache that a pass in
+progress counted anyway, as when a pass counted it after the run judged
+the pass, leaves that pass's total stale. Immediately before
 its first removal, the run saves that mark in the pass's cursor and syncs
 the cursor's directory, and it removes nothing when either fails. The pass still finishes its traversal,
 but its readings count only each run's own bytes and never pass for

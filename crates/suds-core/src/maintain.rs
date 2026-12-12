@@ -1705,7 +1705,9 @@ fn maintain_locked(
 
 /// Runs the evictions at `path` that earlier runs left pending. Each attempt ends its record, a stop included, since a
 /// cache that outgrew the run's budget would otherwise spend every later run's budget before its scan. A later slice
-/// that measures the cache whole above its budget records it again.
+/// that measures the cache whole above its budget records it again. An eviction from a cache that a pass in progress
+/// counted waits, and its record stays, until that pass ends: a removal would leave the pass's total stale, and a
+/// stale pass never ends in a complete reading, so a held level could never fall.
 fn run_pending_evictions(
     settings: &Settings,
     context: &Context<'_>,
@@ -1730,12 +1732,28 @@ fn run_pending_evictions(
     };
     let mut plan = stores::plan_pending(&pending, context.environment, &inputs);
     let docker = &context.programs.docker;
+    // Each pass that a removal could leave stale: the run's own, and the observation's, which a reading that fails
+    // leaves to the guard before each removal.
+    let own_pass = pass.map(|(_, cursor)| Pass::of(cursor.clone()));
+    let observed_pass = state::read_maintain_cursor(
+        &context
+            .directories
+            .maintain_cursor(MaintainCursorMode::Observe),
+    )
+    .map(Pass::of);
+    let mut waiting: Vec<PendingEviction> = Vec::new();
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
     // Go may have trimmed the cache, or the owner may have changed its budget, since.
     // Each stopped cache keeps its place in the plan, since the report states the outcomes in the plan's order.
     let mut stopped: Vec<(usize, stores::StoreOutcome)> = Vec::new();
     let mut planned = Vec::new();
     for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
+        if let Some(reason) = counted_by_a_pass(&entry, [own_pass.as_ref(), observed_pass.as_ref()])
+        {
+            waiting.push(pending[position].clone());
+            stopped.push((position, waiting_outcome(entry, reason)));
+            continue;
+        }
         let Some(directory) = entry
             .path
             .clone()
@@ -1814,8 +1832,43 @@ fn run_pending_evictions(
     for (position, outcome) in stopped {
         report.stores.insert(position, outcome);
     }
-    state::write_pending_evictions(path, &[])?;
+    state::write_pending_evictions(path, &waiting)?;
     Ok((Some(report), marked))
+}
+
+/// Why the eviction of `entry` waits, where one of `passes` counted its cache, or none. A failure to judge a pass also
+/// holds the eviction, since the removal could otherwise leave that pass stale.
+fn counted_by_a_pass(entry: &stores::Entry, passes: [Option<&Pass>; 2]) -> Option<String> {
+    for pass in passes.into_iter().flatten() {
+        match counted_entry(pass, entry) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Some(
+                    "a pass in progress counted the cache, so the eviction waits until that pass ends".to_owned(),
+                );
+            }
+            Err(err) => {
+                return Some(format!(
+                    "the eviction waits, since Suds could not judge a pass: {err}"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The outcome of `entry`, whose eviction waits for `reason` and removes nothing in this run.
+fn waiting_outcome(entry: stores::Entry, reason: String) -> stores::StoreOutcome {
+    stores::StoreOutcome {
+        store: entry.id,
+        path: entry.path,
+        state: TrimState::Protected,
+        reason: Some(reason),
+        measured_bytes: None,
+        after_bytes: None,
+        budget_bytes: entry.budget_bytes,
+        deficit_bytes: None,
+    }
 }
 
 /// Whether `pass` counted the store of the plan's `entry`.

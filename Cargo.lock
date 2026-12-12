@@ -4545,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "suds"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "clap",
  "ctrlc",
@@ -4558,11 +4558,11 @@ dependencies = [
 
 [[package]]
 name = "suds-build"
-version = "0.1.15"
+version = "0.1.16"
 
 [[package]]
 name = "suds-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -4574,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "suds-desktop"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "i-slint-backend-testing",
  "slint",
@@ -4588,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "suds-macos"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "serde_json",
  "suds-build",
@@ -4601,7 +4601,7 @@ dependencies = [
 
 [[package]]
 name = "suds-view"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "jiff",
  "serde",
@@ -4612,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "suds-window"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "suds-core",
  "suds-view",

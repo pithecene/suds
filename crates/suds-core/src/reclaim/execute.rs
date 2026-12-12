@@ -247,6 +247,8 @@ pub fn apply_with_bounds(
         };
         // Set immediately before the deletion, so a refusal states whether the tree may have changed.
         let mut started = false;
+        // The launches that the run's limit refused before this candidate, so a refusal can name the limit as its cause.
+        let refused_before = bounds.map(|b| b.tracker.refused_launches());
         let outcome = match check(
             journal.directory(),
             candidate,
@@ -388,6 +390,14 @@ pub fn apply_with_bounds(
                 })
             }
         };
+        // A refusal before the deletion is the run's own stop where the run stood stopped, or its launch limit refused a
+        // helper of this candidate's checks. The cause is read before the journal's write, during which a deadline
+        // could pass.
+        let stopped_by_run = outcome.is_err()
+            && !started
+            && bounds.is_some_and(|b| {
+                b.tracker.is_stopped() || Some(b.tracker.refused_launches()) != refused_before
+            });
         let refusal = match outcome {
             Ok(evidence) => {
                 journal.append(Event::Removed {
@@ -410,9 +420,6 @@ pub fn apply_with_bounds(
         if refusal.is_none() && candidate.subject == Subject::LinkedCheckout {
             gone.push(candidate.path.as_path());
         }
-        // A refusal before the deletion while the run stands stopped is the stop's, as every check of the stop refuses.
-        let stopped_by_run =
-            refusal.is_some() && !started && bounds.is_some_and(|b| b.tracker.is_stopped());
         removals.push(Removal {
             index,
             path: candidate.path.clone(),

@@ -1058,20 +1058,23 @@ fn maintain_locked(
     // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree. It
     // follows no link and waits for no writer. A pass that Suds cannot read may have counted what a removal changes,
     // and a fresh pass would replace it, so such a cursor fails the run before any removal.
-    let existing_cursor = state::read_maintain_cursor_before_removal(&cursor_path)?
-        .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
+    let read_cursor = state::read_maintain_cursor_before_removal(&cursor_path)?;
+    // A pass over other roots holds the eviction too: it stays on disk until a new pass replaces it, and the owner's
+    // return to its roots would resume its total.
     let (pending_stores, mut unjudged_stores) = if cursor_mode == MaintainCursorMode::Reclaim {
         run_pending_evictions(
             settings,
             context,
             &tracker,
             &evictions_path,
-            Ok(existing_cursor.clone()),
+            read_cursor.as_ref(),
             &mut observation,
         )?
     } else {
         (None, Vec::new())
     };
+    let existing_cursor =
+        read_cursor.filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
     let stopped_before_scan = tracker.stop_cause().is_some();
     // A pending eviction changed the free space, so the reading after maintenance starts from a sample taken after it.
     let available_after_pending = if pending_stores.is_some() {
@@ -1632,7 +1635,7 @@ fn maintain_locked(
             if !matches!(entry.decision, stores::Decision::Evict { .. }) {
                 continue;
             }
-            let reason = match hold_reason(&Ok(None), &mut observation, entry) {
+            let reason = match hold_reason(None, &mut observation, entry) {
                 None => {
                     attempted.push((entry.id.clone(), entry.path.clone()));
                     continue;
@@ -1777,7 +1780,7 @@ fn run_pending_evictions(
     context: &Context<'_>,
     tracker: &Arc<BudgetTracker>,
     path: &Path,
-    pass: Result<Option<MaintainCursor>, String>,
+    pass: Option<&MaintainCursor>,
     observation: &mut ObservationGuard,
 ) -> Result<(Option<StoresReport>, Vec<StoreIdentity>), String> {
     let pending = state::read_pending_evictions(path)?;
@@ -1796,12 +1799,9 @@ fn run_pending_evictions(
     };
     let mut plan = stores::plan_pending(&pending, context.environment, &inputs);
     let docker = &context.programs.docker;
-    // A pass that carries the stale mark already loses nothing more to a removal, so it holds no eviction.
-    let own_pass = pass.map(|cursor| {
-        cursor
-            .filter(|cursor| !cursor.measurement_invalidated)
-            .map(Pass::of)
-    });
+    // A pass that carries the stale mark already loses nothing more to a removal, so it holds no eviction. The view of
+    // the pass is built only once an eviction asks for it.
+    let mut own_pass: Option<Option<Pass>> = None;
     let mut unjudged: Vec<StoreIdentity> = Vec::new();
     let mut waiting: Vec<PendingEviction> = Vec::new();
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
@@ -1811,12 +1811,25 @@ fn run_pending_evictions(
     let mut planned = Vec::new();
     for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
         if matches!(entry.decision, stores::Decision::Evict { .. })
-            && let Some(hold) = hold_reason(&own_pass, observation, &entry)
+            && let Some(hold) = hold_reason(
+                own_pass
+                    .get_or_insert_with(|| {
+                        pass.filter(|cursor| !cursor.measurement_invalidated)
+                            .cloned()
+                            .map(Pass::of)
+                    })
+                    .as_ref(),
+                observation,
+                &entry,
+            )
         {
             let reason = match hold {
                 Hold::Counted(reason) => reason,
                 Hold::Unjudged(reason) => {
-                    unjudged.push((entry.id.clone(), entry.path.clone()));
+                    let identity = (entry.id.clone(), entry.path.clone());
+                    if !unjudged.contains(&identity) {
+                        unjudged.push(identity);
+                    }
                     reason
                 }
             };
@@ -1905,14 +1918,13 @@ enum Hold {
 /// pass never ends in a complete reading, so a held level could never fall. A failure to read or judge a pass holds
 /// the eviction too.
 fn hold_reason(
-    own: &Result<Option<Pass>, String>,
+    own: Option<&Pass>,
     observation: &mut ObservationGuard,
     entry: &stores::Entry,
 ) -> Option<Hold> {
     let own_counted = match own {
-        Ok(Some(pass)) => counted_entry(pass, entry),
-        Ok(None) => Ok(false),
-        Err(err) => Err(err.clone()),
+        Some(pass) => counted_entry(pass, entry),
+        None => Ok(false),
     };
     let counted = match own_counted {
         Ok(false) => observation.counts(&|pass| counted_entry(pass, entry)),

@@ -284,6 +284,13 @@ struct StopNotes {
 }
 
 impl StopNotes {
+    /// Notes a launch that the runner's limit refused, so the operation can tell that refusal from any other.
+    fn launch_refused(&self) {
+        if let Some(tracker) = &self.tracker {
+            tracker.note_refused_launch();
+        }
+    }
+
     fn cancelled(&self) {
         if let Some(tracker) = &self.tracker {
             tracker.note_stop(budget::StopCause::Cancelled);
@@ -496,6 +503,7 @@ impl HelperRunner {
             if next > limit {
                 self.launches.fetch_sub(1, Ordering::AcqRel);
                 self.refused_launches.fetch_add(1, Ordering::AcqRel);
+                notes.launch_refused();
                 return Err(HelperError::BudgetExhausted {
                     operation: spec.operation,
                     reason: format!("launch limit of {limit} reached"),
@@ -844,5 +852,32 @@ mod tests {
         let shared_cancel = AtomicBool::new(true);
         note_operation_cancel(&slot_cancel, &shared_cancel, &notes_for(&tracker));
         assert_eq!(tracker.stop_cause(), Some(budget::StopCause::Cancelled));
+    }
+
+    /// A launch that the runner's limit refuses is noted on the operation's tracker, so reclamation can tell that
+    /// refusal from a candidate's own.
+    #[test]
+    fn a_launch_that_the_limit_refuses_is_noted_on_the_tracker() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        let runner = HelperRunner::new(HelperPolicy {
+            max_launches: Some(0),
+            tracker: Some(Arc::clone(&tracker)),
+            ..HelperPolicy::default()
+        });
+        let refused = runner.run(HelperSpec {
+            operation: "launch limit".to_owned(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            current_dir: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+        });
+        assert!(
+            matches!(refused, Err(HelperError::BudgetExhausted { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(tracker.refused_launches(), 1);
+        assert!(!tracker.is_stopped());
     }
 }

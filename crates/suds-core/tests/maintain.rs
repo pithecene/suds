@@ -2731,6 +2731,20 @@ fn an_unjudged_cache_counts_once_across_both_store_phases() {
     let made = Command::new("mkfifo").arg(&observation).status().unwrap();
     assert!(made.success());
     let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    // Both store phases met the cache and held it, so the count of one proves that the run counts each cache once.
+    let held_in = |run: Option<&suds_core::stores::StoresReport>| {
+        run.is_some_and(|run| {
+            run.stores.iter().any(|outcome| {
+                outcome.store == "go.build-cache" && outcome.state == TrimState::Protected
+            })
+        })
+    };
+    assert!(
+        held_in(report.pending_stores.as_ref()),
+        "{:?}",
+        report.pending_stores
+    );
+    assert!(held_in(report.stores.as_ref()), "{:?}", report.stores);
     assert!(stale.iter().all(|path| path.exists()));
     let unjudged: Vec<_> = report
         .incomplete
@@ -2747,5 +2761,63 @@ fn an_unjudged_cache_counts_once_across_both_store_phases() {
         [&suds_core::maintain::IncompleteReason::PendingStoresUnjudged { count: 1 }],
         "{:?}",
         report.incomplete
+    );
+}
+
+/// A pass over other roots that counted the cache holds its eviction too, since the pass stays on disk until a new
+/// pass replaces it, and a return to its roots would resume its total.
+#[test]
+fn a_pass_over_other_roots_holds_the_eviction() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    unfinished_pass_workspace(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    counted_cache_pass(&fixture, &settings, &pending);
+    let other = fs::canonicalize(fixture._dir.path())
+        .unwrap()
+        .join("other-root");
+    fs::create_dir_all(&other).unwrap();
+    settings.roots.push(other);
+    let report = run_one_slice(&fixture, &settings);
+    assert_eq!(pending_outcome(&report).state, TrimState::Protected);
+    assert!(stale.iter().all(|path| path.exists()));
+}
+
+/// A run whose own cursor Suds cannot read without waiting, such as a FIFO in its place, fails before any removal: it
+/// waits for no writer, and it leaves the cache and its record as they were.
+#[test]
+fn an_unreadable_reclaim_cursor_fails_the_run_before_any_removal() {
+    let mut fixture = Fixture::new();
+    let (stale, pending) = pending_cache(&mut fixture);
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.build-cache".to_owned(), 0);
+    let evictions = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&evictions, std::slice::from_ref(&pending)).unwrap();
+    let cursor = fixture
+        .directories
+        .maintain_cursor(suds_core::state::MaintainCursorMode::Reclaim);
+    fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&cursor).status().unwrap();
+    assert!(made.success());
+    // A reader that waited for a writer would never return, so the run happens on a thread with a bound on the wait.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = maintain(&settings, &fixture.context(&Git::default()));
+            let _ = sender.send(format!("{result:?}"));
+        });
+        let Ok(result) = receiver.recv_timeout(Duration::from_secs(60)) else {
+            // A writer releases the waiting reader, so the test ends with its failure rather than hang.
+            let _ = fs::OpenOptions::new().write(true).open(&cursor);
+            panic!("the run waited on the cursor");
+        };
+        assert!(result.starts_with("Err("), "{result}");
+        assert!(result.contains("maintain-cursor-reclaim"), "{result}");
+    });
+    assert!(stale.iter().all(|path| path.exists()));
+    assert_eq!(
+        suds_core::state::read_pending_evictions(&evictions).unwrap(),
+        [pending]
     );
 }

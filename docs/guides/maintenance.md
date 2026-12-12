@@ -137,14 +137,10 @@ stores phase. A run that measures Go's build cache whole above its budget,
 and that skips its stores phase, records the cache in
 `maintain-evictions.json` in the state directory. A later run with the
 standing approval attempts the eviction before its scan, as
-`pending_stores` in its report shows. A pass in progress that counted the
-cache holds the eviction, whether it is the reclaim pass on disk, which may
-cover other roots than the run's, or an observation's pass: a removal would leave that pass's total stale, a
-stale pass never ends in a complete reading, and a held level could then
-never fall. A held eviction removes nothing, reads as protected in the
+`pending_stores` in its report shows. A pass in progress that counted the cache holds the eviction: the reclaim pass on disk, which may cover other roots than the run's, or an observation's pass. A removal would leave that pass's total stale. A stale pass never ends in a complete reading, so a held level could then never fall. A held eviction removes nothing, reads as protected in the
 report beside the size that the pass measured, and keeps its record. The
 first run with the standing approval in which no such pass remains
-attempts it, and a run that observes never does. A run that finishes its
+attempts it, and a run that observes never attempts it. A run that finishes its
 pass alone also holds an eviction from a cache that an observation's pass
 counted, and records the cache for a later run. A pass that already
 carries the stale mark holds nothing, since a removal loses it nothing
@@ -161,35 +157,21 @@ the report then states the cache's size as unknown. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. Immediately before its first removal,
-the run syncs the state directory, so a stale mark that an earlier run
-saved survives any power loss that keeps the removal, and it removes
-nothing when the sync fails. A link, a FIFO, or another file that Suds
+own measure of the cache succeeds. Immediately before its first removal, the run syncs the state directory, so a stale mark that an earlier run saved survives any power loss that keeps the removal. A run whose sync fails removes nothing. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails a run with the standing approval,
 which reads the record.
 
 The run's budget refuses a removal before it starts, so a checkout whose
 removal it refused lost nothing, and its count in the pass stands. Such a
 checkout returns to the pass's pending checkouts, and a later run of the
-pass retries it. A checkout that shares blocks with another unit keeps its
-place in the pass instead, and the next pass reconsiders its build state: a second scan in
-the same pass would meet blocks that the pass already charged, and the pass
-would end without a complete reading. The next pass reconsiders the
+pass retries it. A checkout that shares blocks with another unit keeps its place in the pass instead, and the next pass reconsiders its build state. A second scan in the same pass would meet blocks that the pass already charged, and the pass would end without a complete reading. The next pass reconsiders the
 checkout's build state. Another refusal, such as the cap on one
 candidate's verification, would repeat in the same pass, so its checkout
-keeps its place too. A launch that the run's limit refused keeps the
-checkout in its place as well: only a refusal where a check met the run's
-stop sends the checkout back for a later run of the pass. A removal that
+keeps its place too. A launch that the run's limit refused keeps the checkout in its place as well. Only a refusal where a check met the run's stop sends the checkout back for a later run. A removal that
 began and failed may have changed what the pass counted, so it marks the
 pass. A run of either mode whose own cursor Suds cannot read, such as a
-link or a FIFO in its place, fails before any removal. A reclaiming run that cannot read the
-observation's cursor holds each eviction of Go's cache that the observation
-might have counted, a pending one or one that the stores phase finds over
-its budget, and each eviction held because the pass could not be judged
-leaves the run incomplete with `pending_stores_unjudged`. An eviction held
-because the run's own pass counted the cache adds no such reason. A
-checkout removal that meets the unreadable cursor is refused, as
-`removals_failed` reports.
+link or a FIFO in its place, fails before any removal. A reclaiming run that cannot read the observation's cursor holds each eviction of Go's cache that the observation might have counted, a pending one or one that the stores phase finds over its budget. Each eviction that the run holds because it could not judge the pass leaves the run incomplete with `pending_stores_unjudged`. An eviction held
+because the run's own pass counted the cache adds no such reason. The run refuses a checkout removal that meets the unreadable cursor, as `removals_failed` reports.
 
 Each mode keeps its own pass. An observation continues its pass in
 `maintain-cursor-observe.json`. A run observes under `--observe`, under a
@@ -201,8 +183,7 @@ progress, and the end of one pass leaves the other in place. A run with
 the standing approval may remove the build state of a checkout that the
 observation's pass counted. Before each such build state goes, the run
 saves the same mark in that pass, unless the pass carries it already, and
-syncs its directory. It holds an eviction from a cache that the pass
-counted instead, as above. It removes nothing when either fails. An earlier release
+syncs its directory. It holds an eviction from a cache that the pass counted instead, as the pending evictions describe. The run removes nothing when either fails. An earlier release
 kept one cursor, `maintain-cursor.json`, for both modes, and Suds no longer
 reads it.
 

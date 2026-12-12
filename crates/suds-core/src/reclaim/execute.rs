@@ -306,7 +306,7 @@ pub fn apply_with_bounds(
                             )
                             .map_err(|wait| {
                                 // A cancellation that ended the wait, the run's own or the process's, is the run's
-                                // stop, and the run records it as a check that meets the stop does.
+                                // stop, and the run records it as it records a check that meets the stop.
                                 if matches!(wait, registry::LockWait::Cancelled(_)) {
                                     bounds.tracker.note_stop(StopCause::Cancelled);
                                 }
@@ -398,10 +398,10 @@ pub fn apply_with_bounds(
                 })
             }
         };
-        // A refusal before the deletion is the run's own stop only where a check met the stop and recorded its cause, so
-        // the run reads that record and samples no clock. Any other refusal, a refused helper launch included, leaves
-        // the checkout in its place: a retry in the same pass could meet the same refusal in every run and keep the pass
-        // from ending, while the next pass reconsiders the checkout anyway.
+        // A refusal before the deletion is the run's own stop only where a check met the stop and recorded its cause,
+        // so the run reads that record and samples no clock. Any other refusal, a refused helper launch included,
+        // leaves the checkout in its place. A retry in the same pass could meet the same refusal in every run and keep
+        // the pass from ending, and the next pass reconsiders the checkout anyway.
         let stopped_by_run = outcome.is_err()
             && !started
             && bounds.is_some_and(|b| b.tracker.stop_cause().is_some());

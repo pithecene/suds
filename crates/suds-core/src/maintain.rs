@@ -1565,7 +1565,7 @@ fn maintain_locked(
             partly_removed = true;
         }
         // Any other refusal, as the cap on one candidate's verification, removed nothing, and a retry in this pass
-        // would meet the same refusal, so the checkout keeps its place and the next pass reconsiders its build state.
+        // would meet the same refusal. The checkout keeps its place, and the next pass reconsiders its build state.
     }
     let budget_deferred = retried_in_this_pass(budget_deferred, &shared_checkouts);
     let invalidated_now =
@@ -1589,12 +1589,10 @@ fn maintain_locked(
     report.directories_deferred = tracker.directories_deferred();
     report.draining_workers = tracker.draining_workers();
 
-    // Automatic maintenance skips unbounded external store adapters (such as
-    // `docker system df` and blocking CLI trims) and runs only in-process
-    // eviction on a complete initial pass with remaining budget.
-    // A checkout whose reclamation the budget refused returns to the pass's pending checkouts, so the pass stays open
-    // although its scan completed, and that pass counted each store. The run then leaves the stores to a later run,
-    // as a run that continues its pass does.
+    // Automatic maintenance skips unbounded external store adapters, such as `docker system df` and blocking CLI trims,
+    // and runs only in-process eviction on a complete initial pass with remaining budget. A checkout whose reclamation
+    // the budget refused returns to the pass's pending checkouts and keeps the pass open. The run then leaves the
+    // stores to a later run, as a run that continues its pass leaves them.
     let pass_open = !remaining_pending.is_empty();
     let stores_allowed = single_pass_complete && !pass_open && !facts.deny(&tracker, Phase::Stores);
     if !stores_allowed {
@@ -1773,8 +1771,7 @@ type StoreIdentity = (String, Option<NativePath>);
 /// Runs the evictions at `path` that earlier runs left pending. Each attempt ends its record, a stop included, since a
 /// cache that outgrew the run's budget would otherwise spend every later run's budget before its scan. A later slice
 /// that measures the cache whole above its budget records it again. An eviction from a cache that a pass in progress
-/// counted waits, and its record stays, until that pass ends: a removal would leave the pass's total stale, and a
-/// stale pass never ends in a complete reading, so a held level could never fall.
+/// counted waits, with its record, until that pass ends, as `hold_reason` explains.
 fn run_pending_evictions(
     settings: &Settings,
     context: &Context<'_>,
@@ -1799,8 +1796,8 @@ fn run_pending_evictions(
     };
     let mut plan = stores::plan_pending(&pending, context.environment, &inputs);
     let docker = &context.programs.docker;
-    // A pass that carries the stale mark already loses nothing more to a removal, so it holds no eviction. The view of
-    // the pass is built only once an eviction asks for it.
+    // A pass that carries the stale mark already loses nothing more to a removal, so it holds no eviction. The run
+    // builds its view of the pass only once an eviction asks for it.
     let mut own_pass: Option<Option<Pass>> = None;
     let mut unjudged: Vec<StoreIdentity> = Vec::new();
     let mut waiting: Vec<PendingEviction> = Vec::new();
@@ -1914,9 +1911,9 @@ enum Hold {
 }
 
 /// Why the eviction of `entry` waits, or none. It waits where the run's own pass `own`, which carries no stale mark, or
-/// the observation's unmarked pass counted its cache: the removal would leave that pass's total stale, and a stale
-/// pass never ends in a complete reading, so a held level could never fall. A failure to read or judge a pass holds
-/// the eviction too.
+/// the observation's unmarked pass counted its cache. The removal would leave that pass's total stale, and a stale pass
+/// never ends in a complete reading, so a held level could never fall. A failure to read or judge a pass holds the
+/// eviction too.
 fn hold_reason(
     own: Option<&Pass>,
     observation: &mut ObservationGuard,
@@ -2039,10 +2036,9 @@ fn write_pressure(path: &Path, reading: &Pressure) -> Result<(), String> {
 }
 
 /// The checkouts whose removal the run's budget refused that a later run of this pass retries. Every such refusal comes
-/// before the removal, so the run removed nothing of the checkout and the pass's count of it stands. A checkout that
-/// shares blocks with another unit therefore keeps its place in the pass, and the next pass reclaims it: a second scan
-/// in this pass would meet blocks that the pass already charged and count them nowhere, which would leave the pass
-/// stale, and a stale pass never ends in a complete reading.
+/// before the removal, so the pass's count of the checkout stands. A checkout that shares blocks with another unit
+/// keeps its place instead: a second scan would meet blocks that the pass already charged, and the pass would end
+/// without a complete reading.
 fn retried_in_this_pass(
     budget_deferred: HashSet<PathBuf>,
     shared_checkouts: &HashSet<PathBuf>,

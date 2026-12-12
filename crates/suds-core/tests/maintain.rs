@@ -1958,30 +1958,49 @@ fn an_unfinished_pass_that_counted_the_cache_holds_its_eviction() {
     assert_eq!(held[0].id, pending.id);
 }
 
-/// A held eviction runs in the first run after its pass ends, before that run's slice starts the next pass. The pass
-/// that counted the cache therefore ends complete, and no pass is left stale by the removal.
-#[test]
-fn a_held_eviction_runs_once_its_pass_ends() {
-    let mut fixture = Fixture::new();
-    let (stale, pending, settings) = cache_over_budget(&mut fixture);
-    let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
+/// Runs slices until the run that clears the cursor at `cursor_path` ends the counted pass, and `after_end` slices more.
+/// It returns each run's state of the pending eviction, and the index of the run that ended the pass with whether its
+/// reading was complete.
+fn slices_through_the_pass_end(
+    fixture: &Fixture,
+    settings: &Settings,
+    cursor_path: &Path,
+    after_end: usize,
+) -> (Vec<Option<TrimState>>, Option<(usize, bool)>) {
     let mut states = Vec::new();
     let mut pass_end = None;
     for run in 0..16 {
-        let report = run_one_slice(&fixture, &settings);
+        let report = run_one_slice(fixture, settings);
         states.push(
             report
                 .pending_stores
                 .as_ref()
                 .map(|pending| pending.stores[0].state),
         );
-        if pass_end.is_some() {
-            break;
+        if let Some((end, _)) = pass_end {
+            if run >= end + after_end {
+                break;
+            }
+            continue;
         }
-        if suds_core::state::read_maintain_cursor(&cursor_path).is_none() {
+        if suds_core::state::read_maintain_cursor(cursor_path).is_none() {
             pass_end = Some((run, report.pressure.complete));
+            if after_end == 0 {
+                break;
+            }
         }
     }
+    (states, pass_end)
+}
+
+/// A held eviction runs in the first run after its pass ends, before that run's slice starts the next pass. The pass
+/// that counted the cache therefore ends complete, and the removal leaves no pass stale.
+#[test]
+fn a_held_eviction_runs_once_its_pass_ends() {
+    let mut fixture = Fixture::new();
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
+    let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
+    let (states, pass_end) = slices_through_the_pass_end(&fixture, &settings, &cursor_path, 1);
     let (end, complete) = pass_end.unwrap_or_else(|| panic!("the pass never ended: {states:?}"));
     assert!(complete, "{states:?}");
     assert!(
@@ -2003,28 +2022,13 @@ fn a_held_eviction_runs_once_its_pass_ends() {
 }
 
 /// A pass that already counted a cache whose every entry a build used recently holds the pending eviction until it
-/// ends, and it finishes with a complete reading, so a held eviction cannot hold every pass incomplete.
+/// ends. It finishes with a complete reading, so a held eviction cannot hold every pass incomplete.
 #[test]
 fn a_pass_that_holds_its_eviction_finishes_complete() {
     let mut fixture = Fixture::new();
     let (stale, pending, settings) = recently_used_cache_over_budget(&mut fixture);
     let cursor_path = counted_cache_pass(&fixture, &settings, &pending);
-    let mut attempts = Vec::new();
-    let mut pass_end = None;
-    for run in 0..16 {
-        let report = run_one_slice(&fixture, &settings);
-        attempts.push(
-            report
-                .pending_stores
-                .as_ref()
-                .map(|pending| pending.stores[0].state),
-        );
-        // The run that clears the cursor ends the counted pass.
-        if suds_core::state::read_maintain_cursor(&cursor_path).is_none() {
-            pass_end = Some((run, report.pressure.complete));
-            break;
-        }
-    }
+    let (attempts, pass_end) = slices_through_the_pass_end(&fixture, &settings, &cursor_path, 0);
     // Each run of the pass, its last included, holds the eviction.
     assert!(
         attempts
@@ -2488,8 +2492,8 @@ fn an_interrupted_removal_leaves_its_mark_and_the_next_pass_completes() {
     assert!(observe_one_slice(&fixture, &settings).pressure.complete);
 }
 
-/// A run that completes its pass alone reaches its stores phase, and it holds the eviction there of a cache that the
-/// observation's pass counted: the cache keeps every entry, the pass stays unmarked, and a record names the cache.
+/// A run that completes its pass alone reaches its stores phase, and there it holds the eviction of a cache that the
+/// observation's pass counted. The cache keeps every entry, the pass stays unmarked, and a record names the cache.
 #[test]
 fn the_stores_phase_holds_an_eviction_that_an_observation_counted() {
     use suds_core::state::MaintainCursorMode::Observe;
@@ -2800,8 +2804,8 @@ fn a_pass_over_other_roots_holds_the_eviction() {
     assert!(stale.iter().all(|path| path.exists()));
 }
 
-/// A run whose own cursor Suds cannot read without waiting, such as a FIFO in its place, fails before any removal: it
-/// waits for no writer, and it leaves the cache and its record as they were.
+/// A run whose own cursor Suds cannot read without waiting, such as a FIFO in its place, fails before any removal. It
+/// waits for no writer, and it leaves the cache and its record unchanged.
 #[test]
 fn an_unreadable_reclaim_cursor_fails_the_run_before_any_removal() {
     let mut fixture = Fixture::new();

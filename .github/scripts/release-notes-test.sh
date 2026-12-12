@@ -9,18 +9,27 @@
 
 set -eu
 
-script="$(cd "$(dirname "$0")" && pwd)/release-notes.sh"
+# An exported CDPATH would make cd print the directory, which the path would
+# then hold twice.
+script="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/release-notes.sh"
 directory="$(mktemp -d)"
 trap 'rm -rf "${directory}"' EXIT
 
 # The tags live in a repository of their own, which reads no configuration of
-# the person's, so a setting such as tag.gpgSign cannot change a case.
+# the person's, so a setting such as tag.gpgSign cannot change a case. An
+# inherited variable such as GIT_DIR would point every command, the script's
+# included, at another repository, so none of them survives.
+for variable in $(git rev-parse --local-env-vars); do
+    unset "${variable}"
+done
 repository="${directory}/repository"
 GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_NOSYSTEM=1
 GIT_COMMITTER_NAME="Release Notes Test"
 GIT_COMMITTER_EMAIL="release-notes-test@example.invalid"
-export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+GIT_AUTHOR_NAME="${GIT_COMMITTER_NAME}"
+GIT_AUTHOR_EMAIL="${GIT_COMMITTER_EMAIL}"
+export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL
 git init -q "${repository}"
 
 # A tag needs an object to name, and the empty tree needs no commit.
@@ -34,12 +43,14 @@ annotate() {
 
 failures=0
 
-# Runs the script on the tag `$2` with the further arguments, and counts a
-# failure where its exit status differs from `$1`.
+# The release workflow reads the script's exit status, so each case holds the
+# exact status. The earlier output goes first, so a case passes only on what
+# its own run wrote.
 expect() {
     expected="$1"
     name="$2"
     shift 2
+    rm -f "${directory}/written.md"
     status=0
     (cd "${repository}" && sh "${script}" "$@") 2> /dev/null || status=$?
     if [ "${status}" -ne "${expected}" ]; then
@@ -89,11 +100,15 @@ printf '\n\n\n' > "${directory}/blank.md"
 annotate v0.0.4 "${directory}/blank.md"
 expect 1 "an annotated tag whose message holds only blank lines" v0.0.4 "${directory}/written.md"
 
-git -C "${repository}" tag v0.0.5 "${tree}"
+# A lightweight tag on a commit whose message is not empty would yield that
+# message as notes, if the script read any tag.
+commit="$(echo "A commit that no release names" | git -C "${repository}" commit-tree "${tree}")"
+git -C "${repository}" tag v0.0.5 "${commit}"
 expect 1 "a lightweight tag" v0.0.5 "${directory}/written.md"
 
 expect 1 "a tag that does not exist" v9.9.9 "${directory}/written.md"
 
+expect 2 "no arguments"
 expect 2 "one argument" v0.0.1
 expect 2 "three arguments" v0.0.1 "${directory}/written.md" extra
 

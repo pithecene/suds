@@ -3783,3 +3783,29 @@ fn a_qualified_adapter_trims_under_the_standing_approval() {
     assert_eq!(ccache.state, TrimState::Freed, "{ccache:?}");
     assert!(ran.exists());
 }
+
+/// A saved plan carries no claim that a program excludes its store's readers, so an applying process qualifies each
+/// program from its own adapters, and a record that claims one admits nothing.
+#[test]
+fn a_saved_plan_carries_no_claim_of_reader_exclusion() {
+    let stubs = Stubs::new();
+    let admitted = plan(&every_store(&stubs), &stubs.programs(), NOW);
+    assert!(matches!(
+        decision(&admitted, "ccache.cache"),
+        Decision::Trim { trim } if trim.excludes_readers
+    ));
+    let mut record = serde_json::to_value(&admitted).unwrap();
+    let text = record.to_string();
+    assert!(!text.contains("excludes_readers"), "{text}");
+    // A record written by hand with the claim reads back without it.
+    for entry in record["entries"].as_array_mut().unwrap() {
+        if let Some(trim) = entry.pointer_mut("/decision/trim") {
+            trim["excludes_readers"] = serde_json::Value::Bool(true);
+        }
+    }
+    let read: StoresPlan = serde_json::from_value(record).unwrap();
+    assert!(matches!(
+        decision(&read, "ccache.cache"),
+        Decision::Trim { trim } if !trim.excludes_readers
+    ));
+}

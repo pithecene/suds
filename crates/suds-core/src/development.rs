@@ -1072,7 +1072,9 @@ fn layout_refusal(
         Err(err) => return Err(err.into()),
     };
     // The proof holds for the directory that the plan measured alone, so another directory at the path refuses it.
-    if identity.is_some_and(|identity| identity != descriptor_identity(&store).unwrap_or((0, 0))) {
+    if let Some(identity) = identity
+        && identity != descriptor_identity(&store)?
+    {
         return Ok(Err(format!(
             "another directory stands at {} since the plan measured the store",
             path.display()

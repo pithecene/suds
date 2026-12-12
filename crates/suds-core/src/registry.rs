@@ -825,7 +825,7 @@ fn write_locked(path: &Path, record: Record) -> Result<Record, String> {
         .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
         .open(path)
         .map_err(failed)?;
-    // Two clients can register at once, so each append holds the file's
+    // Two clients can register simultaneously, so each append holds the file's
     // lock from its check of the tail to its write.
     file.lock().map_err(failed)?;
     let mut bytes = Vec::new();

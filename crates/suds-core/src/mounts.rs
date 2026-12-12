@@ -79,7 +79,7 @@ fn mount_points(tracker: &Arc<BudgetTracker>) -> Result<Vec<PathBuf>, String> {
             warnings.trim()
         ));
     }
-    Ok(parse_mount_listing(&output.stdout))
+    parse_mount_listing(&output.stdout)
 }
 
 /// The mount points of a `/proc/self/mountinfo` table. The fifth field holds each mount point, with a space, a tab, a
@@ -131,15 +131,28 @@ fn unescape_octal(field: &[u8]) -> Result<Vec<u8>, String> {
 
 /// The mount points of the listing of macOS's `mount`, one line of `SOURCE on POINT (OPTIONS)` for each mount. The
 /// listing escapes nothing, so a line whose source or point holds ` on /` has more than one reading, and the function
-/// returns each, so an ambiguous line can only add a mount beneath a root.
+/// returns each, so an ambiguous line can only add a mount beneath a root. A line without both parts, as a point with a
+/// newline leaves, refuses the whole listing, since Suds cannot read its point back.
 #[cfg(any(target_os = "macos", test))]
-fn parse_mount_listing(listing: &[u8]) -> Vec<PathBuf> {
+fn parse_mount_listing(listing: &[u8]) -> Result<Vec<PathBuf>, String> {
     use std::os::unix::ffi::OsStrExt;
     let mut points = Vec::new();
     for line in listing.split(|byte| *byte == b'\n') {
-        let Some(end) = line.windows(2).rposition(|pair| pair == b" (") else {
+        if line.is_empty() {
             continue;
+        }
+        let unreadable = || {
+            format!(
+                "a line of the mount listing names no mount point that Suds can read back: {}",
+                String::from_utf8_lossy(line)
+            )
         };
+        let Some(end) = line.windows(2).rposition(|pair| pair == b" (") else {
+            return Err(unreadable());
+        };
+        if !line.ends_with(b")") || !line[..end].windows(5).any(|part| part == b" on /") {
+            return Err(unreadable());
+        }
         let body = &line[..end];
         for start in 0..body.len() {
             if body[start..].starts_with(b" on /") {
@@ -148,7 +161,7 @@ fn parse_mount_listing(listing: &[u8]) -> Vec<PathBuf> {
             }
         }
     }
-    points
+    Ok(points)
 }
 
 #[cfg(test)]
@@ -182,7 +195,7 @@ mod tests {
                         map auto_home on /System/Volumes/Data/home (autofs, automounted)\n\
                         //u@host/share on /Volumes/x on /y (smbfs)\n";
         assert_eq!(
-            parse_mount_listing(listing),
+            parse_mount_listing(listing).unwrap(),
             vec![
                 PathBuf::from("/System/Volumes/Data"),
                 PathBuf::from("/System/Volumes/Data/home"),
@@ -190,5 +203,13 @@ mod tests {
                 PathBuf::from("/y"),
             ]
         );
+    }
+
+    /// A mount point that holds a newline splits its line in two, and neither half reads back, so the listing refuses.
+    #[test]
+    fn a_mount_point_with_a_newline_refuses_the_listing() {
+        let listing = b"/dev/disk3s1 on /System/Volumes/Data (apfs, local)\n\
+                        /dev/disk4s1 on /Volumes/a\nb (apfs, local)\n";
+        assert!(parse_mount_listing(listing).is_err());
     }
 }

@@ -43,8 +43,10 @@ rules hold for every release:
 - Execute no shell string. Call an external program only through a typed
   adapter for the program that owns the state. The current release calls
   Git, which owns each checkout, and on macOS `lsof`, which reads the
-  process table. It calls Go, pnpm, ccache, mise, Conan, uv, pip, npm, and
-  Docker, and each one trims only its own store. Suds evicts the entries of Go's build cache
+  process table, and `mount`, which lists the mount points. It calls Go,
+  pnpm, ccache, mise, Conan, uv, pip, npm, and Docker, and each one trims
+  only its own store once its adapter proves that it excludes the store's
+  readers. No adapter of this release proves that. Suds evicts the entries of Go's build cache
   itself, because Go offers no trim to a size
   ([0007](docs/decisions/0007-go-cache-eviction.md)). It calls `systemctl` and `launchctl`, which own
   the user's units, only in an installation that a person approved.

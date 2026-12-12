@@ -263,7 +263,11 @@ pub struct StoresArgs {
 
     /// Run the trims of the saved plan of this identifier, and nothing else.
     /// Without the option, Suds prints a plan and changes nothing.
-    #[arg(long, value_name = "PLAN")]
+    #[arg(
+        long,
+        value_name = "PLAN",
+        conflicts_with_all = ["roots", "budgets", "idle_minutes"]
+    )]
     pub apply: Option<String>,
 
     /// The output format.

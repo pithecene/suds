@@ -79,7 +79,7 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         record_plan(&args.journal, Event::StoresPlanned { plan: plan.clone() })?;
     }
     planned(emit(args.format, &plan, |out, plan| {
-        write_plan(out, plan, args.save)
+        write_plan(out, plan, args.save.then_some(&args.journal))
     }))
 }
 
@@ -91,7 +91,11 @@ fn apply(args: &StoresArgs, id: &str) -> Result<ExitCode, String> {
     let mut mutation = Mutation::begin(&crate::state_directories()?)?;
     let directory = journal_directory(&args.journal)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
-    let plan = stores::recorded(&journal, id)?;
+    let mut plan = stores::recorded(&journal, id)?;
+    // The record holds no claim that a program excludes its store's readers, so this process qualifies each program
+    // from its own adapters, and the plan shows each refused trim before the run starts.
+    stores::qualify_reader_exclusion(&mut plan, &crate::clients::resolved_programs());
+    stores::block_trims_without_reader_exclusion(&mut plan);
     let report = stores::apply(
         &mut journal,
         &plan,
@@ -176,7 +180,11 @@ fn plan_row(entry: &Entry) -> Vec<String> {
     ]
 }
 
-fn write_plan(out: &mut impl Write, plan: &StoresPlan, saved: bool) -> io::Result<()> {
+fn write_plan(
+    out: &mut impl Write,
+    plan: &StoresPlan,
+    saved: Option<&crate::cli::JournalOption>,
+) -> io::Result<()> {
     let header = ["STORE", "MEASURED", "BUDGET", "DECISION", "DETAIL"].map(str::to_owned);
     let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
         .chain(plan.entries.iter().map(plan_row))
@@ -197,11 +205,29 @@ fn write_plan(out: &mut impl Write, plan: &StoresPlan, saved: bool) -> io::Resul
         out,
         "The plan runs {trims} trims, each through the store's own program, except that Suds evicts from Go's build cache itself. Suds changed nothing."
     )?;
-    if saved {
-        writeln!(out, "Apply the plan with: suds stores --apply {}", plan.id)
-    } else {
-        writeln!(out, "Save the plan with --save to apply it.")
+    let Some(journal) = saved else {
+        return writeln!(out, "Save the plan with --save to apply it.");
+    };
+    // The plan stands in the journal that the save named, so the command names that journal too.
+    match journal.directory.as_deref().map(|dir| dir.to_str()) {
+        None => writeln!(out, "Apply the plan with: suds stores --apply {}", plan.id),
+        Some(Some(dir)) => writeln!(
+            out,
+            "Apply the plan with: suds stores --apply {} --journal {}",
+            plan.id,
+            shell_quoted(dir)
+        ),
+        Some(None) => writeln!(
+            out,
+            "Apply the plan with: suds stores --apply {}, and the same --journal as the save",
+            plan.id
+        ),
     }
+}
+
+/// `text` as one word of a POSIX shell, inside single quotes.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn write_report(out: &mut impl Write, report: &StoresReport) -> io::Result<()> {

@@ -152,9 +152,9 @@ reaches Suds, which then kills the program's group and waits for it before
 the apply ends, and so does the deadline of a scheduled run. A process that
 leaves the group can outlive the kill. Once Suds has seen an interrupt, the
 apply starts no further query of Docker's usage. A scheduled run with the
-standing approval starts these programs too, as
-[Maintenance](maintenance.md) describes, but it reads no container engine,
-so it trims none of Docker's storage.
+standing approval passes the same boundary, which refuses each of these
+programs in this release, as [Maintenance](maintenance.md) describes. It
+reads no container engine, so it trims none of Docker's storage.
 
 The trim of pnpm reads a reference from a file's count of hard links. On a filesystem
 that clones files, such as btrfs or APFS, pnpm clones each package into a

@@ -153,6 +153,16 @@ fn write_pressure(out: &mut impl Write, reading: &Pressure) -> io::Result<()> {
     // ceiling needs to learn that the filesystem drove it, because
     // reclaiming the arena may not lower it.
     let thresholds = Thresholds::default();
+    // An incomplete reading's usage is an estimate, so it names no cause, and its line says so.
+    if !reading.complete {
+        return writeln!(
+            out,
+            "{level}: an estimated {} of {} at {}, from an incomplete reading, and {limit}",
+            format_bytes(reading.usage_bytes),
+            format_bytes(reading.ceiling_bytes),
+            reading.observed_at
+        );
+    }
     let filesystem_drives = reading.filesystem_level(thresholds) > reading.arena_level(thresholds);
     if let (true, Some(capacity), Some(available)) = (
         filesystem_drives,

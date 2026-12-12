@@ -314,8 +314,9 @@ pub struct Trim {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<(String, String)>,
     /// Whether the program proves that no other process reads or writes an entry that it removes. The boundary of
-    /// every store mutation refuses a trim without that proof, and no adapter of this release has one.
-    #[serde(default)]
+    /// every store mutation refuses a trim without that proof, and no adapter of this release has one. A saved plan
+    /// carries no such claim, so the process that applies it qualifies each program from its own adapters again.
+    #[serde(skip)]
     pub excludes_readers: bool,
 }
 
@@ -2736,7 +2737,7 @@ pub struct Boundary<'a> {
 }
 
 /// Marks each trim of `plan` whose store `programs` names among those whose program excludes its readers.
-fn qualify_reader_exclusion(plan: &mut StoresPlan, programs: &Programs) {
+pub fn qualify_reader_exclusion(plan: &mut StoresPlan, programs: &Programs) {
     for entry in &mut plan.entries {
         if let Decision::Trim { trim } = &mut entry.decision {
             trim.excludes_readers = programs.excluding_readers.contains(&entry.id);

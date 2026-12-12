@@ -81,8 +81,11 @@ nothing without `--apply`. The journal records each run, and
   the Cargo build state of a built checkout into a new one. A clone shares
   its blocks with its source, so it occupies almost no space →
   [seeding guide](docs/guides/seed.md)
-- **Holds stores to budgets**: the `suds stores` command trims the stores of
-  Go, pnpm, ccache, mise, and Docker through each store's own program →
+- **Holds stores to budgets**: the `suds stores` command measures the stores
+  of Go, pnpm, ccache, mise, and Docker against their budgets and evicts
+  from Go's build cache. It plans each other trim through the store's own
+  program, and refuses each such trim in this release, since no program
+  proves that it excludes the store's readers →
   [store budgets guide](docs/guides/stores.md)
 - **Keeps a ceiling without a person**: the `suds maintain` command
   measures on a schedule and records the pressure against the ceiling. A

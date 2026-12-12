@@ -1500,6 +1500,8 @@ fn maintain_locked(
     // back the reclamation.
     let helper_runner = crate::helper::HelperRunner::new(crate::helper::HelperPolicy {
         tracker: Some(Arc::clone(&tracker)),
+        // The run's tracker holds the run's one launch limit, so its refusals reach the report.
+        max_launches: None,
         ..crate::helper::HelperPolicy::for_maintenance(Arc::clone(&budget.cancel), budget.deadline)
     });
     let bounded_git = context.git.clone().with_runner(Arc::clone(&helper_runner));

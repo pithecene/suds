@@ -2650,7 +2650,7 @@ fn stale_ccache(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
     let log = root.join("ccache.log");
     let ccache = programs.join("ccache");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\necho \"$*\" >> \"{}\"\n/bin/rm -f \"$2\"/stale-*\n",
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\necho \"$*\" >> \"{}\"\n/bin/rm -f \"$CCACHE_DIR\"/stale-*\n",
         log.display()
     );
     support::program(&ccache, &script, "755");
@@ -2700,7 +2700,7 @@ fn a_pending_trim_runs_the_store_program() {
     assert_eq!(outcome.store, "ccache.cache");
     assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
     let logged = fs::read_to_string(&log).unwrap();
-    assert!(logged.starts_with("--trim-dir "), "{logged}");
+    assert!(logged.starts_with("--cleanup"), "{logged}");
     assert!(!store.join("stale-a").exists());
     let left = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions());
     assert!(left.unwrap().is_empty());
@@ -2776,7 +2776,7 @@ fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
         Some(TrimState::Freed),
         "{trims:?}"
     );
-    assert!(fs::read_to_string(&log).unwrap().starts_with("--trim-dir "));
+    assert!(fs::read_to_string(&log).unwrap().starts_with("--cleanup"));
     assert!(!store.join("stale-a").exists());
 }
 
@@ -2821,7 +2821,7 @@ fn a_pending_store_that_spends_the_budget_leaves_an_earlier_trim_done() {
         "{:?}",
         run.stores
     );
-    assert!(fs::read_to_string(&log).unwrap().starts_with("--trim-dir "));
+    assert!(fs::read_to_string(&log).unwrap().starts_with("--cleanup"));
     assert!(
         suds_core::state::read_pending_evictions(&path)
             .unwrap()

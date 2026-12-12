@@ -20,7 +20,7 @@ would run, and changes nothing.
 | `go.build-cache` | 10 GiB | Suds evicts entries itself | The least recently used entries beyond the budget |
 | `go.module-cache` | 10 GiB | `go clean -modcache` | Every downloaded module |
 | `pnpm.store` | 10 GiB | `pnpm store prune --store-dir DIR --config.use-node-version= --config.update-notifier=false` | Each package file that no project holds by a hard link |
-| `ccache.cache` | 10 GiB | `ccache --trim-dir DIR --trim-max-size SIZE` | The least recently used results beyond the budget |
+| `ccache.cache` | 10 GiB | `CCACHE_DIR=DIR CCACHE_MAXSIZE=SIZE ccache --cleanup` | The least recently used results beyond the budget |
 | `mise.installs` | 20 GiB | `mise prune --yes` | Each tool version that no tracked configuration names |
 | `conan.cache` | 20 GiB | `conan cache clean "*" --build --temp` | The build folders and the temporaries of every package |
 | `uv.cache` | 10 GiB | `uv cache prune` | Each entry that uv no longer reaches |
@@ -31,10 +31,12 @@ would run, and changes nothing.
 | `docker.anonymous-volumes` | 1 GiB | `docker volume prune --force` | Each anonymous volume that no container uses |
 
 Each command names the store that Suds measured. The commands of Go,
-mise, Conan, uv, pip, and npm receive it in `GOCACHE`, `GOMODCACHE`,
-`MISE_DATA_DIR`, `CONAN_HOME`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, or
-`npm_config_cache`, and the commands of pnpm and ccache receive it as an
-argument. Each command runs in the root directory, so no project's
+mise, Conan, uv, pip, npm, and ccache receive it in `GOCACHE`,
+`GOMODCACHE`, `MISE_DATA_DIR`, `CONAN_HOME`, `UV_CACHE_DIR`,
+`PIP_CACHE_DIR`, `npm_config_cache`, or `CCACHE_DIR`, and the command of
+pnpm receives it as an argument. ccache receives the budget in
+`CCACHE_MAXSIZE` for that run alone, so its configuration stays as it
+was. Each command runs in the root directory, so no project's
 configuration redirects it to another store. Docker's own builder bounds
 its cache with `--keep-storage`, and the buildx builder bounds it with
 `--max-used-space`, so Suds reads the command's help to choose.
@@ -81,7 +83,7 @@ installations of one version, the first by its path.
 
 The program states its own layout under the store's configuration: pnpm
 names its store's directory, Conan 2 alone reads the database beneath `p`,
-and ccache 4.4 brought the trim's options. A trim of pnpm acts on its own
+and Suds admits ccache 4.4 and later. A trim of pnpm acts on its own
 layout, so where a store holds `v10` and `v11`, the plan names the layout
 that no selected pnpm serves. A store without any installed tool reads as
 unavailable, with its measure and the missing tool. A tool that stands but
@@ -145,8 +147,8 @@ Suds reports these stores and trims none of them:
   own stores, and vcpkg offers no trim. `bazel clean --expunge` removes one
   workspace's output base, and Bazel offers no trim of them all.
 - A store whose directory lacks its program's marker has no proven owner.
-  ccache tags each of its first-level directories, `0` to `f`, with
-  `CACHEDIR.TAG`, so a ccache store needs one of those tags.
+  ccache writes `CACHEDIR.TAG` into the first-level directories, `0` to
+  `f`, that it fills, so a ccache store needs one of those tags.
 - A named Docker volume that no container uses may hold data that nothing
   regenerates. The plan lists each one as `awaits_person`, and Suds removes
   none.

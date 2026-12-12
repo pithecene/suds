@@ -143,7 +143,7 @@ impl Stubs {
             // Each line holds the stub's arguments, the variables that bind
             // it to a fixture store, and its working directory.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then if [ \"$5\" = --config.use-node-version= ] && [ \"$6\" = --config.update-notifier=false ]; then echo \"$4/v10\"; exit 0; fi; echo 'a layout question without the settings that keep pnpm from fetching' >&2; exit 1; fi\nhere=$(/usr/bin/dirname \"$0\")\nroot=$(/bin/cat \"$here/stores-root\")\nlog=$(/bin/cat \"$here/log-path\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars| $(pwd)\" >> \"$log\"\necho refused >&2\nexit {status}\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = store ] && [ \"$2\" = path ]; then if [ \"$5\" = --config.use-node-version= ] && [ \"$6\" = --config.update-notifier=false ]; then echo \"$4/v10\"; exit 0; fi; echo 'a layout question without the settings that keep pnpm from fetching' >&2; exit 1; fi\nhere=$(/usr/bin/dirname \"$0\")\nroot=$(/bin/cat \"$here/stores-root\")\nlog=$(/bin/cat \"$here/log-path\")\nvars=$(/usr/bin/env | /usr/bin/grep -E '^(CCACHE_DIR|GOCACHE|GOMODCACHE|MISE_DATA_DIR|CONAN_HOME|UV_CACHE_DIR|PIP_CACHE_DIR|npm_config_cache)=' | while IFS= read -r line; do case \"${{line#*=}}\" in (\"$root\"/*|\"$root\") echo \"$line\";; esac; done | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\nsize=$(/usr/bin/env | /usr/bin/grep -E '^CCACHE_MAXSIZE=' | /usr/bin/tr '\\n' ' ')\necho \"{name} $* | $vars$size| $(pwd)\" >> \"$log\"\necho refused >&2\nexit {status}\n",
             );
             // The stubs of npm and pnpm are JavaScript entry points that the stub of Node runs, as installations hold them.
             match name {
@@ -518,7 +518,9 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
                 "pnpm store prune --store-dir {} --config.use-node-version= --config.update-notifier=false | | /",
                 stubs.pnpm_store().display()
             ),
-            format!("ccache --trim-dir {stores}/ccache.cache --trim-max-size 10485760Ki | | /"),
+            format!(
+                "ccache --cleanup | CCACHE_DIR={stores}/ccache.cache CCACHE_MAXSIZE=10485760Ki | /"
+            ),
             format!("mise prune --yes | MISE_DATA_DIR={stores} | /"),
             format!("conan cache clean * --build --temp | CONAN_HOME={stores}/conan.cache | /"),
             format!("uv cache prune | UV_CACHE_DIR={stores}/uv.cache | /"),
@@ -3182,6 +3184,8 @@ fn a_pending_trim_of_a_store_that_lost_its_marker_is_blocked() {
         Decision::Blocked { reason } => assert!(reason.contains("_cacache"), "{reason}"),
         other => panic!("{other:?}"),
     }
+    // The record's size is an earlier slice's, so the refused store keeps none and the report states no deficit.
+    assert_eq!(plan.entries[0].measured_bytes, None);
 }
 
 /// A binding that the run's stop cuts short reads as stopped, not as a program that failed its checks.
@@ -3207,4 +3211,242 @@ fn a_binding_that_the_run_stopped_reads_as_stopped() {
         Decision::Stopped { .. } => {}
         other => panic!("{other:?}"),
     }
+}
+
+/// A selection question that the run's launch limit refused says nothing of the program, so the binding reads as
+/// stopped by the run's budget, not as a fault of the installation.
+#[test]
+fn a_binding_whose_question_the_launch_limit_refused_reads_as_stopped() {
+    let stubs = Stubs::new();
+    let programs = stubs.programs();
+    let present = StoreStatus::Present;
+    let mut plan = plan_unbound(
+        &scan(vec![store("ccache.cache", Ecosystem::Ccache, 20, present)]),
+        &programs,
+        NOW,
+    );
+    let tracker = BudgetTracker::new(Budget::default());
+    tracker.limit_launches(1);
+    let spent = suds_core::helper::HelperRunner::new(suds_core::helper::HelperPolicy {
+        tracker: Some(Arc::clone(&tracker)),
+        ..suds_core::helper::HelperPolicy::default()
+    })
+    .run(suds_core::helper::HelperSpec {
+        operation: "spend the allowance".to_owned(),
+        program: PathBuf::from("/usr/bin/true"),
+        args: Vec::new(),
+        current_dir: None,
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+        stdin: None,
+    });
+    assert!(spent.is_ok(), "{spent:?}");
+    ProgramSelection::with_tracker(&programs, &tracker).bind(&mut plan, &programs);
+    match decision(&plan, "ccache.cache") {
+        Decision::Stopped { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(!tracker.is_stopped());
+}
+
+/// A trim of a local ccache through the ccache that `SUDS_TEST_CCACHE` names brings its results under a budget above
+/// nothing. ccache keeps an inode cache in `tmp`, which its limit does not count, so the test counts the results. A stub accepts any command, so only the real program shows that ccache trims a local cache this way. The
+/// test does nothing where the variable names no program.
+#[test]
+fn a_real_ccache_trims_its_local_cache_to_the_budget() {
+    use suds_core::development::Environment;
+    let Some(ccache) = std::env::var_os("SUDS_TEST_CCACHE").map(PathBuf::from) else {
+        eprintln!("SUDS_TEST_CCACHE names no ccache, so the test does nothing");
+        return;
+    };
+    let temporary = TempDir::new().unwrap();
+    let root = fs::canonicalize(temporary.path()).unwrap();
+    let store = root.join("ccache");
+    fs::create_dir_all(&store).unwrap();
+    for n in 0..12 {
+        let source = root.join(format!("unit{n}.c"));
+        // Each object holds about 16 KiB, so twelve of them exceed the budget.
+        let text = format!(
+            "const char unit{n}_data[16384] = {{ {n} }};\nint unit{n}(void) {{ return unit{n}_data[0]; }}\n"
+        );
+        fs::write(&source, text).unwrap();
+        let compiled = Command::new(&ccache)
+            .args(["cc", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(root.join(format!("unit{n}.o")))
+            .env("CCACHE_DIR", &store)
+            .status()
+            .unwrap();
+        assert!(compiled.success());
+    }
+    let budget = 64 * 1024;
+    let (device, inode) = directory_identity(&store).unwrap();
+    let pending = suds_core::state::PendingEviction {
+        id: "ccache.cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(store.clone()),
+        device,
+        inode,
+        measured_bytes: GIB,
+        measured_at: "2033-05-18T03:33:20Z".to_owned(),
+    };
+    let environment = Environment {
+        home: Some(root.clone()),
+        variables: [("CCACHE_DIR".to_owned(), store.as_os_str().to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    let mut budgets = Budgets::default();
+    budgets.set("ccache.cache", budget);
+    let stubs = Stubs::new();
+    let mut programs = stubs.programs();
+    programs.ccache = ccache;
+    let engine = engine();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut plan = plan_pending(
+        &[pending],
+        &environment,
+        &Inputs {
+            budgets: &budgets,
+            programs: &programs,
+            engine: &engine,
+            builder_budget_option: "",
+            idle_seconds: 3600,
+            now: i64::try_from(now).unwrap() + 86_400,
+        },
+    );
+    plan.entries[0].measured_bytes =
+        Some(suds_core::stores::measure_after(&plan.entries[0], &programs.docker).unwrap());
+    assert!(
+        plan.entries[0].measured_bytes.unwrap() > budget,
+        "{:?}",
+        plan.entries[0]
+    );
+    suds_core::stores::bind_programs(&mut plan, &programs);
+    assert!(
+        matches!(plan.entries[0].decision, Decision::Trim { .. }),
+        "{:?}",
+        plan.entries[0].decision
+    );
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let tracker = BudgetTracker::new(Budget::default());
+    let report = suds_core::stores::apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |entry| suds_core::stores::measure_after(entry, &programs.docker),
+    )
+    .unwrap();
+    let outcome = &report.stores[0];
+    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
+    assert!(outcome.after_bytes < outcome.measured_bytes, "{outcome:?}");
+    assert!(
+        results_bytes(&store) <= budget,
+        "{} bytes of results remain",
+        results_bytes(&store)
+    );
+}
+
+/// The bytes of the results in the ccache store at `store`: each file but the inode cache in `tmp`, the statistics,
+/// and the tags.
+fn results_bytes(store: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![store.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() && path != store.join("tmp") {
+                pending.push(path);
+            } else if kind.is_file()
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some("stats" | "CACHEDIR.TAG" | "ccache.conf")
+                )
+            {
+                total += entry.metadata().unwrap().len();
+            }
+        }
+    }
+    total
+}
+
+/// A successful `go clean -modcache` removes the module cache's directory itself, so the trim reads as freed with
+/// nothing left, not as a failed measure.
+#[test]
+fn a_module_cache_that_go_removed_whole_reads_as_freed() {
+    use suds_core::development::Environment;
+    let temporary = TempDir::new().unwrap();
+    let root = fs::canonicalize(temporary.path()).unwrap();
+    let store = root.join("gomod");
+    fs::create_dir_all(store.join("cache/download")).unwrap();
+    fs::write(store.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
+    let go = root.join("go");
+    program(&go, "#!/bin/sh\n/bin/rm -rf \"$GOMODCACHE\"\n", "755");
+    let (device, inode) = directory_identity(&store).unwrap();
+    let pending = suds_core::state::PendingEviction {
+        id: "go.module-cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(store.clone()),
+        device,
+        inode,
+        measured_bytes: GIB,
+        measured_at: "2033-05-18T03:33:20Z".to_owned(),
+    };
+    let environment = Environment {
+        home: Some(root.clone()),
+        variables: [("GOMODCACHE".to_owned(), store.as_os_str().to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    let mut budgets = Budgets::default();
+    budgets.set("go.module-cache", 0);
+    let stubs = Stubs::new();
+    let mut programs = stubs.programs();
+    programs.go = go;
+    let engine = engine();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut plan = plan_pending(
+        &[pending],
+        &environment,
+        &Inputs {
+            budgets: &budgets,
+            programs: &programs,
+            engine: &engine,
+            builder_budget_option: "",
+            idle_seconds: 3600,
+            now: i64::try_from(now).unwrap() + 86_400,
+        },
+    );
+    plan.entries[0].measured_bytes =
+        Some(measure_after(&plan.entries[0], &programs.docker).unwrap());
+    bind_programs(&mut plan, &programs);
+    assert!(
+        matches!(plan.entries[0].decision, Decision::Trim { .. }),
+        "{:?}",
+        plan.entries[0].decision
+    );
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let tracker = BudgetTracker::new(Budget::default());
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &tracker,
+        true,
+        &mut |entry| measure_after(entry, &programs.docker),
+    )
+    .unwrap();
+    let outcome = &report.stores[0];
+    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
+    assert_eq!(outcome.after_bytes, Some(0), "{outcome:?}");
+    assert!(!store.exists());
 }

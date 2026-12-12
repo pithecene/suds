@@ -890,4 +890,22 @@ mod tests {
         assert_eq!((tracker.launches(), tracker.refused_launches()), (1, 1));
         assert_eq!((second.launches(), second.refused_launches()), (0, 1));
     }
+
+    /// A runner without a limit of its own meets the tracker's limit alone, and the tracker counts its refusal.
+    #[test]
+    fn a_single_runner_at_the_tracker_limit_is_refused_and_counted() {
+        let tracker = budget::BudgetTracker::new(budget::Budget::default());
+        tracker.limit_launches(1);
+        let runner = HelperRunner::new(HelperPolicy {
+            tracker: Some(Arc::clone(&tracker)),
+            ..HelperPolicy::default()
+        });
+        assert!(runner.run(true_spec()).unwrap().status.success());
+        let refused = runner.run(true_spec());
+        assert!(
+            matches!(refused, Err(HelperError::BudgetExhausted { .. })),
+            "{refused:?}"
+        );
+        assert_eq!((tracker.launches(), tracker.refused_launches()), (1, 1));
+    }
 }

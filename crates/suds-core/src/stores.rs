@@ -305,6 +305,9 @@ pub struct Trim {
     /// program acts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<NativePath>,
+    /// Each variable that sets a value of the command other than a path, such as the size that it trims to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<(String, String)>,
 }
 
 /// A directory that a plan bound by its path and its identity, or by its absence where no directory stood there.
@@ -367,7 +370,14 @@ impl Trim {
             entry: None,
             directories: Vec::new(),
             layout: None,
+            settings: Vec::new(),
         }
+    }
+
+    /// Sets `variable` to `value` for the program, where the value names no path.
+    fn setting(mut self, variable: &str, value: String) -> Self {
+        self.settings.push((variable.to_owned(), value));
+        self
     }
 
     fn with(mut self, variable: &str, path: &Path) -> Self {
@@ -446,7 +456,12 @@ impl Trim {
         let variables = self
             .environment
             .iter()
-            .map(|(name, path)| format!("{name}={}", path.display()));
+            .map(|(name, path)| format!("{name}={}", path.display()))
+            .chain(
+                self.settings
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}")),
+            );
         let arguments = self.arguments.iter().map(|argument| match argument {
             Argument::Word(text) => text.clone(),
             Argument::Path(path) => path.display(),
@@ -476,6 +491,11 @@ impl Trim {
                 .chain(self.environment.iter().map(|(name, path)| {
                     (OsString::from(name), path.as_path().as_os_str().to_owned())
                 }))
+                .chain(
+                    self.settings
+                        .iter()
+                        .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+                )
                 .collect();
         Some(HelperSpec {
             operation: "store trim".to_owned(),
@@ -598,9 +618,10 @@ impl Trim {
             return Err(TrimFailure::Refused(reason));
         }
         // A stop of the run's budget during the layout's question holds the trim as stopped, whatever the question
-        // answered.
+        // answered, as does a launch of the question that the run's launch limit refused.
+        let refused_before = tracker.refused_launches();
         let layout = self.layout_refusal(tracker);
-        if tracker.is_stopped() {
+        if tracker.is_stopped() || tracker.refused_launches() != refused_before {
             return Err(TrimFailure::Stopped(
                 "the run's budget stopped before the trim started".to_owned(),
             ));
@@ -811,18 +832,16 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
             ],
             "each package file that no project holds by a hard link",
         ),
-        // The program reads a size without a unit in gibibytes, so the
-        // adapter states the budget in kibibytes.
+        // A local cache refuses the remote cleanup `--trim-dir`, so the program cleans the cache that `CCACHE_DIR` names
+        // to the size that `CCACHE_MAXSIZE` states for this run alone, which changes no configuration. The program
+        // reads a size without a unit in gibibytes, so the adapter states the budget in kibibytes.
         "ccache.cache" => Trim::new(
             &programs.ccache,
-            vec![
-                word("--trim-dir"),
-                native(path?),
-                word("--trim-max-size"),
-                word(&format!("{}Ki", budget / 1024)),
-            ],
+            vec![word("--cleanup")],
             "the least recently used results beyond the budget",
-        ),
+        )
+        .with("CCACHE_DIR", path?)
+        .setting("CCACHE_MAXSIZE", format!("{}Ki", budget / 1024)),
         "mise.installs" => Trim::new(
             &programs.mise,
             vec![word("prune"), word("--yes")],
@@ -988,32 +1007,6 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
     usage_of_answer(docker, &output.status, &output.stdout, &output.stderr)
 }
 
-/// Asks the container engine for its disk usage under the budget of `tracker`, so a maintenance run charges the
-/// question to its launch allowance and its deadline ends it.
-fn engine_usage_with_tracker(
-    docker: &Path,
-    tracker: &Arc<BudgetTracker>,
-) -> Result<EngineUsage, String> {
-    let runner = HelperRunner::new(HelperPolicy {
-        tracker: Some(Arc::clone(tracker)),
-        ..HelperPolicy::default()
-    });
-    let output = runner
-        .run(HelperSpec {
-            operation: "container engine usage".to_owned(),
-            program: docker.to_path_buf(),
-            args: ["system", "df", "--verbose", "--format", "{{json .}}"]
-                .into_iter()
-                .map(OsString::from)
-                .collect(),
-            current_dir: None,
-            env_set: Vec::new(),
-            env_remove: Vec::new(),
-            stdin: None,
-        })
-        .map_err(|err| format!("could not run {}: {err}", docker.display()))?;
-    usage_of_answer(docker, &output.status, &output.stdout, &output.stderr)
-}
 
 /// The engine's usage from its answer to `system df`.
 fn usage_of_answer(
@@ -1352,10 +1345,14 @@ pub fn plan_pending(
                     }
                 }
             };
+            // The record's size only scheduled the work, and the run measures each store that it may trim again. A store
+            // that the plan refuses keeps no size, so the report states no deficit from an earlier slice's measure.
+            let measured_bytes = matches!(decision, Decision::Trim { .. } | Decision::Evict { .. })
+                .then_some(store.measured_bytes);
             Entry {
                 id: store.id.clone(),
                 path: Some(store.path.clone()),
-                measured_bytes: Some(store.measured_bytes),
+                measured_bytes,
                 budget_bytes: budget,
                 identity: Some((store.device, store.inode)),
                 marker_identity,
@@ -1898,6 +1895,11 @@ impl ProgramSelection {
         let Decision::Trim { trim } = &entry.decision else {
             return;
         };
+        // A question that the run's launch limit refused says nothing of the program either.
+        let refused_before = self
+            .tracker
+            .as_ref()
+            .map(|tracker| tracker.refused_launches());
         let store = entry.path.as_ref().map(|path| path.as_path().to_path_buf());
         let measured = Measured {
             store: entry.identity,
@@ -1908,10 +1910,9 @@ impl ProgramSelection {
                 Ok(trim) => Decision::Trim { trim },
                 // A question that the run's stop cut short says nothing of the program.
                 Err(reason)
-                    if self
-                        .tracker
-                        .as_ref()
-                        .is_some_and(|tracker| tracker.is_stopped()) =>
+                    if self.tracker.as_ref().is_some_and(|tracker| {
+                        tracker.is_stopped() || Some(tracker.refused_launches()) != refused_before
+                    }) =>
                 {
                     Decision::Stopped { reason }
                 }
@@ -2138,7 +2139,7 @@ fn serves_layout(
                 ))
             }
         }
-        // The trim's options `--trim-dir` and `--trim-max-size` arrived in ccache 4.4.
+        // The adapter admits ccache 4.4 and later.
         ("ccache.cache", _) => {
             let answer = ask(runner, program, &[OsStr::new("--version")], variables)?;
             let version = stated_version(&answer, "ccache version ")
@@ -2147,7 +2148,7 @@ fn serves_layout(
                 Ok(None)
             } else {
                 Err(format!(
-                    "it is ccache {version:?}, and the trim's options arrived in ccache 4.4"
+                    "it is ccache {version:?}, and the adapter admits ccache 4.4 and later"
                 ))
             }
         }
@@ -2921,9 +2922,25 @@ pub(crate) fn measure_after_with_tracker(
     tracker: &Arc<BudgetTracker>,
 ) -> Result<u64, String> {
     if let Some(path) = &entry.path {
+        // A successful `go clean -modcache` removes the cache's directory itself, so its absence after the trim is a
+        // store emptied, and Suds confirms that absence rather than reading it as a failed measure.
+        if entry.id == "go.module-cache" {
+            match fs::symlink_metadata(path.as_path()) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(err) => {
+                    return Err(format!(
+                        "could not read {} after the trim: {err}",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
         return measure_directory(path.as_path(), tracker, "after the trim");
     }
-    let usage = engine_usage_with_tracker(docker, tracker)?;
+    // Only a person's run trims the container engine, and it reads the engine's usage after the trim as it read it
+    // before, so both measures meet the same limits.
+    let usage = engine_usage(docker)?;
     Ok(match entry.id.as_str() {
         DOCKER_IMAGES => usage.images,
         DOCKER_BUILD_CACHE => usage.build_cache,

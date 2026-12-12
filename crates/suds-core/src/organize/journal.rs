@@ -263,8 +263,10 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// A run without a step refused nothing, so it completes, as a scheduled installation without a step does. A
+    /// reclaim whose plan holds nothing then reads as complete in the journal, and not as a refusal.
     pub fn from_counts(succeeded: usize, total: usize) -> Self {
-        if succeeded == total && total > 0 {
+        if succeeded == total {
             RunStatus::Complete
         } else if succeeded > 0 {
             RunStatus::Partial
@@ -1213,7 +1215,15 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Event, Journal, JournalError, read};
+    use super::{Event, Journal, JournalError, RunStatus, read};
+
+    #[test]
+    fn a_run_without_a_step_completes_and_one_whose_steps_all_fail_is_refused() {
+        assert_eq!(RunStatus::from_counts(0, 0), RunStatus::Complete);
+        assert_eq!(RunStatus::from_counts(2, 2), RunStatus::Complete);
+        assert_eq!(RunStatus::from_counts(1, 2), RunStatus::Partial);
+        assert_eq!(RunStatus::from_counts(0, 2), RunStatus::Refused);
+    }
 
     #[test]
     fn appends_records_in_sequence_and_reads_them_back() {

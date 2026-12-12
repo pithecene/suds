@@ -2525,7 +2525,83 @@ fn a_launch_limit_refusal_in_verification_leaves_the_checkout_in_place() {
         .find(|r| r.path.as_path() == fixture.linked)
         .unwrap();
     assert!(!removal.removed);
-    assert!(removal.refusal.is_some(), "{removal:?}");
+    assert!(
+        removal
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("launch limit of 0 reached")),
+        "{removal:?}"
+    );
     assert!(!removal.stopped_by_run, "{removal:?}");
     assert_eq!(tracker.stop_cause(), None);
+}
+
+/// A termination signal that ends the wait for the registry's lock is the run's stop, though the run's own flag stays
+/// clear: the executor reads the cause from the lock's outcome, not from its flag.
+#[test]
+fn a_termination_signal_during_the_lock_wait_reads_as_the_run_stop() {
+    support::run_alone("a_termination_signal_during_the_lock_wait_alone");
+}
+
+#[test]
+#[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
+fn a_termination_signal_during_the_lock_wait_alone() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use suds_core::budget::{Budget, BudgetTracker, StopCause};
+    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
+
+    if std::env::var_os(support::ALONE).is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.record(&fixture.linked, registry::Event::Released);
+    let plan = fixture.plan(&nobody(), false);
+    assert_eq!(find(&plan, &fixture.linked).decision, Decision::Remove);
+    let tracker = BudgetTracker::new(Budget::default());
+    let bounds = ExecutionBounds {
+        tracker: Arc::clone(&tracker),
+        lock_timeout: std::time::Duration::from_secs(2),
+        max_entries_per_candidate: None,
+    };
+    let mut signal = |_: &suds_core::reclaim::plan::Candidate| {
+        suds_core::helper::request_global_cancel();
+    };
+    let registry_path = fixture.registry();
+    let mut journal = open_journal(&fixture.journal);
+    let report = apply_with_bounds(
+        &mut journal,
+        &plan,
+        Conditions {
+            authority: Authority::Person,
+            observe: &mut nobody,
+            registry: &mut || fixture.standings(),
+            registry_path: Some(&registry_path),
+            git: &Git::default(),
+            now: now() + 2 * IDLE_SECONDS,
+        },
+        ApplyHooks {
+            before_lock: Some(&mut signal),
+            under_lock_before_remove: None,
+            before_removal: None,
+        },
+        Some(&bounds),
+    )
+    .unwrap();
+    assert!(!tracker.cancel_flag().load(Ordering::Acquire));
+    assert!(fixture.linked.exists());
+    let removal = report
+        .removals
+        .iter()
+        .find(|r| r.path.as_path() == fixture.linked)
+        .unwrap();
+    assert!(
+        removal
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("cancelled waiting for coordination lock")),
+        "{removal:?}"
+    );
+    assert!(removal.stopped_by_run, "{removal:?}");
+    assert_eq!(tracker.stop_cause(), Some(StopCause::Cancelled));
 }

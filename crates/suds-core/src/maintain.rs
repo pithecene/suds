@@ -1634,7 +1634,14 @@ fn maintain_locked(
                 true,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
                 &mut |entry| {
-                    trim_gate(context, &tracker, &mut registry_lock, entry)?;
+                    store_gate(
+                        context.directories,
+                        context.environment,
+                        &tracker,
+                        true,
+                        &mut registry_lock,
+                        entry,
+                    )?;
                     observation.before_removal(&|pass| counted_entry(pass, entry))
                 },
             )
@@ -1821,7 +1828,14 @@ fn run_pending_evictions(
     // The phase holds the registry's lock from each trim's final check through its program's end.
     let mut registry_lock = None;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        trim_gate(context, tracker, &mut registry_lock, entry)?;
+        store_gate(
+            context.directories,
+            context.environment,
+            tracker,
+            true,
+            &mut registry_lock,
+            entry,
+        )?;
         if let Some((cursor_path, cursor, judged)) = &own
             && !marked
             && counted_entry(judged, entry)?
@@ -1855,11 +1869,19 @@ fn run_pending_evictions(
     Ok((Some(report), marked))
 }
 
+/// The stores whose program excludes the store's readers while it removes, as its own documentation states: ccache
+/// runs the same cleanup within each compilation that stores a result, so its removals run beside concurrent builds by
+/// design, and `uv cache prune` makes in-use checks unless `--force` asks it not to.
+const EXCLUDES_ITS_READERS: [&str; 2] = ["ccache.cache", "uv.cache"];
+
+/// The stores whose trim removes every entry of the store, as the guide's table of stores states.
+const REMOVES_THE_WHOLE_STORE: [&str; 3] = ["go.module-cache", "pip.cache", "npm.cache"];
+
 /// The registry's coordination lock, which a phase of trims holds from each trim's final check through its program's
 /// end, so no client registers a checkout that a running trim could reach. A lock that Suds cannot take refuses every
 /// trim of the phase.
 fn lock_registry_for_trims(
-    context: &Context<'_>,
+    directories: &Directories,
     tracker: &Arc<BudgetTracker>,
 ) -> Result<registry::CoordinationLock, String> {
     // The wait ends with the run's budget too, so a run with moments left spends no more on the lock.
@@ -1868,20 +1890,24 @@ fn lock_registry_for_trims(
         wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now()));
     }
     registry::lock_bounded(
-        &context.directories.registry(),
+        &directories.registry(),
         tracker.cancel_flag(),
         wait,
         "store trims",
     )
 }
 
-/// Checks, immediately before a trim's program starts and under the registry's lock `registry`, that the trim may run:
+/// The boundary of every mutation of a store, a scheduled run's and a person's alike. It checks, immediately before a
+/// trim's program starts and under the registry's lock `registry`, which it takes at its first trim, that the trim may
+/// run:
 /// no checkout that a client holds contains the store or lies inside it, and the store still has the layout that its
 /// program writes, with the marker that the plan bound. A marker that vanished while an earlier trim ran, or a
 /// registry that Suds cannot read, holds the trim.
-fn trim_gate(
-    context: &Context<'_>,
+pub fn store_gate(
+    directories: &Directories,
+    environment: &development::Environment,
     tracker: &Arc<BudgetTracker>,
+    unattended: bool,
     registry: &mut Option<Result<registry::CoordinationLock, String>>,
     entry: &stores::Entry,
 ) -> Result<(), String> {
@@ -1891,7 +1917,7 @@ fn trim_gate(
         // measured as a trim does.
         stores::Decision::Evict { .. } => {
             return invalidate_pressure(
-                &context.directories.pressure(),
+                &directories.pressure(),
                 entry.measured_bytes.unwrap_or(u64::MAX),
             );
         }
@@ -1902,24 +1928,46 @@ fn trim_gate(
     };
     // The phase takes the lock at its first trim that reaches the gate, after the trim's preparation, and holds it
     // from that check through the end of every later program.
-    let registry = registry.get_or_insert_with(|| lock_registry_for_trims(context, tracker));
+    let registry = registry.get_or_insert_with(|| lock_registry_for_trims(directories, tracker));
     if let Err(reason) = registry {
         return Err(format!("Suds could not lock the registry: {reason}"));
     }
-    let standings = registry::reading(&context.directories.registry())?;
-    if let Some((held, _)) = registry::holder(&standings, path.as_path()) {
+    let standings = registry::reading(&directories.registry())?;
+    // The check compares the device and inode along each side's ancestry, so a bind mount, a linked parent, or another
+    // spelling of either path hides no overlap. A checkout that no longer stands holds nothing that the trim reaches,
+    // and one that Suds cannot resolve holds the trim.
+    let store_lineage = crate::coordination::lineage(path.as_path())
+        .map_err(|err| format!("could not resolve {}: {err}", path.as_path().display()))?;
+    for (held, standing) in &standings {
+        if standing.event != registry::Event::Registered {
+            continue;
+        }
+        let held_lineage = match crate::coordination::lineage(held) {
+            Ok(held_lineage) => held_lineage,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "could not resolve the held checkout {}: {err}",
+                    held.display()
+                ));
+            }
+        };
+        if crate::coordination::overlap(&store_lineage, &held_lineage) {
+            return Err(format!(
+                "a client holds the checkout {}, which overlaps the store",
+                held.display()
+            ));
+        }
+    }
+    // A program that removes the whole store would remove a checkout that no client registered inside it too.
+    if REMOVES_THE_WHOLE_STORE.contains(&entry.id.as_str())
+        && let Some(checkout) = stores::checkout_beneath(path.as_path(), tracker)?
+    {
         return Err(format!(
-            "a client holds the checkout {}, which contains the store",
-            held.display()
+            "{} lies inside the store, and the trim would remove it with the store",
+            checkout.display()
         ));
     }
-    if let Some((held, _)) = registry::held_beneath(&standings, path.as_path()) {
-        return Err(format!(
-            "a client holds the checkout {}, which lies inside the store",
-            held.display()
-        ));
-    }
-    let environment = context.environment;
     let marker = development::store_layout(environment, &entry.id, path.as_path())?;
     if entry.marker_identity.is_some() && marker != entry.marker_identity {
         return Err(format!(
@@ -1937,9 +1985,18 @@ fn trim_gate(
             ));
         }
     }
+    // A check of the processes holds at its moment alone, and a build outside the registry can open an entry after it.
+    // Only a program that excludes the store's readers itself proves that no process reads what it removes, so a run
+    // without a person trims no other store.
+    if unattended && !EXCLUDES_ITS_READERS.contains(&entry.id.as_str()) {
+        return Err(format!(
+            "the program of {} excludes none of the store's readers while it removes, so only a person's run trims it",
+            entry.id
+        ));
+    }
     // A store of unknown size could hold the whole usage.
     invalidate_pressure(
-        &context.directories.pressure(),
+        &directories.pressure(),
         entry.measured_bytes.unwrap_or(u64::MAX),
     )?;
     Ok(())

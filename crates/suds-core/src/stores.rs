@@ -2635,17 +2635,21 @@ pub struct TrimOutcome {
     pub failure: Option<String>,
 }
 
-/// Runs each trim of `plan` and measures each store again through `measure`. Each trim first asks `mutation`, which
-/// refuses it where a pass that counted the store cannot take its mark. One failure leaves the other trims to
-/// proceed, and a journal failure stops the run.
+/// Runs each trim of `plan` and measures each store again through `measure`. Each trim first passes the boundary of
+/// every store mutation, which a scheduled run's trims pass too, with the stores found in `environment`, and then asks
+/// `mutation`, which refuses it where a pass that counted the store cannot take its mark. One failure leaves the other
+/// trims to proceed, and a journal failure stops the run.
 pub fn apply(
     journal: &mut Journal,
     plan: &StoresPlan,
     authority: Authority,
     mutation: &mut Mutation,
+    environment: &Environment,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let directories = mutation.directories().clone();
+    let mut registry_lock = None;
     apply_gated(
         journal,
         plan,
@@ -2654,6 +2658,14 @@ pub fn apply(
         true,
         measure,
         &mut |entry| {
+            crate::maintain::store_gate(
+                &directories,
+                environment,
+                &tracker,
+                matches!(authority, Authority::StandingApproval),
+                &mut registry_lock,
+                entry,
+            )?;
             mutation.before_store_removal(
                 &entry.id,
                 entry.path.as_ref().map(|path| path.as_path()),
@@ -2931,6 +2943,36 @@ pub(crate) fn measure_directory(
 }
 
 /// Like [`measure_directory`], with the time of the newest change beneath `path`, in RFC 3339 form and UTC.
+/// The first checkout beneath the store at `path`, walked within `tracker`, or none. A trim that removes the whole store
+/// would remove a checkout inside it along with the store's entries, and a marker proves the store's layout, not that
+/// every entry beneath it is the store's own. A walk that could not read an entry, met a mount point, or stopped
+/// cannot exclude a checkout, so it is an error.
+pub(crate) fn checkout_beneath(
+    path: &Path,
+    tracker: &Arc<BudgetTracker>,
+) -> Result<Option<PathBuf>, String> {
+    let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
+    let (_, survey, repositories) = development::survey_tree_with(path, &mut scan, &mut |_, _| {});
+    if let Some(repository) = repositories.into_iter().next() {
+        return Ok(Some(repository));
+    }
+    if scan.is_stopped() {
+        return Err(format!(
+            "the execution budget stopped the search of {} for a checkout",
+            path.display()
+        ));
+    }
+    if !survey.is_clear() {
+        return Err(format!(
+            "Suds could not search {} for a checkout: {} entries were unreadable and {} mount points lie beneath it",
+            path.display(),
+            survey.error_count,
+            survey.skipped_mount_count
+        ));
+    }
+    Ok(None)
+}
+
 pub(crate) fn measure_directory_with_change(
     path: &Path,
     tracker: &Arc<BudgetTracker>,

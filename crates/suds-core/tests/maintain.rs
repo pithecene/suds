@@ -2914,7 +2914,7 @@ fn a_store_that_holds_a_registered_checkout_starts_no_trim() {
         outcome
             .reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("lies inside the store")),
+            .is_some_and(|reason| reason.contains("overlaps the store")),
         "{outcome:?}"
     );
     assert!(!log.exists());
@@ -2982,4 +2982,58 @@ fn a_trim_marks_the_published_reading_incomplete_before_its_program_starts() {
     let seen: suds_core::pressure::Pressure =
         serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
     assert!(!seen.complete, "{seen:?}");
+}
+
+/// A module cache that holds a checkout no client registered keeps `go clean -modcache` from starting, since the
+/// program would remove the checkout with the cache.
+#[test]
+fn a_whole_store_trim_over_an_unregistered_checkout_starts_no_program() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let gomod = root.join("gomod");
+    fs::create_dir_all(gomod.join("cache/download")).unwrap();
+    fs::write(gomod.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
+    fs::create_dir_all(gomod.join("project/.git")).unwrap();
+    fs::write(gomod.join("project/main.go"), "package main\n").unwrap();
+    let go_log = root.join("go.log");
+    let programs = root.join("programs");
+    fs::create_dir_all(&programs).unwrap();
+    let go = programs.join("go");
+    support::program(
+        &go,
+        &format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", go_log.display()),
+        "755",
+    );
+    fixture.programs.go = go;
+    fixture.programs.search = Some(programs);
+    fixture
+        .environment
+        .variables
+        .insert("GOMODCACHE".to_owned(), gomod.clone().into());
+    let meta = fs::symlink_metadata(&gomod).unwrap();
+    let pending = suds_core::state::PendingEviction {
+        id: "go.module-cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(gomod.clone()),
+        device: meta.dev(),
+        inode: meta.ino(),
+        measured_bytes: 65536,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, &[pending]).unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("go.module-cache".to_owned(), 0);
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("lies inside the store")),
+        "{outcome:?}"
+    );
+    assert!(!go_log.exists());
+    assert!(gomod.join("project/main.go").exists());
 }

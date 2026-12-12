@@ -81,6 +81,7 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         &plan,
         Authority::Person,
         &mut mutation,
+        &Environment::of_process(),
         &mut |entry| {
             // The engine's measure after a trim comes from the Docker that the plan bound, or from none, so the binding
             // must hold before and after the measure.

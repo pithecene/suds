@@ -427,6 +427,7 @@ fn reports_the_volumes_in_use_and_trims_none() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
     )
     .unwrap();
@@ -501,6 +502,7 @@ fn runs_each_program_with_its_exact_arguments_and_journals_each_trim() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
     )
     .unwrap();
@@ -686,6 +688,7 @@ fn a_command_receives_the_bytes_of_a_path_that_is_not_utf8() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -890,6 +893,7 @@ fn a_pip_trim_refuses_a_link_that_appears_after_the_plan() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -925,6 +929,7 @@ fn a_pip_trim_refuses_a_store_that_became_a_link_after_the_plan() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -962,6 +967,7 @@ fn reports_each_stores_state_apart() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |entry| {
             if entry.id == "uv.cache" {
                 Ok(entry.measured_bytes.unwrap())
@@ -1022,6 +1028,7 @@ fn a_failed_check_of_an_eviction_reads_as_blocked() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -1075,6 +1082,7 @@ fn an_unreadable_store_reads_as_not_measured() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -1106,6 +1114,7 @@ fn trim_through_shim(stubs: &Stubs, program_named: &str) -> StoresReport {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
     )
     .unwrap()
@@ -1330,6 +1339,7 @@ impl FakeMise {
             plan,
             Authority::Person,
             &mut coordinated().mutation,
+            &suds_core::development::Environment::of_process(),
             &mut |_| Ok(0),
         )
         .unwrap();
@@ -2056,6 +2066,7 @@ fn npm_runs_its_entry_point_under_its_installations_node() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -2404,6 +2415,7 @@ fn a_distribution_launcher_removed_after_the_plan_refuses_the_trim() {
         &plan,
         Authority::Person,
         &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -2889,6 +2901,7 @@ fn trim_ccache_under(root: &Path, state: &Directories, copied: &Path) -> StoresR
         &plan,
         Authority::Person,
         &mut Mutation::begin(state).unwrap(),
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap()
@@ -2980,6 +2993,7 @@ fn a_trim_that_its_checks_refuse_leaves_the_pass_unmarked() {
         &plan,
         Authority::Person,
         &mut Mutation::begin(&state).unwrap(),
+        &suds_core::development::Environment::of_process(),
         &mut |_| Ok(0),
     )
     .unwrap();

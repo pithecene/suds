@@ -128,9 +128,13 @@ another. Each reading says in its `enforced` field whether a filesystem
 limit enforces the ceiling, as [Arena](arena.md) describes.
 
 With the owner's standing approval in the settings, `maintain` reclaims
-derived state and trims the
-stores. The journal records the standing approval as the run's authority.
-Suds evicts from Go's build cache itself, and each other store's own
+derived state and trims the stores whose own program excludes their
+readers while it removes: ccache, whose compilations run the same
+cleanup beside each other, and uv, whose `cache prune` checks that no
+process uses the cache. A check of the processes holds at its moment
+alone, so the run trims no other store; `suds stores --apply` trims
+those for a person. The journal records the standing approval as the
+run's authority. Suds evicts from Go's build cache itself, and each other store's own
 program trims that store. A trim's program runs in a process group of its
 own under the run's budget: the run's deadline or its cancellation kills
 the group, so a trim cannot hold the run past its budget. Such a trim

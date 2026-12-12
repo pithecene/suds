@@ -1016,27 +1016,30 @@ impl Marker {
         }
     }
 
-    /// Whether the marker stands beneath `store` with its kind. Each component of its path must be a directory of its
-    /// own, and the last one a file or a directory as the marker states: a symbolic link names an entry elsewhere, so
-    /// it proves nothing about the store's own layout. An entry that Suds cannot read is an error, not a missing marker.
-    fn stands(&self, store: &Path) -> io::Result<bool> {
-        let mut current = store.to_path_buf();
+    /// Whether the marker stands beneath the opened store `store` with its kind. Each component of its path opens
+    /// beneath the directory above it without following a link, and the last one is a file or a directory as the
+    /// marker states: a symbolic link names an entry elsewhere, so it proves nothing about the store's own layout, and
+    /// a directory replaced during the walk cannot lead it outside the store. An entry that Suds cannot read is an
+    /// error, not a missing marker.
+    fn stands(&self, store: &std::os::fd::OwnedFd) -> io::Result<bool> {
+        use rustix::fs::{AtFlags, FileType};
         let components: Vec<_> = Path::new(&self.path).components().collect();
+        let mut descriptor = store.try_clone()?;
         for (position, component) in components.iter().enumerate() {
-            current.push(component);
-            let metadata = match fs::symlink_metadata(&current) {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => return Err(err),
+            let std::path::Component::Normal(name) = component else {
+                return Ok(false);
             };
             let last = position + 1 == components.len();
-            let wanted_directory = !last || self.directory;
-            let kind = metadata.file_type();
-            if kind.is_symlink()
-                || kind.is_dir() != wanted_directory
-                || (!kind.is_dir() && !kind.is_file())
-            {
-                return Ok(false);
+            if last && !self.directory {
+                return match rustix::fs::statat(&descriptor, *name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile),
+                    Err(rustix::io::Errno::NOENT) => Ok(false),
+                    Err(err) => Err(err.into()),
+                };
+            }
+            match open_component(&descriptor, name)? {
+                Ok(next) => descriptor = next,
+                Err(_) => return Ok(false),
             }
         }
         Ok(true)
@@ -1050,8 +1053,24 @@ fn layout_refusal(
     any_marker: &[Marker],
     path: &Path,
 ) -> io::Result<Option<String>> {
+    // The markers open beneath the store's own descriptor, so a change of the path during the checks moves none of them
+    // outside the store.
+    let store = match rustix::fs::open(
+        path,
+        search_flags() | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(store) => store,
+        Err(rustix::io::Errno::NOENT) => {
+            return Ok(Some(format!("{} does not exist", path.display())));
+        }
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Ok(Some(format!("{} is no directory", path.display())));
+        }
+        Err(err) => return Err(err.into()),
+    };
     for marker in markers {
-        if !marker.stands(path)? {
+        if !marker.stands(&store)? {
             return Ok(Some(format!(
                 "{} lacks the store's marker {}",
                 path.display(),
@@ -1062,7 +1081,7 @@ fn layout_refusal(
     if !any_marker.is_empty() {
         let mut found = false;
         for marker in any_marker {
-            if marker.stands(path)? {
+            if marker.stands(&store)? {
                 found = true;
                 break;
             }

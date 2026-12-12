@@ -15,6 +15,16 @@ evicts from Go's build cache itself.
 Without `--apply` the command prints the plan, with each command that it
 would run, and changes nothing.
 
+With `--apply`, each trim passes the same check that a scheduled run's
+trims pass, immediately before its program starts: the store keeps the
+layout that its program writes, no checkout that a client holds overlaps
+it, no process of the user holds an entry beneath it, and a trim that
+empties the whole store finds no checkout inside it. The registry's lock
+holds from the first such check through the last program's end. A
+person's run trims every store; a scheduled run trims only a store whose
+program excludes its readers itself, as [Maintenance](maintenance.md)
+describes.
+
 | Store | Default budget | Trim | What the trim removes |
 | :--- | :--- | :--- | :--- |
 | `go.build-cache` | 10 GiB | Suds evicts entries itself | The least recently used entries beyond the budget |

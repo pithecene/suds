@@ -22,6 +22,7 @@ pub(crate) fn maintenance_lock(directories: &Directories) -> PathBuf {
 /// the observation's pass and the reclaiming pass wherever either one counted what the removal changes.
 pub struct Mutation {
     _lock: CoordinationLock,
+    directories: Directories,
     observe: ObservationGuard,
     reclaim: ObservationGuard,
 }
@@ -38,6 +39,7 @@ impl Mutation {
         )?;
         Ok(Mutation {
             _lock: lock,
+            directories: directories.clone(),
             observe: ObservationGuard::new(
                 directories.maintain_cursor(MaintainCursorMode::Observe),
             ),
@@ -45,6 +47,11 @@ impl Mutation {
                 directories.maintain_cursor(MaintainCursorMode::Reclaim),
             ),
         })
+    }
+
+    /// The state directories that the run of removals coordinates through.
+    pub fn directories(&self) -> &Directories {
+        &self.directories
     }
 
     /// Runs immediately before a removal from the store `id` at `path`, which the plan bound as the directory
@@ -257,7 +264,7 @@ pub(crate) fn counted_store(
 }
 
 /// Whether two lineages overlap, either one beneath the other.
-fn overlap(one: &[(u64, u64)], other: &[(u64, u64)]) -> bool {
+pub(crate) fn overlap(one: &[(u64, u64)], other: &[(u64, u64)]) -> bool {
     one.contains(&other[0]) || other.contains(&one[0])
 }
 
@@ -301,7 +308,7 @@ fn overlaps_a_root(store_lineage: &[(u64, u64)], roots: &[PathBuf]) -> Result<bo
 
 /// The device and inode of `dir` and of each directory above it, up to the filesystem's root. The path resolves
 /// first, so reading each component's metadata follows no link.
-fn lineage(dir: &Path) -> std::io::Result<Vec<(u64, u64)>> {
+pub(crate) fn lineage(dir: &Path) -> std::io::Result<Vec<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let resolved = std::fs::canonicalize(dir)?;
     resolved

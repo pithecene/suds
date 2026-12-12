@@ -183,11 +183,11 @@ approval continues its pass in `maintain-cursor-reclaim.json`. Neither mode
 resumes the other's pass, since an observation considers no checkout for
 removal. Runs that alternate between the modes therefore keep each other's
 progress, and the end of one pass leaves the other in place. A run with
-the standing approval may remove what the observation's pass counted: an
-entry of a store, or the build state of a checkout. Before the first entry
-of such a store goes, and before each such build state goes, the run saves
-the same mark in that pass, unless the pass carries it already, and syncs
-its directory. It removes nothing when either fails. An earlier release
+the standing approval may remove the build state of a checkout that the
+observation's pass counted. Before each such build state goes, the run
+saves the same mark in that pass, unless the pass carries it already, and
+syncs its directory. It holds an eviction from a cache that the pass
+counted instead, as above. It removes nothing when either fails. An earlier release
 kept one cursor, `maintain-cursor.json`, for both modes, and Suds no longer
 reads it.
 

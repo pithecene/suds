@@ -2155,6 +2155,11 @@ fn assert_eviction_held_without_writes(fixture: &Fixture, settings: &Settings, s
     let held = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions())
         .unwrap();
     assert_eq!(held.len(), 1, "{result:?}");
+    // A rewrite of the record would fail in this directory, so a run that tried one would name the record.
+    assert!(
+        !format!("{result:?}").contains("maintain-evictions"),
+        "{result:?}"
+    );
 }
 
 /// Runs approved maintenance with `path` under `mode`, restores `restore`, and checks that the build state stayed and
@@ -2469,10 +2474,10 @@ fn an_interrupted_removal_leaves_its_mark_and_the_next_pass_completes() {
     assert!(observe_one_slice(&fixture, &settings).pressure.complete);
 }
 
-/// A run that completes its pass alone reaches its stores phase, and its eviction there marks the observation's pass
-/// that counted the cache before the first removal.
+/// A run that completes its pass alone reaches its stores phase, and it holds the eviction there of a cache that the
+/// observation's pass counted: the cache keeps every entry, the pass stays unmarked, and a record names the cache.
 #[test]
-fn the_stores_phase_marks_an_observation_that_counted_the_cache() {
+fn the_stores_phase_holds_an_eviction_that_an_observation_counted() {
     use suds_core::state::MaintainCursorMode::Observe;
     let mut fixture = Fixture::new();
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
@@ -2498,9 +2503,13 @@ fn the_stores_phase_marks_an_observation_that_counted_the_cache() {
         .iter()
         .find(|outcome| outcome.store == "go.build-cache")
         .unwrap();
-    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
-    assert!(stale.iter().all(|path| !path.exists()));
-    assert!(pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    assert_eq!(outcome.state, TrimState::Protected, "{outcome:?}");
+    assert!(stale.iter().all(|path| path.exists()));
+    assert!(!pass_of(&fixture, Observe).unwrap().measurement_invalidated);
+    let held = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions())
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, "go.build-cache");
 }
 
 /// An observation's pass that Suds cannot read could resume once it can, so a reclaiming run removes nothing that the

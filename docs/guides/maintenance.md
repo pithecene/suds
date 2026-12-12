@@ -154,14 +154,7 @@ although part of it was unreadable, and the run removes nothing until its
 own measure of the cache succeeds. A removal from a cache that the pass in
 progress already counted leaves the pass's total stale. Immediately before
 its first removal, the run saves that mark in the pass's cursor and syncs
-the cursor's directory, and it removes nothing when either fails. Once the
-eviction measured the cache after its removals, the run settles the pass:
-that size replaces the measure of the cache that the pass recorded, the
-pass's total changes by the difference, and the mark lifts, so the pass can
-still end in a complete reading. The mark stays where no such measure
-replaces what the pass counted: an eviction that stopped or failed states
-no size after it, and a pass that counted the cache within a workspace
-recorded no measure of the cache's own. A marked pass still finishes its traversal,
+the cursor's directory, and it removes nothing when either fails. The pass still finishes its traversal,
 but its readings count only each run's own bytes and never pass for
 complete, so the next pass measures the storage again. An eviction in which
 no entry reaches its removal saves no mark. A link, a FIFO, or another file that Suds

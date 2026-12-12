@@ -1046,23 +1046,20 @@ fn maintain_locked(
     // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree.
     let existing_cursor = state::read_maintain_cursor(&cursor_path)
         .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
-    let (pending_stores, evicted_counted_store, settled_pass) =
-        if cursor_mode == MaintainCursorMode::Reclaim {
-            run_pending_evictions(
-                settings,
-                context,
-                &tracker,
-                &evictions_path,
-                existing_cursor
-                    .as_ref()
-                    .map(|cursor| (cursor_path.as_path(), cursor)),
-                &mut observation,
-            )?
-        } else {
-            (None, false, None)
-        };
-    // An eviction that measured what it freed from the pass settled the pass, so the slice resumes from its total.
-    let existing_cursor = settled_pass.or(existing_cursor);
+    let (pending_stores, evicted_counted_store) = if cursor_mode == MaintainCursorMode::Reclaim {
+        run_pending_evictions(
+            settings,
+            context,
+            &tracker,
+            &evictions_path,
+            existing_cursor
+                .as_ref()
+                .map(|cursor| (cursor_path.as_path(), cursor)),
+            &mut observation,
+        )?
+    } else {
+        (None, false)
+    };
     let stopped_before_scan = tracker.stop_cause().is_some();
     // A pending eviction changed the free space, so the reading after maintenance starts from a sample taken after it.
     let available_after_pending = if pending_stores.is_some() {
@@ -1500,15 +1497,13 @@ fn maintain_locked(
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
     let mut observe_bounded = || Liveness::observe_with_runner(&helper_runner);
     let mut before_removal = |candidate: &Candidate| {
-        observation
-            .before_removal(&|pass| {
-                counted_removal(
-                    pass,
-                    candidate.path.as_path(),
-                    &[candidate.checkout.as_path()],
-                )
-            })
-            .map(|_| ())
+        observation.before_removal(&|pass| {
+            counted_removal(
+                pass,
+                candidate.path.as_path(),
+                &[candidate.checkout.as_path()],
+            )
+        })
     };
     let conditions = Conditions {
         authority: Authority::StandingApproval,
@@ -1606,27 +1601,18 @@ fn maintain_locked(
         };
         let stores_plan = stores::plan_stores(&scan, &inputs);
         let docker = &context.programs.docker;
-        let mut observed_counted: Vec<String> = Vec::new();
-        let stores_report = stores::apply_gated(
-            &mut journal,
-            &stores_plan,
-            Authority::StandingApproval,
-            &tracker,
-            false,
-            &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
-            &mut |entry| {
-                if observation.before_removal(&|pass| counted_entry(pass, entry))? {
-                    observed_counted.push(entry.id.clone());
-                }
-                Ok(())
-            },
-        )
-        .map_err(|err| err.to_string())?;
-        // An eviction that measured what it freed settles the observation's pass, which can then still end complete.
-        observation.settle(accounted(&stores_report, &observed_counted), &|cursor| {
-            settled_cursor(cursor, &stores_report, &observed_counted)
-        })?;
-        report.stores = Some(stores_report);
+        report.stores = Some(
+            stores::apply_gated(
+                &mut journal,
+                &stores_plan,
+                Authority::StandingApproval,
+                &tracker,
+                false,
+                &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
+                &mut |entry| observation.before_removal(&|pass| counted_entry(pass, entry)),
+            )
+            .map_err(|err| err.to_string())?,
+        );
         facts.end_phase(&tracker, Phase::Stores);
     }
 
@@ -1727,10 +1713,10 @@ fn run_pending_evictions(
     path: &Path,
     pass: Option<(&Path, &MaintainCursor)>,
     observation: &mut ObservationGuard,
-) -> Result<(Option<StoresReport>, bool, Option<MaintainCursor>), String> {
+) -> Result<(Option<StoresReport>, bool), String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
-        return Ok((None, false, None));
+        return Ok((None, false));
     }
     let budgets = budgets_of(settings);
     let engine = Err("a pending eviction reads no container engine".to_owned());
@@ -1794,22 +1780,13 @@ fn run_pending_evictions(
     // A removal from a cache that a pass in progress counted leaves the pass's total stale. Before its first removal,
     // the run saves the mark and syncs its directory, so a power loss cannot keep a removal without the mark. The sync
     // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark. The
-    // run's own pass and the observation's pass each take the mark where they counted the cache. Once each counted
-    // eviction measured what it freed, the run settles the pass: it lifts the mark that it took and subtracts the freed
-    // bytes from the pass's total, so the pass can still end in a complete reading.
+    // run's own pass and the observation's pass each take the mark where they counted the cache.
     let mut marked = false;
-    let mut own_counted: Vec<String> = Vec::new();
-    let mut observed_counted: Vec<String> = Vec::new();
     let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        if let Some((_, _, judged)) = &own
-            && counted_entry(judged, entry)?
-        {
-            own_counted.push(entry.id.clone());
-        }
-        if let Some((cursor_path, cursor, _)) = &own
+        if let Some((cursor_path, cursor, judged)) = &own
             && !marked
-            && !own_counted.is_empty()
+            && counted_entry(judged, entry)?
         {
             if !cursor.measurement_invalidated {
                 let stale = MaintainCursor {
@@ -1821,10 +1798,7 @@ fn run_pending_evictions(
             state::sync_parent(cursor_path)?;
             marked = true;
         }
-        if observation.before_removal(&|judged| counted_entry(judged, entry))? {
-            observed_counted.push(entry.id.clone());
-        }
-        Ok(())
+        observation.before_removal(&|judged| counted_entry(judged, entry))
     };
     let mut report = stores::apply_gated(
         &mut journal,
@@ -1841,70 +1815,7 @@ fn run_pending_evictions(
         report.stores.insert(position, outcome);
     }
     state::write_pending_evictions(path, &[])?;
-    observation.settle(accounted(&report, &observed_counted), &|cursor| {
-        settled_cursor(cursor, &report, &observed_counted)
-    })?;
-    // The run settles its own pass only where it took the mark itself, since a pass that an earlier removal marked
-    // counts bytes that no measure of this run states.
-    if let Some((cursor_path, cursor, _)) = &own
-        && marked
-        && !cursor.measurement_invalidated
-        && accounted(&report, &own_counted) == own_counted.len()
-        && let Some(settled) = settled_cursor(cursor, &report, &own_counted)
-    {
-        state::write_maintain_cursor(cursor_path, &settled)?;
-        state::sync_parent(cursor_path)?;
-        return Ok((Some(report), false, Some(settled)));
-    }
-    Ok((Some(report), marked, None))
-}
-
-/// The trim of `report` for the store `id`, where it alone names the store and it measured the store after its removals.
-/// A trim that failed or stopped states no size after it, so it settles nothing.
-fn measured_trim<'a>(report: &'a StoresReport, id: &str) -> Option<&'a stores::TrimOutcome> {
-    let mut trims = report.trims.iter().filter(|trim| trim.store == id);
-    let (Some(trim), None) = (trims.next(), trims.next()) else {
-        return None;
-    };
-    (trim.failure.is_none() && trim.after_bytes.is_some()).then_some(trim)
-}
-
-/// How many of the stores `counted` a trim of `report` measured after its removals.
-fn accounted(report: &StoresReport, counted: &[String]) -> usize {
-    counted
-        .iter()
-        .filter(|id| measured_trim(report, id).is_some())
-        .count()
-}
-
-/// `cursor` once the trims of `report` changed the stores `counted` that it counted. Each such store's new measure
-/// replaces the measure that the pass recorded whole, as decision 0008 replaces a unit's observation, so a store that
-/// grew while Suds removed its entries counts what it holds now. None where a counted store has no measured trim, or
-/// where the pass recorded no measure of the store's own, as for a store that it counted within a workspace: no new
-/// observation then replaces what the pass counted, so the pass keeps its stale mark.
-fn settled_cursor(
-    cursor: &MaintainCursor,
-    report: &StoresReport,
-    counted: &[String],
-) -> Option<MaintainCursor> {
-    let mut settled = cursor.clone();
-    for id in counted {
-        let after = measured_trim(report, id)?.after_bytes?;
-        let mut measures = settled
-            .store_measures
-            .iter_mut()
-            .filter(|measure| &measure.id == id && measure.allocated_bytes.is_some());
-        let (Some(measure), None) = (measures.next(), measures.next()) else {
-            return None;
-        };
-        let counted_bytes = measure.allocated_bytes.unwrap_or(0);
-        measure.allocated_bytes = Some(after);
-        settled.accumulated_usage_bytes = settled
-            .accumulated_usage_bytes
-            .saturating_sub(counted_bytes)
-            .saturating_add(after);
-    }
-    Some(settled)
+    Ok((Some(report), marked))
 }
 
 /// Whether `pass` counted the store of the plan's `entry`.

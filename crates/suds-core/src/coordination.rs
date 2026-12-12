@@ -57,7 +57,7 @@ impl Mutation {
     ) -> Result<(), String> {
         let counted = |pass: &Pass| counted_store(pass, id, path, identity);
         self.observe.before_removal(&counted)?;
-        self.reclaim.before_removal(&counted).map(|_| ())
+        self.reclaim.before_removal(&counted)
     }
 
     /// Runs immediately before the removal of `removed`, which changes the checkouts `checkouts`. A failure refuses
@@ -69,7 +69,7 @@ impl Mutation {
     ) -> Result<(), String> {
         let counted = |pass: &Pass| counted_removal(pass, removed, checkouts);
         self.observe.before_removal(&counted)?;
-        self.reclaim.before_removal(&counted).map(|_| ())
+        self.reclaim.before_removal(&counted)
     }
 }
 
@@ -140,31 +140,21 @@ pub(crate) struct ObservationGuard {
     /// The first reading of the pass, once a removal asked for it: the pass, none where no pass stands, or the
     /// failure that refuses every removal of the run.
     pass: Option<Result<Option<Pass>, String>>,
-    /// The pass as it stood before this guard took the stale mark for it, which [`ObservationGuard::settle`] may
-    /// restore once the run measured what its removals freed.
-    unmarked: Option<MaintainCursor>,
-    /// The removals since this guard took the mark that the pass counted, which a settlement must account for whole.
-    counted_removals: usize,
 }
 
 impl ObservationGuard {
     pub(crate) fn new(path: PathBuf) -> Self {
-        ObservationGuard {
-            path,
-            pass: None,
-            unmarked: None,
-            counted_removals: 0,
-        }
+        ObservationGuard { path, pass: None }
     }
 
     /// Runs immediately before a removal. Where `counted` shows that the observation's pass counted what the removal
     /// changes, the pass takes the stale mark. The state directory then syncs before every removal. No mark, and no
     /// earlier write or retirement of a cursor, can then turn back after a power loss that keeps the removal. A
-    /// failure refuses the removal. The result states whether the pass counted what the removal changes.
+    /// failure refuses the removal.
     pub(crate) fn before_removal(
         &mut self,
         counted: &dyn Fn(&Pass) -> Result<bool, String>,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let read = self.pass.get_or_insert_with(|| {
             state::read_maintain_cursor_before_removal(&self.path)
                 .map(|cursor| cursor.map(Pass::of))
@@ -173,53 +163,18 @@ impl ObservationGuard {
             Err(failure) => return Err(failure.clone()),
             Ok(pass) => pass,
         };
-        // A pass that another run marked stays stale whatever this run removes, so only a pass that this guard may settle
-        // asks what the removal changes.
-        let mut was_counted = false;
         if let Some(pass) = pass
-            && (!pass.cursor.measurement_invalidated || self.unmarked.is_some())
+            && !pass.cursor.measurement_invalidated
             && counted(pass)?
         {
-            was_counted = true;
-            self.counted_removals += 1;
-            if !pass.cursor.measurement_invalidated {
-                let stale = MaintainCursor {
-                    measurement_invalidated: true,
-                    ..pass.cursor.clone()
-                };
-                state::write_maintain_cursor(&self.path, &stale)?;
-                self.unmarked = Some(pass.cursor.clone());
-                pass.cursor = stale;
-            }
+            let stale = MaintainCursor {
+                measurement_invalidated: true,
+                ..pass.cursor.clone()
+            };
+            state::write_maintain_cursor(&self.path, &stale)?;
+            pass.cursor = stale;
         }
-        state::sync_parent(&self.path)?;
-        Ok(was_counted)
-    }
-
-    /// Lifts the stale mark that this guard took and writes the pass that `settle` makes of it, once the caller measured
-    /// `accounted` of the removals that the pass counted. The mark stays where the pass counted a removal that the
-    /// caller did not measure, where `settle` makes no pass, and on a pass that this guard did not mark. The mark stood during each removal, so a
-    /// power loss before this call leaves the pass stale, never wrong.
-    pub(crate) fn settle(
-        &mut self,
-        accounted: usize,
-        settle: &dyn Fn(&MaintainCursor) -> Option<MaintainCursor>,
-    ) -> Result<(), String> {
-        if accounted != self.counted_removals {
-            return Ok(());
-        }
-        // A settlement that cannot replace what the pass counted leaves the mark.
-        let Some(settled) = self.unmarked.as_ref().and_then(settle) else {
-            return Ok(());
-        };
-        self.unmarked = None;
-        self.counted_removals = 0;
-        state::write_maintain_cursor(&self.path, &settled)?;
-        state::sync_parent(&self.path)?;
-        if let Some(Ok(Some(pass))) = self.pass.as_mut() {
-            pass.cursor = settled;
-        }
-        Ok(())
+        state::sync_parent(&self.path)
     }
 }
 
@@ -557,41 +512,6 @@ mod tests {
             updated_at: "2096-10-02T07:06:40Z".to_owned(),
             store_measures: Vec::new(),
         }
-    }
-
-    /// The guard settles the pass that it marked only once the caller accounted for every removal that the pass
-    /// counted. Until then the mark stands, and the settlement then writes the pass that the caller makes of it, unmarked.
-    #[test]
-    fn a_settlement_needs_every_counted_removal() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("maintain-cursor-observe.json");
-        state::write_maintain_cursor(&path, &completed(Vec::new())).unwrap();
-        let mut guard = ObservationGuard::new(path.clone());
-        assert!(guard.before_removal(&|_| Ok(true)).unwrap());
-        assert!(guard.before_removal(&|_| Ok(true)).unwrap());
-        let lowered = |cursor: &MaintainCursor| {
-            Some(MaintainCursor {
-                accumulated_usage_bytes: 0,
-                ..cursor.clone()
-            })
-        };
-        guard.settle(1, &lowered).unwrap();
-        assert!(
-            state::read_maintain_cursor(&path)
-                .unwrap()
-                .measurement_invalidated
-        );
-        guard.settle(2, &lowered).unwrap();
-        let settled = state::read_maintain_cursor(&path).unwrap();
-        assert!(!settled.measurement_invalidated);
-        assert_eq!(settled.accumulated_usage_bytes, 0);
-        // A later counted removal marks the settled pass again.
-        assert!(guard.before_removal(&|_| Ok(true)).unwrap());
-        assert!(
-            state::read_maintain_cursor(&path)
-                .unwrap()
-                .measurement_invalidated
-        );
     }
 
     /// A pass counts a checkout that it completed under the same path or under a linked one, and no other. A

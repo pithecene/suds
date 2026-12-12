@@ -678,11 +678,11 @@ struct StoreSpec {
     /// The entries beneath the store that only its program writes. The
     /// store is its program's only when every one stands there, and a store
     /// without any is its program's by its location alone.
-    markers: Vec<String>,
+    markers: Vec<Marker>,
     /// Entries beneath the store of which at least one must stand, where
     /// releases of the program leave different ones. An empty list asks
     /// for none.
-    any_marker: Vec<String>,
+    any_marker: Vec<Marker>,
 }
 
 /// Each store at the location that its program documents: the program's own
@@ -747,7 +747,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("GOCACHE")
                 .or_else(|| environment.cache_home().map(|cache| cache.join("go-build"))),
-            markers: vec!["README".to_owned()],
+            markers: vec![Marker::file("README")],
             any_marker: Vec::new(),
         },
         StoreSpec {
@@ -757,7 +757,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("GOMODCACHE")
                 .or_else(|| go_path.map(|path| path.join("pkg/mod"))),
-            markers: vec!["cache/download".to_owned()],
+            markers: vec![Marker::dir("cache/download")],
             any_marker: Vec::new(),
         },
         StoreSpec {
@@ -796,7 +796,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             // that a variable names by mistake reads as unrecognized.
             any_marker: CCACHE_LEVELS
                 .iter()
-                .map(|level| format!("{level}/CACHEDIR.TAG"))
+                .map(|level| Marker::file(&format!("{level}/CACHEDIR.TAG")))
                 .collect(),
         },
         StoreSpec {
@@ -819,7 +819,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("CONAN_HOME")
                 .or_else(|| environment.home(".conan2")),
-            markers: vec!["p/cache.sqlite3".to_owned()],
+            markers: vec![Marker::file("p/cache.sqlite3")],
             any_marker: Vec::new(),
         },
         // Other tools tag a cache directory too, so the tag proves uv's
@@ -831,15 +831,15 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             class: shared,
             ecosystem: Ecosystem::Uv,
             path: environment.path("UV_CACHE_DIR").or(uv_cache),
-            markers: vec!["CACHEDIR.TAG".to_owned()],
-            any_marker: vec![".lock".to_owned(), "archive-v0".to_owned()],
+            markers: vec![Marker::file("CACHEDIR.TAG")],
+            any_marker: vec![Marker::file(".lock"), Marker::dir("archive-v0")],
         },
         StoreSpec {
             id: "pip.cache",
             class: shared,
             ecosystem: Ecosystem::Pip,
             path: environment.path("PIP_CACHE_DIR").or(pip_cache),
-            markers: vec!["http-v2".to_owned()],
+            markers: vec![Marker::dir("http-v2")],
             any_marker: Vec::new(),
         },
         StoreSpec {
@@ -849,7 +849,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("npm_config_cache")
                 .or_else(|| environment.home(".npm")),
-            markers: vec!["_cacache".to_owned()],
+            markers: vec![Marker::dir("_cacache")],
             any_marker: Vec::new(),
         },
         StoreSpec {
@@ -858,7 +858,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             ecosystem: Ecosystem::Bazel,
             path: bazel_root,
             markers: bazel_user
-                .map(|user| vec![format!("_bazel_{user}")])
+                .map(|user| vec![Marker::dir(&format!("_bazel_{user}"))])
                 .unwrap_or_default(),
             any_marker: Vec::new(),
         },
@@ -880,7 +880,7 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
             path: environment
                 .path("COLIMA_HOME")
                 .or_else(|| environment.home(".colima")),
-            markers: vec!["_lima".to_owned()],
+            markers: vec![Marker::dir("_lima")],
             any_marker: Vec::new(),
         },
         StoreSpec {
@@ -951,31 +951,15 @@ pub fn store_layout(
     else {
         return Err(format!("discovery knows no store {id}"));
     };
-    if let Some(missing) = spec
-        .markers
-        .iter()
-        .find(|marker| !marker_stands(&path.join(marker)))
+    if let Some(refusal) = layout_refusal(&spec.markers, &spec.any_marker, path)
+        .map_err(|err| format!("could not read the layout of {}: {err}", path.display()))?
     {
-        return Err(format!(
-            "{} lacks the store's marker {missing}",
-            path.display()
-        ));
-    }
-    if !spec.any_marker.is_empty()
-        && !spec
-            .any_marker
-            .iter()
-            .any(|marker| marker_stands(&path.join(marker)))
-    {
-        return Err(format!(
-            "{} holds none of the store's markers",
-            path.display()
-        ));
+        return Err(refusal);
     }
     let Some(marker) = spec.markers.first() else {
         return Ok(None);
     };
-    let marker = path.join(marker);
+    let marker = path.join(&marker.path);
     directory_identity(&marker).map_err(|err| format!("could not read {}: {err}", marker.display()))
 }
 
@@ -1011,10 +995,86 @@ fn is_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
-/// Whether a store's marker stands at `path`. A symbolic link names an
-/// entry elsewhere, so it proves nothing about the store's own layout.
-fn marker_stands(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+/// An entry beneath a store that only its program writes, by its path beneath the store and its kind.
+struct Marker {
+    path: String,
+    directory: bool,
+}
+
+impl Marker {
+    fn file(path: &str) -> Marker {
+        Marker {
+            path: path.to_owned(),
+            directory: false,
+        }
+    }
+
+    fn dir(path: &str) -> Marker {
+        Marker {
+            path: path.to_owned(),
+            directory: true,
+        }
+    }
+
+    /// Whether the marker stands beneath `store` with its kind. Each component of its path must be a directory of its
+    /// own, and the last one a file or a directory as the marker states: a symbolic link names an entry elsewhere, so
+    /// it proves nothing about the store's own layout. An entry that Suds cannot read is an error, not a missing marker.
+    fn stands(&self, store: &Path) -> io::Result<bool> {
+        let mut current = store.to_path_buf();
+        let components: Vec<_> = Path::new(&self.path).components().collect();
+        for (position, component) in components.iter().enumerate() {
+            current.push(component);
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            let last = position + 1 == components.len();
+            let wanted_directory = !last || self.directory;
+            let kind = metadata.file_type();
+            if kind.is_symlink()
+                || kind.is_dir() != wanted_directory
+                || (!kind.is_dir() && !kind.is_file())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Why `path` lacks the layout of a store whose entries `markers` must all stand and one of `any_marker` where it names
+/// any, or none where they prove it. An entry that Suds cannot read is an error.
+fn layout_refusal(
+    markers: &[Marker],
+    any_marker: &[Marker],
+    path: &Path,
+) -> io::Result<Option<String>> {
+    for marker in markers {
+        if !marker.stands(path)? {
+            return Ok(Some(format!(
+                "{} lacks the store's marker {}",
+                path.display(),
+                marker.path
+            )));
+        }
+    }
+    if !any_marker.is_empty() {
+        let mut found = false;
+        for marker in any_marker {
+            if marker.stands(path)? {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(Some(format!(
+                "{} holds none of the store's markers",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `own` has the layout of Go's build cache: its notice, its trim
@@ -1531,7 +1591,7 @@ pub(crate) fn inspect_with_tracker(
             let deferred_before = scan.directories_deferred();
             // A plan binds the store and its first marker, as npm's `_cacache`, so each must be the directory that
             // the walk measured.
-            let marker_path = spec.markers.first().map(|marker| path.join(marker));
+            let marker_path = spec.markers.first().map(|marker| path.join(&marker.path));
             let (walked, identities) = walk_across_identities(
                 &mut scan,
                 &path,
@@ -1574,19 +1634,16 @@ pub(crate) fn inspect_with_tracker(
                 StoreStatus::Unreadable
             } else if !present {
                 StoreStatus::Absent
-            } else if spec
-                .markers
-                .iter()
-                .any(|marker| !marker_stands(&path.join(marker)))
-                || (!spec.any_marker.is_empty()
-                    && !spec
-                        .any_marker
-                        .iter()
-                        .any(|marker| marker_stands(&path.join(marker))))
-            {
-                StoreStatus::Unrecognized
             } else {
-                StoreStatus::Present
+                match layout_refusal(&spec.markers, &spec.any_marker, &path) {
+                    Ok(None) => StoreStatus::Present,
+                    Ok(Some(_)) => StoreStatus::Unrecognized,
+                    // A marker that Suds cannot read leaves the store unproven, and the error stands in the scan.
+                    Err(err) => {
+                        scan.record_error(&path, &err);
+                        StoreStatus::Unreadable
+                    }
+                }
             };
             let store_complete =
                 !replaced && !scan.is_stopped() && deferred_before == scan.directories_deferred();

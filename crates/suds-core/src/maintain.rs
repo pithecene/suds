@@ -1631,7 +1631,10 @@ fn maintain_locked(
                 &tracker,
                 true,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
-                &mut |entry| observation.before_removal(&|pass| counted_entry(pass, entry)),
+                &mut |entry| {
+                    prove_layout(context.environment, entry)?;
+                    observation.before_removal(&|pass| counted_entry(pass, entry))
+                },
             )
             .map_err(|err| err.to_string())?,
         );
@@ -1807,6 +1810,7 @@ fn run_pending_evictions(
     let mut marked = false;
     let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
+        prove_layout(context.environment, entry)?;
         if let Some((cursor_path, cursor, judged)) = &own
             && !marked
             && counted_entry(judged, entry)?
@@ -1838,6 +1842,29 @@ fn run_pending_evictions(
     // later run's budget before its scan.
     state::write_pending_evictions(path, &[])?;
     Ok((Some(report), marked))
+}
+
+/// Proves again, immediately before a trim's program starts, that the store of `entry` has the layout that its program
+/// writes, and that the marker that the plan bound is the one that stands. A run removes through a store's program only
+/// on that proof, so a marker that vanished while an earlier trim ran holds the trim.
+fn prove_layout(
+    environment: &development::Environment,
+    entry: &stores::Entry,
+) -> Result<(), String> {
+    if !matches!(entry.decision, stores::Decision::Trim { .. }) {
+        return Ok(());
+    }
+    let Some(path) = entry.path.as_ref() else {
+        return Ok(());
+    };
+    let marker = development::store_layout(environment, &entry.id, path.as_path())?;
+    if entry.marker_identity.is_some() && marker != entry.marker_identity {
+        return Err(format!(
+            "the marker of {} changed since the plan measured the store",
+            path.as_path().display()
+        ));
+    }
+    Ok(())
 }
 
 /// Blocks each trim of `plan` through a store's own program where a checkout contains the store, wherever its path

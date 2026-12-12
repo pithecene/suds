@@ -2828,3 +2828,61 @@ fn a_pending_store_that_spends_the_budget_leaves_an_earlier_trim_done() {
             .is_empty()
     );
 }
+
+/// A store whose marker vanished while an earlier pending trim ran keeps its program from starting: the run proves each
+/// store's layout again immediately before its program starts.
+#[test]
+fn a_store_that_lost_its_marker_before_its_trim_starts_no_program() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let (ccache, _) = stale_ccache(&mut fixture);
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let gomod = root.join("gomod");
+    fs::create_dir_all(gomod.join("cache/download")).unwrap();
+    fs::write(gomod.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
+    // The ccache program removes the module cache's marker as it runs, and Go records each start.
+    let go_log = root.join("go.log");
+    let programs = root.join("programs");
+    let ccache_program = programs.join("ccache");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\n/bin/rm -rf \"{}\"\n",
+        gomod.join("cache/download").display()
+    );
+    support::program(&ccache_program, &script, "755");
+    let go = programs.join("go");
+    support::program(
+        &go,
+        &format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", go_log.display()),
+        "755",
+    );
+    fixture.programs.go = go;
+    fixture
+        .environment
+        .variables
+        .insert("GOMODCACHE".to_owned(), gomod.clone().into());
+    let meta = fs::symlink_metadata(&gomod).unwrap();
+    let gomod_pending = suds_core::state::PendingEviction {
+        id: "go.module-cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(gomod.clone()),
+        device: meta.dev(),
+        inode: meta.ino(),
+        measured_bytes: 65536,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    };
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, &[pending_ccache(&ccache), gomod_pending])
+        .unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("ccache.cache".to_owned(), 0);
+    settings.budgets.insert("go.module-cache".to_owned(), 0);
+    let report = maintain(&settings, &fixture.context(&Git::default())).unwrap();
+    let run = report.pending_stores.as_ref().unwrap();
+    let go_outcome = run
+        .stores
+        .iter()
+        .find(|outcome| outcome.store == "go.module-cache")
+        .unwrap();
+    assert_eq!(go_outcome.state, TrimState::Blocked, "{go_outcome:?}");
+    assert!(!go_log.exists(), "{}", fs::read_to_string(&go_log).unwrap());
+    assert!(gomod.join("cache/download").parent().unwrap().exists());
+}

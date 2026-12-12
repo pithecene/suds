@@ -1007,7 +1007,6 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
     usage_of_answer(docker, &output.status, &output.stdout, &output.stderr)
 }
 
-
 /// The engine's usage from its answer to `system df`.
 fn usage_of_answer(
     docker: &Path,

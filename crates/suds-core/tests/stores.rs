@@ -3450,3 +3450,51 @@ fn a_module_cache_that_go_removed_whole_reads_as_freed() {
     assert_eq!(outcome.after_bytes, Some(0), "{outcome:?}");
     assert!(!store.exists());
 }
+
+/// A marker proves a store's layout only as the entry of the kind that its program writes, beneath directories of the
+/// store's own: a level of ccache that links to a tagged directory elsewhere proves nothing, and neither does a file
+/// where Go keeps the directory `cache/download`.
+#[test]
+fn a_marker_proves_the_layout_only_with_its_own_kind_and_directories() {
+    use suds_core::development::{Environment, store_layout};
+    let temporary = TempDir::new().unwrap();
+    let root = fs::canonicalize(temporary.path()).unwrap();
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    let ccache = root.join("ccache");
+    fs::create_dir_all(&ccache).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, ccache.join("0")).unwrap();
+    let gomod = root.join("gomod");
+    fs::create_dir_all(gomod.join("cache")).unwrap();
+    fs::write(gomod.join("cache/download"), "not a directory").unwrap();
+    let environment = Environment {
+        home: Some(root.clone()),
+        variables: [
+            ("CCACHE_DIR".to_owned(), ccache.as_os_str().to_owned()),
+            ("GOMODCACHE".to_owned(), gomod.as_os_str().to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let linked = store_layout(&environment, "ccache.cache", &ccache);
+    assert!(linked.is_err(), "{linked:?}");
+    let file = store_layout(&environment, "go.module-cache", &gomod);
+    assert!(file.is_err(), "{file:?}");
+    // The same layouts written by their programs prove the stores.
+    fs::remove_file(ccache.join("0")).unwrap();
+    fs::create_dir_all(ccache.join("0")).unwrap();
+    fs::write(
+        ccache.join("0/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    assert!(store_layout(&environment, "ccache.cache", &ccache).is_ok());
+    fs::remove_file(gomod.join("cache/download")).unwrap();
+    fs::create_dir_all(gomod.join("cache/download")).unwrap();
+    assert!(store_layout(&environment, "go.module-cache", &gomod).is_ok());
+}

@@ -2085,9 +2085,9 @@ fn record_pending_evictions(
 }
 
 /// Marks the published reading at `path` incomplete before a removal of up to `removed_bytes`. A run that stops
-/// before its next reading then leaves no total that reads as current. The usage of an incomplete reading is a lower
-/// bound, so it falls by what the removal can free, and the level stands until a complete reading. An unreadable
-/// reading refuses the removal, and a missing one leaves nothing to mark.
+/// before its next reading then leaves no total that reads as current. The usage falls by the store's planned size, an
+/// estimate. No consumer acts on it: the level stands until a complete reading, which alone can lower it. An
+/// unreadable reading refuses the removal, and a missing one leaves nothing to mark.
 fn invalidate_pressure(path: &Path, removed_bytes: u64) -> Result<(), String> {
     let Some(text) = crate::state::read_state_file(path)? else {
         return Ok(());

@@ -2886,3 +2886,61 @@ fn a_store_that_lost_its_marker_before_its_trim_starts_no_program() {
     assert!(!go_log.exists(), "{}", fs::read_to_string(&go_log).unwrap());
     assert!(gomod.join("cache/download").parent().unwrap().exists());
 }
+
+/// A store that holds a checkout that a client registered keeps its program from starting, as a checkout that holds the
+/// store does: the trim's gate reads the registry under its lock.
+#[test]
+fn a_store_that_holds_a_registered_checkout_starts_no_trim() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    let checkout = store.join("project");
+    fs::create_dir_all(&checkout).unwrap();
+    suds_core::registry::register(
+        &fixture.directories.registry(),
+        &checkout,
+        "bosun",
+        Some("wf-held"),
+        None,
+        100,
+    )
+    .unwrap();
+    let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("lies inside the store")),
+        "{outcome:?}"
+    );
+    assert!(!log.exists());
+    assert!(store.join("stale-a").exists());
+}
+
+/// A process that holds an entry of a store keeps the store's program from starting, since the program could remove
+/// what the process reads. A process whose working directory lies in the store holds that directory.
+#[test]
+fn a_store_that_a_process_holds_starts_no_trim() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    let mut holder = Command::new("/bin/sleep")
+        .arg("60")
+        .current_dir(store.join("0"))
+        .spawn()
+        .unwrap();
+    let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("holds")),
+        "{outcome:?}"
+    );
+    assert!(!log.exists());
+    assert!(store.join("stale-a").exists());
+}

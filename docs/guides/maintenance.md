@@ -135,7 +135,13 @@ program trims that store. A trim's program runs in a process group of its
 own under the run's budget: the run's deadline or its cancellation kills
 the group, so a trim cannot hold the run past its budget. Such a trim
 reports the store as stopped, with its size unknown. The run reads no
-container engine, so it trims none of Docker's storage.
+container engine, so it trims none of Docker's storage. Immediately
+before each program starts, under the registry's lock, the run proves the
+store's layout again and refuses the trim where a checkout that a client
+holds contains the store or lies inside it, or where a process of the user
+holds an entry beneath the store: its working directory, its program, an
+open file, or a mapped file. A process that Suds cannot read refuses the
+trim too. The lock holds until the program ends.
 
 A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its

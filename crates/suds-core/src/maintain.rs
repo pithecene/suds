@@ -1622,6 +1622,8 @@ fn maintain_locked(
         // budget.
         ProgramSelection::with_tracker(context.programs, &tracker)
             .bind(&mut stores_plan, context.programs);
+        // The phase holds the registry's lock from each trim's final check through its program's end.
+        let registry_lock = lock_registry_for_trims(context, &tracker);
         let docker = &context.programs.docker;
         report.stores = Some(
             stores::apply_gated(
@@ -1632,7 +1634,7 @@ fn maintain_locked(
                 true,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
                 &mut |entry| {
-                    prove_layout(context.environment, entry)?;
+                    trim_gate(context, &tracker, &registry_lock, entry)?;
                     observation.before_removal(&|pass| counted_entry(pass, entry))
                 },
             )
@@ -1809,8 +1811,10 @@ fn run_pending_evictions(
     // run's own pass and the observation's pass each take the mark where they counted the cache.
     let mut marked = false;
     let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
+    // The phase holds the registry's lock from each trim's final check through its program's end.
+    let registry_lock = lock_registry_for_trims(context, tracker);
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        prove_layout(context.environment, entry)?;
+        trim_gate(context, tracker, &registry_lock, entry)?;
         if let Some((cursor_path, cursor, judged)) = &own
             && !marked
             && counted_entry(judged, entry)?
@@ -1844,11 +1848,29 @@ fn run_pending_evictions(
     Ok((Some(report), marked))
 }
 
-/// Proves again, immediately before a trim's program starts, that the store of `entry` has the layout that its program
-/// writes, and that the marker that the plan bound is the one that stands. A run removes through a store's program only
-/// on that proof, so a marker that vanished while an earlier trim ran holds the trim.
-fn prove_layout(
-    environment: &development::Environment,
+/// The registry's coordination lock, which a phase of trims holds from each trim's final check through its program's
+/// end, so no client registers a checkout that a running trim could reach. A lock that Suds cannot take refuses every
+/// trim of the phase.
+fn lock_registry_for_trims(
+    context: &Context<'_>,
+    tracker: &Arc<BudgetTracker>,
+) -> Result<registry::CoordinationLock, String> {
+    registry::lock_bounded(
+        &context.directories.registry(),
+        tracker.cancel_flag(),
+        std::time::Duration::from_secs(5),
+        "store trims",
+    )
+}
+
+/// Checks, immediately before a trim's program starts and under the registry's lock `registry`, that the trim may run:
+/// no checkout that a client holds contains the store or lies inside it, and the store still has the layout that its
+/// program writes, with the marker that the plan bound. A marker that vanished while an earlier trim ran, or a
+/// registry that Suds cannot read, holds the trim.
+fn trim_gate(
+    context: &Context<'_>,
+    tracker: &Arc<BudgetTracker>,
+    registry: &Result<registry::CoordinationLock, String>,
     entry: &stores::Entry,
 ) -> Result<(), String> {
     if !matches!(entry.decision, stores::Decision::Trim { .. }) {
@@ -1857,12 +1879,39 @@ fn prove_layout(
     let Some(path) = entry.path.as_ref() else {
         return Ok(());
     };
+    if let Err(reason) = registry {
+        return Err(format!("Suds could not lock the registry: {reason}"));
+    }
+    let standings = registry::reading(&context.directories.registry())?;
+    if let Some((held, _)) = registry::holder(&standings, path.as_path()) {
+        return Err(format!(
+            "a client holds the checkout {}, which contains the store",
+            held.display()
+        ));
+    }
+    if let Some((held, _)) = registry::held_beneath(&standings, path.as_path()) {
+        return Err(format!(
+            "a client holds the checkout {}, which lies inside the store",
+            held.display()
+        ));
+    }
+    let environment = context.environment;
     let marker = development::store_layout(environment, &entry.id, path.as_path())?;
     if entry.marker_identity.is_some() && marker != entry.marker_identity {
         return Err(format!(
             "the marker of {} changed since the plan measured the store",
             path.as_path().display()
         ));
+    }
+    // A process that holds an entry of the store could lose it to the program, so its holder refuses the trim.
+    match crate::reclaim::liveness::holder_beneath(path.as_path(), tracker) {
+        Ok(None) => {}
+        Ok(Some(holder)) => return Err(format!("{holder}, so the trim waits")),
+        Err(err) => {
+            return Err(format!(
+                "Suds could not read the processes that may hold the store: {err}"
+            ));
+        }
     }
     Ok(())
 }

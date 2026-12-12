@@ -2476,3 +2476,56 @@ fn a_cancellation_during_the_lock_wait_reads_as_the_run_stop() {
     assert!(removal.stopped_by_run, "{removal:?}");
     assert_eq!(tracker.stop_cause(), Some(StopCause::Cancelled));
 }
+
+/// A launch that the launch limit refuses during a removal's verification refuses the removal, and the checkout
+/// returns to no pass: the limit is no stop of the run, so the run records no stop cause.
+#[test]
+fn a_launch_limit_refusal_in_verification_leaves_the_checkout_in_place() {
+    use std::sync::Arc;
+    use suds_core::budget::{Budget, BudgetTracker};
+    use suds_core::helper::{HelperPolicy, HelperRunner};
+    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
+
+    let fixture = Fixture::new();
+    fixture.record(&fixture.linked, registry::Event::Released);
+    let plan = fixture.plan(&nobody(), false);
+    assert_eq!(find(&plan, &fixture.linked).decision, Decision::Remove);
+    let tracker = BudgetTracker::new(Budget::default());
+    let bounds = ExecutionBounds {
+        tracker: Arc::clone(&tracker),
+        lock_timeout: std::time::Duration::from_secs(2),
+        max_entries_per_candidate: None,
+    };
+    let limited = Git::default().with_runner(HelperRunner::new(HelperPolicy {
+        max_launches: Some(0),
+        tracker: Some(Arc::clone(&tracker)),
+        ..HelperPolicy::default()
+    }));
+    let registry_path = fixture.registry();
+    let mut journal = open_journal(&fixture.journal);
+    let report = apply_with_bounds(
+        &mut journal,
+        &plan,
+        Conditions {
+            authority: Authority::Person,
+            observe: &mut nobody,
+            registry: &mut || fixture.standings(),
+            registry_path: Some(&registry_path),
+            git: &limited,
+            now: now() + 2 * IDLE_SECONDS,
+        },
+        ApplyHooks::default(),
+        Some(&bounds),
+    )
+    .unwrap();
+    assert!(fixture.linked.exists());
+    let removal = report
+        .removals
+        .iter()
+        .find(|r| r.path.as_path() == fixture.linked)
+        .unwrap();
+    assert!(!removal.removed);
+    assert!(removal.refusal.is_some(), "{removal:?}");
+    assert!(!removal.stopped_by_run, "{removal:?}");
+    assert_eq!(tracker.stop_cause(), None);
+}

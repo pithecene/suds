@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -299,18 +298,19 @@ pub fn apply_with_bounds(
                     }
                     let _coord = match (registry_path, bounds) {
                         (Some(path), Some(bounds)) => Some(
-                            registry::lock_bounded(
+                            registry::lock_bounded_wait(
                                 path,
                                 bounds.tracker.cancel_flag(),
                                 bounds.lock_timeout,
                                 &run,
                             )
-                            .inspect_err(|_| {
-                                // A cancellation that ended the wait is the run's stop, and the run records it as a
-                                // check that meets the stop does.
-                                if bounds.tracker.cancel_flag().load(Ordering::Acquire) {
+                            .map_err(|wait| {
+                                // A cancellation that ended the wait, the run's own or the process's, is the run's
+                                // stop, and the run records it as a check that meets the stop does.
+                                if matches!(wait, registry::LockWait::Cancelled(_)) {
                                     bounds.tracker.note_stop(StopCause::Cancelled);
                                 }
+                                wait.into_reason()
                             })?,
                         ),
                         (Some(path), None) => Some(registry::lock(path)?),

@@ -2630,3 +2630,147 @@ fn an_eviction_marks_an_observation_that_counted_the_cache_through_a_link() {
     settings.budgets.insert("go.build-cache".to_owned(), 0);
     assert_eviction_marks_a_workspace_observation(&fixture, &settings, &pending, &stale);
 }
+
+/// A ccache store that `CCACHE_DIR` names beneath the fixture, with three files that no build changed since long
+/// before `LATER`, and a stub of ccache that logs each trim and removes those files. The search finds the stub alone.
+fn stale_ccache(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
+    let root = fs::canonicalize(fixture._dir.path()).unwrap();
+    let store = root.join("ccache");
+    fs::create_dir_all(&store).unwrap();
+    for name in ["stale-a", "stale-b", "stale-c"] {
+        fs::write(store.join(name), vec![1u8; 65536]).unwrap();
+    }
+    let programs = root.join("programs");
+    fs::create_dir_all(&programs).unwrap();
+    let log = root.join("ccache.log");
+    let ccache = programs.join("ccache");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\necho \"$*\" >> \"{}\"\n/bin/rm -f \"$2\"/stale-*\n",
+        log.display()
+    );
+    support::program(&ccache, &script, "755");
+    fixture
+        .environment
+        .variables
+        .insert("CCACHE_DIR".to_owned(), store.clone().into());
+    fixture.programs.ccache = ccache;
+    fixture.programs.search = Some(programs);
+    (store, log)
+}
+
+/// The record of a pending trim of the ccache store at `store`.
+fn pending_ccache(store: &Path) -> suds_core::state::PendingEviction {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(store).unwrap();
+    suds_core::state::PendingEviction {
+        id: "ccache.cache".to_owned(),
+        path: suds_core::organize::native::NativePath::new(store.to_path_buf()),
+        device: meta.dev(),
+        inode: meta.ino(),
+        measured_bytes: 3 * 65536,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    }
+}
+
+/// Records `pending` and runs maintenance once, with settings that give the ccache store no budget.
+fn run_over_pending_ccache(
+    fixture: &Fixture,
+    pending: &suds_core::state::PendingEviction,
+) -> suds_core::maintain::MaintenanceReport {
+    let path = fixture.directories.maintain_evictions();
+    suds_core::state::write_pending_evictions(&path, std::slice::from_ref(pending)).unwrap();
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("ccache.cache".to_owned(), 0);
+    maintain(&settings, &fixture.context(&Git::default())).unwrap()
+}
+
+/// A pending trim of a store that its own program trims runs that program before the scan, under the standing
+/// approval, and the record ends.
+#[test]
+fn a_pending_trim_runs_the_store_program() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.store, "ccache.cache");
+    assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.starts_with("--trim-dir "), "{logged}");
+    assert!(!store.join("stale-a").exists());
+    let left = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions());
+    assert!(left.unwrap().is_empty());
+}
+
+/// A pending trim keeps a store that a build changed within the idle time, as the stores phase does, and starts no
+/// program.
+#[test]
+fn a_pending_trim_keeps_a_store_that_a_build_changed_recently() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    let used = SystemTime::UNIX_EPOCH + Duration::from_secs(LATER as u64 - 60);
+    fs::File::open(store.join("stale-a"))
+        .unwrap()
+        .set_modified(used)
+        .unwrap();
+    let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Protected, "{outcome:?}");
+    let reason = outcome.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("so a build may write the store"),
+        "{reason}"
+    );
+    assert!(!log.exists());
+    assert!(store.join("stale-b").exists());
+}
+
+/// Bounded runs reach the trim of a store that its own program trims on a workspace whose every pass spans several
+/// slices: a slice that measures the store whole above its budget leaves its trim pending, and the next approved run
+/// performs it before its own scan.
+#[test]
+fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    // Every checkout tracks these files, so no slice measures every checkout.
+    for index in 0..200 {
+        fs::write(fixture.repo.join(format!("source-{index}.txt")), "s").unwrap();
+    }
+    git(&fixture.repo, &["add", "."]);
+    git(&fixture.repo, &["commit", "-m", "sources"]);
+    for branch in ["one", "two", "three", "four"] {
+        fixture.linked(branch);
+    }
+    let mut settings = fixture.settings(true);
+    settings.budgets.insert("ccache.cache".to_owned(), 0);
+    let budget = suds_core::budget::Budget {
+        max_entries: Some(1000),
+        pace_every: 0,
+        background_priority: false,
+        ..suds_core::budget::Budget::for_maintenance()
+    };
+    let git = Git::default();
+    let mut trims = Vec::new();
+    for run in 0..8 {
+        let mut clock = || LATER;
+        let report = suds_core::maintain::maintain_with_budget(
+            &settings,
+            &fixture.context(&git),
+            &budget,
+            &mut clock,
+        )
+        .unwrap();
+        assert!(report.stores.is_none(), "run {run}");
+        if let Some(pending) = &report.pending_stores {
+            let outcome = &pending.stores[0];
+            assert_eq!(outcome.store, "ccache.cache");
+            trims.push((run, outcome.state));
+        }
+    }
+    assert_eq!(
+        trims.first().map(|(_, state)| *state),
+        Some(TrimState::Freed),
+        "{trims:?}"
+    );
+    assert!(fs::read_to_string(&log).unwrap().starts_with("--trim-dir "));
+    assert!(!store.join("stale-a").exists());
+}

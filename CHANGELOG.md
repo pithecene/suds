@@ -11,6 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Maintenance trims every store through its own program**: `suds maintain` with the standing approval trims pnpm's store, ccache, npm's cache, Go's module cache, uv, Conan, pip, and mise through each store's own program, and no longer only Go's build cache. Each trim's program runs in a process group of its own under the run's budget, and the run's deadline or its cancellation kills the group. A pass that spans several runs records each shared store that it measured whole above its budget, and the next run trims the store before its scan, unless a build changed the store within the idle time. Before this change, a run trimmed no store through a program outside Suds, because such a program could hold the run past its budget, so these stores grew past their budgets until a person ran `suds stores --apply`.
 - **A run with nothing to do reads as complete**: a reclaim or a store trim whose plan holds no step records the status `complete` in the journal. The desktop application shows such a run as having nothing to do, whichever status an earlier release recorded. Before this change, the journal recorded such a run as refused, so a maintenance run that found nothing to reclaim read as a refusal.
 
 ## [0.1.16] - 2026-12-11

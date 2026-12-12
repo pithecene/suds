@@ -3045,3 +3045,62 @@ fn an_interrupt_holds_the_query_of_dockers_usage_alone() {
     );
     assert!(!root.join("asked").exists());
 }
+
+/// A trim's program runs under the run's budget. A program that outlives the run's deadline stops with the run, and
+/// the run kills the program's group, so an unattended run ends within its budget.
+#[test]
+fn a_trim_that_outlives_the_deadline_stops_and_its_program_ends() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let store_path = root.join("ccache");
+    fs::create_dir(&store_path).unwrap();
+    let started = root.join("started");
+    let ccache = root.join("ccache-program");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\necho $$ > \"{}\"\n/bin/sleep 30\n",
+        started.display()
+    );
+    program(&ccache, &script, "755");
+    let mut scanned = scan(vec![store(
+        "ccache.cache",
+        Ecosystem::Ccache,
+        12,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path.clone_from(&store_path);
+    let programs = Programs {
+        ccache,
+        ..Stubs::new().programs()
+    };
+    let plan = plan(&scanned, &programs, NOW);
+    assert!(matches!(
+        decision(&plan, "ccache.cache"),
+        Decision::Trim { .. }
+    ));
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let tracker = Arc::new(BudgetTracker::new(Budget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+        ..Budget::default()
+    }));
+    let began = std::time::Instant::now();
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::StandingApproval,
+        &tracker,
+        true,
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    let store = outcome(&report, "ccache.cache");
+    assert_eq!(store.state, TrimState::Stopped, "{store:?}");
+    // The run killed the program's group and reaped the program, so no process holds its identifier.
+    let pid = fs::read_to_string(&started).unwrap();
+    let alive = Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "the program {} still runs", pid.trim());
+}

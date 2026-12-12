@@ -317,7 +317,7 @@ fn write_maintenance_stores(out: &mut impl Write, report: &MaintenanceReport) ->
     if let Some(pending) = &report.pending_stores {
         writeln!(
             out,
-            "Suds first ran the evictions that an earlier run measured and left pending."
+            "Suds first ran the evictions and trims that an earlier run measured and left pending."
         )?;
         crate::stores::write_store_outcomes(out, &pending.stores)?;
     }

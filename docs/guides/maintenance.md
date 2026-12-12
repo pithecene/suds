@@ -130,21 +130,29 @@ limit enforces the ceiling, as [Arena](arena.md) describes.
 With the owner's standing approval in the settings, `maintain` reclaims
 derived state and trims the
 stores. The journal records the standing approval as the run's authority.
+Suds evicts from Go's build cache itself, and each other store's own
+program trims that store. A trim's program runs in a process group of its
+own under the run's budget: the run's deadline or its cancellation kills
+the group, so a trim cannot hold the run past its budget. Such a trim
+reports the store as stopped, with its size unknown. The run reads no
+container engine, so it trims none of Docker's storage.
 
 A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its
-stores phase. A run that measures Go's build cache whole above its budget,
-and that skips its stores phase, records the cache in
+stores phase. A run that measures a shared store whole above its budget,
+and that skips its stores phase, records the store in
 `maintain-evictions.json` in the state directory. The next run with the
-standing approval evicts it before its scan, as `pending_stores` in its
-report shows, although the pass that the run continues stays unfinished.
-That run measures the cache again first, and it keeps the entries that a
-build used within the idle time. The record binds the
+standing approval evicts or trims it before its scan, as `pending_stores`
+in its report shows, although the pass that the run continues stays
+unfinished. That run measures the store again first. It keeps the entries
+of Go's build cache that a build used within the idle time, and it keeps
+any other store whose newest change falls within the idle time, as the
+stores phase does. The record binds the
 directory that the run measured, and that directory must still be the one
-that discovery names for the cache, by a route that discovery accepts. Each
-attempt ends the record, a budget's stop included, so a cache that outgrew
+that discovery names for the store, by a route that discovery accepts. Each
+attempt ends the record, a budget's stop included, so a store that outgrew
 the budget cannot spend every later run's budget before its scan. The
-run's budget and its cancellation bound every eviction of the cache, as
+run's budget and its cancellation bound every eviction and every trim, as
 they bound the scan. A stop before the first removal leaves the cache as
 the run measured it. A stop after a removal ends the eviction there, and
 the report then states the cache's size as unknown. A later

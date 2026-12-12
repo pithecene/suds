@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,7 @@ use crate::budget::{Budget, BudgetTracker};
 use crate::coordination::Mutation;
 use crate::development::{self, DevelopmentScan, Environment, Store, StoreClass, StoreStatus};
 use crate::go_cache::{Eviction, USE_PRECISION_SECONDS, inside_checkout};
-use crate::helper::{HelperPolicy, HelperRunner, HelperSpec};
+use crate::helper::{HelperError, HelperPolicy, HelperRunner, HelperSpec};
 use crate::installed::{self, Executable};
 use crate::organize::journal::{Event, Journal, JournalError, RunStatus};
 use crate::organize::native::NativePath;
@@ -467,19 +468,41 @@ impl Trim {
     /// The command that the run starts once its checks pass: the bound program through the path that answered the
     /// selection's question, with the bound entry point first where the program is Node. None where the plan bound
     /// no program. The command names Node by its path, so no search for `node` chooses the runtime.
+    fn spec(&self) -> Option<HelperSpec> {
+        let program = self.bound.first()?.lookup.as_path().to_path_buf();
+        let env_set =
+            node_settings()
+                .into_iter()
+                .chain(self.environment.iter().map(|(name, path)| {
+                    (OsString::from(name), path.as_path().as_os_str().to_owned())
+                }))
+                .collect();
+        Some(HelperSpec {
+            operation: "store trim".to_owned(),
+            program,
+            args: self.arguments_of(&self.arguments),
+            current_dir: Some(PathBuf::from("/")),
+            env_set,
+            env_remove: preloads(),
+            stdin: None,
+        })
+    }
+
+    /// The command of [`Trim::spec`], which a test starts without the runner.
+    #[cfg(test)]
     fn command(&self) -> Option<Command> {
-        let mut command = Command::new(self.bound.first()?.lookup.as_path());
-        command.args(self.arguments_of(&self.arguments));
-        for name in preloads() {
+        let spec = self.spec()?;
+        let mut command = Command::new(&spec.program);
+        command.args(&spec.args);
+        for name in &spec.env_remove {
             command.env_remove(name);
         }
-        for (name, value) in node_settings() {
+        for (name, value) in &spec.env_set {
             command.env(name, value);
         }
-        for (name, path) in &self.environment {
-            command.env(name, path.as_path());
+        if let Some(directory) = &spec.current_dir {
+            command.current_dir(directory);
         }
-        command.current_dir("/");
         Some(command)
     }
 
@@ -597,7 +620,7 @@ impl Trim {
         }
         // The run starts the bound program, which the check above found unchanged, and a plan that bound no program
         // starts none.
-        let Some(mut command) = self.command() else {
+        let Some(spec) = self.spec() else {
             return Err(TrimFailure::Refused(
                 "the plan bound no program to the trim, so the run starts none".to_owned(),
             ));
@@ -611,11 +634,22 @@ impl Trim {
                 "the run's budget stopped before the trim started".to_owned(),
             ));
         }
-        let program = PathBuf::from(command.get_program());
-        // The program shares the process group of Suds, so a terminal's interrupt reaches it and its workers, and
-        // the hold on the maintenance lock ends with them.
-        let output = command.output().map_err(|err| {
-            TrimFailure::Launch(format!("could not run {}: {err}", program.display()))
+        // The program runs in a process group of its own under the run's budget. A cancellation, a terminal's
+        // interrupt included, or the run's deadline kills the group, so an unattended run's trim ends within its
+        // budget and the hold on the maintenance lock ends with it.
+        let runner = HelperRunner::new(HelperPolicy {
+            tracker: Some(Arc::clone(tracker)),
+            per_call_timeout: TRIM_TIMEOUT,
+            ..HelperPolicy::default()
+        });
+        let output = runner.run(spec).map_err(|err| match err {
+            HelperError::Cancelled { .. } | HelperError::BudgetExhausted { .. } => {
+                TrimFailure::Stopped(format!("the run's budget stopped the trim: {err}"))
+            }
+            HelperError::SpawnFailed { .. } => TrimFailure::Launch(err.to_string()),
+            HelperError::TimedOut { .. } | HelperError::OutputExceeded { .. } => {
+                TrimFailure::Run(err.to_string())
+            }
         })?;
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
@@ -637,6 +671,10 @@ impl Trim {
     }
 }
 
+/// The longest that one trim's program runs. An unattended run's deadline ends it sooner, and a person's run has no
+/// deadline of its own, so this bound stays far above any trim that completes.
+const TRIM_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+
 /// What the shim that mise writes prints when it names no version of its program outside a project.
 // prose disable commitment/passive: the string quotes mise's own message, which the match must equal
 const SHIM_REFUSAL: &str = "No version is set for shim";
@@ -653,7 +691,7 @@ enum TrimFailure {
     Launch(String),
     /// The program ran and failed.
     Run(String),
-    /// The run's budget stopped before the program started.
+    /// The run's budget stopped the trim, before its program started or while it ran.
     Stopped(String),
 }
 
@@ -1054,22 +1092,9 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
                     .newest_modified
                     .as_deref()
                     .filter(|newest| *newest > idle_since.as_str());
-                match (
-                    recent,
-                    trim_of(&store.id, Some(&store.path), budget, inputs),
-                ) {
-                    (Some(newest), _) => Decision::Keep {
-                        reason: format!(
-                            "an entry changed at {newest}, after {idle_since}, so a build may write the store"
-                        ),
-                    },
-                    (None, Some(trim)) => match trim.refusal() {
-                        Some(reason) => Decision::Keep { reason },
-                        None => Decision::Trim { trim },
-                    },
-                    (None, None) => Decision::Audit {
-                        reason: "the store's program offers no trim".to_owned(),
-                    },
+                match recent {
+                    Some(newest) => recently_changed(newest, &idle_since),
+                    None => trim_decision(&store.id, &store.path, budget, inputs),
                 }
             }
         };
@@ -1103,6 +1128,28 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
         id: new_id("stores"),
         created_at: timestamp::format_utc(inputs.now),
         entries,
+    }
+}
+
+/// The decision for a store that changed at `newest`, after `idle_since`: a build may still write it, so it stays.
+pub(crate) fn recently_changed(newest: &str, idle_since: &str) -> Decision {
+    Decision::Keep {
+        reason: format!(
+            "an entry changed at {newest}, after {idle_since}, so a build may write the store"
+        ),
+    }
+}
+
+/// The trim of the store `id` at `path` to `budget` through its own program, or the reason that none runs.
+fn trim_decision(id: &str, path: &Path, budget: u64, inputs: &Inputs<'_>) -> Decision {
+    match trim_of(id, Some(path), budget, inputs) {
+        Some(trim) => match trim.refusal() {
+            Some(reason) => Decision::Keep { reason },
+            None => Decision::Trim { trim },
+        },
+        None => Decision::Audit {
+            reason: "the store's program offers no trim".to_owned(),
+        },
     }
 }
 
@@ -1157,9 +1204,6 @@ pub fn plan_pending(
             let budget = inputs.budgets.of(&store.id);
             let current = development::store_path(environment, &store.id);
             let decision = match budget {
-                _ if store.id != GO_BUILD_CACHE => Decision::Audit {
-                    reason: "maintenance evicts no other store".to_owned(),
-                },
                 // A record names no authority of its own, so a store that the settings no longer place there keeps
                 // its entries.
                 _ if current.as_deref() != Some(store.path.as_path()) => Decision::Blocked {
@@ -1175,8 +1219,16 @@ pub fn plan_pending(
                 // that replaced a parent beneath the home directory refuses the eviction.
                 Some(budget) => {
                     match development::store_identity(environment, store.path.as_path()) {
-                        Ok(Some(identity)) if identity == (store.device, store.inode) => {
+                        Ok(Some(identity))
+                            if identity == (store.device, store.inode)
+                                && store.id == GO_BUILD_CACHE =>
+                        {
                             go_eviction(store.path.as_path(), Some(identity), budget, inputs)
+                        }
+                        // The run that performs the trim judges the store's recent changes, since a pending record
+                        // states none.
+                        Ok(Some(identity)) if identity == (store.device, store.inode) => {
+                            trim_decision(&store.id, store.path.as_path(), budget, inputs)
                         }
                         Ok(_) => Decision::Blocked {
                             reason: format!(
@@ -1550,6 +1602,16 @@ impl ProgramSelection {
             listing: None,
             resolved: Vec::new(),
         }
+    }
+
+    /// A selection whose questions run under the budget of `tracker`, for a run that the budget bounds.
+    pub fn with_tracker(programs: &Programs, tracker: &Arc<BudgetTracker>) -> Self {
+        let mut selection = ProgramSelection::new(programs);
+        selection.runner = HelperRunner::new(HelperPolicy {
+            tracker: Some(Arc::clone(tracker)),
+            ..HelperPolicy::default()
+        });
+        selection
     }
 
     /// The mise that a shim at `path` runs, where `path` is a shim.
@@ -2653,6 +2715,15 @@ pub(crate) fn measure_directory(
     tracker: &Arc<BudgetTracker>,
     when: &str,
 ) -> Result<u64, String> {
+    measure_directory_with_change(path, tracker, when).map(|(bytes, _)| bytes)
+}
+
+/// Like [`measure_directory`], with the time of the newest change beneath `path`, in RFC 3339 form and UTC.
+pub(crate) fn measure_directory_with_change(
+    path: &Path,
+    tracker: &Arc<BudgetTracker>,
+    when: &str,
+) -> Result<(u64, Option<String>), String> {
     let mut scan = SharedScan::with_tracker(Arc::clone(tracker));
     let (measure, survey, _) = development::survey_tree_with(path, &mut scan, &mut |_, _| {});
     if scan.is_stopped() {
@@ -2671,7 +2742,7 @@ pub(crate) fn measure_directory(
             survey.skipped_mount_count
         ));
     }
-    Ok(measure.allocated_bytes)
+    Ok((measure.allocated_bytes, measure.newest_modified))
 }
 
 /// Like [`measure_after`], sharing an execution `tracker` for directory re-measurement.

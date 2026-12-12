@@ -234,6 +234,9 @@ pub fn apply_with_bounds(
             });
             continue;
         }
+        // The launches that the run's limit refused before this candidate's first helper, its process listing included,
+        // so a refusal can name the limit as its cause.
+        let refused_before = bounds.map(|b| b.tracker.refused_launches());
         let liveness = observe();
         let standings = registry();
         let judge = Judge {
@@ -247,8 +250,6 @@ pub fn apply_with_bounds(
         };
         // Set immediately before the deletion, so a refusal states whether the tree may have changed.
         let mut started = false;
-        // The launches that the run's limit refused before this candidate, so a refusal can name the limit as its cause.
-        let refused_before = bounds.map(|b| b.tracker.refused_launches());
         let outcome = match check(
             journal.directory(),
             candidate,
@@ -390,13 +391,14 @@ pub fn apply_with_bounds(
                 })
             }
         };
-        // A refusal before the deletion is the run's own stop where the run stood stopped, or its launch limit refused a
-        // helper of this candidate's checks. The cause is read before the journal's write, during which a deadline
-        // could pass.
+        // A refusal before the deletion is the run's own stop where a check met the stop, or its launch limit refused a
+        // helper of this candidate's checks. Each check that the stop refuses records the stop's cause, so the run reads
+        // that record and samples no clock: a deadline that passes after an unrelated refusal changes nothing.
         let stopped_by_run = outcome.is_err()
             && !started
             && bounds.is_some_and(|b| {
-                b.tracker.is_stopped() || Some(b.tracker.refused_launches()) != refused_before
+                b.tracker.stop_cause().is_some()
+                    || Some(b.tracker.refused_launches()) != refused_before
             });
         let refusal = match outcome {
             Ok(evidence) => {

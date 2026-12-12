@@ -2217,7 +2217,16 @@ fn maintain_on_a_thread(
     limit: Duration,
     waited: &str,
 ) -> Result<suds_core::maintain::MaintenanceReport, String> {
-    let settings = fixture.settings(true);
+    maintain_settings_on_a_thread(fixture, fixture.settings(true), limit, waited)
+}
+
+/// Runs maintenance with `settings` as [`maintain_on_a_thread`] does.
+fn maintain_settings_on_a_thread(
+    fixture: &Fixture,
+    settings: suds_core::state::Settings,
+    limit: Duration,
+    waited: &str,
+) -> Result<suds_core::maintain::MaintenanceReport, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let directories = fixture.directories.clone();
     let environment = fixture.environment.clone();
@@ -2719,9 +2728,10 @@ fn an_unjudged_cache_counts_once_across_both_store_phases() {
     let (stale, pending) = pending_cache(&mut fixture);
     let mut settings = fixture.settings(true);
     settings.budgets.insert("go.build-cache".to_owned(), 0);
+    // Two records of the one cache count once within the pending phase as across the phases.
     suds_core::state::write_pending_evictions(
         &fixture.directories.maintain_evictions(),
-        std::slice::from_ref(&pending),
+        &[pending.clone(), pending],
     )
     .unwrap();
     let observation = fixture
@@ -2745,6 +2755,12 @@ fn an_unjudged_cache_counts_once_across_both_store_phases() {
         report.pending_stores
     );
     assert!(held_in(report.stores.as_ref()), "{:?}", report.stores);
+    let pending_states: Vec<_> = report
+        .pending_stores
+        .as_ref()
+        .map(|run| run.stores.iter().map(|outcome| outcome.state).collect())
+        .unwrap_or_default();
+    assert_eq!(pending_states, [TrimState::Protected, TrimState::Protected]);
     assert!(stale.iter().all(|path| path.exists()));
     let unjudged: Vec<_> = report
         .incomplete
@@ -2801,20 +2817,10 @@ fn an_unreadable_reclaim_cursor_fails_the_run_before_any_removal() {
     let made = Command::new("mkfifo").arg(&cursor).status().unwrap();
     assert!(made.success());
     // A reader that waited for a writer would never return, so the run happens on a thread with a bound on the wait.
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result = maintain(&settings, &fixture.context(&Git::default()));
-            let _ = sender.send(format!("{result:?}"));
-        });
-        let Ok(result) = receiver.recv_timeout(Duration::from_secs(60)) else {
-            // A writer releases the waiting reader, so the test ends with its failure rather than hang.
-            let _ = fs::OpenOptions::new().write(true).open(&cursor);
-            panic!("the run waited on the cursor");
-        };
-        assert!(result.starts_with("Err("), "{result}");
-        assert!(result.contains("maintain-cursor-reclaim"), "{result}");
-    });
+    let result =
+        maintain_settings_on_a_thread(&fixture, settings, Duration::from_secs(60), "the cursor");
+    let error = result.expect_err("the run read an unreadable cursor as no pass");
+    assert!(error.contains("maintain-cursor-reclaim"), "{error}");
     assert!(stale.iter().all(|path| path.exists()));
     assert_eq!(
         suds_core::state::read_pending_evictions(&evictions).unwrap(),

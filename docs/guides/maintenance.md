@@ -138,8 +138,8 @@ and that skips its stores phase, records the cache in
 `maintain-evictions.json` in the state directory. A later run with the
 standing approval attempts the eviction before its scan, as
 `pending_stores` in its report shows. A pass in progress that counted the
-cache holds the eviction, whether it is the pass that the run continues or
-an observation's pass: a removal would leave that pass's total stale, a
+cache holds the eviction, whether it is the reclaim pass on disk, which may
+cover other roots than the run's, or an observation's pass: a removal would leave that pass's total stale, a
 stale pass never ends in a complete reading, and a held level could then
 never fall. A held eviction removes nothing, reads as protected in the
 report beside the size that the pass measured, and keeps its record. The
@@ -178,11 +178,12 @@ would end without a complete reading. The next pass reconsiders the
 checkout's build state. Another refusal, such as the cap on one
 candidate's verification, would repeat in the same pass, so its checkout
 keeps its place too. A removal that began and failed may have changed what
-the pass counted, so it marks the pass. A reclaiming run whose
-own cursor Suds cannot read, such as a link or a FIFO in its place, fails
-before any removal. An observation's cursor that Suds cannot read instead
-holds each eviction that it might have counted, and the run reports itself
-incomplete with `pending_stores_unjudged`.
+the pass counted, so it marks the pass. A run of either mode
+whose own cursor Suds cannot read, such as a link or a FIFO in its place,
+fails before any removal. A reclaiming run that cannot read the
+observation's cursor instead holds each eviction that the observation might
+have counted, and it reports itself incomplete with
+`pending_stores_unjudged`.
 
 Each mode keeps its own pass. An observation continues its pass in
 `maintain-cursor-observe.json`. A run observes under `--observe`, under a

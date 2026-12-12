@@ -1618,13 +1618,16 @@ fn maintain_locked(
         };
         let mut stores_plan = stores::plan_stores(&scan, &inputs);
         block_trims_inside_checkouts(&mut stores_plan);
+        stores::block_trims_without_reader_exclusion(&mut stores_plan);
         // Each trim starts the file that the selection binds, and the selection's questions run under the run's
         // budget.
         ProgramSelection::with_tracker(context.programs, &tracker)
             .bind(&mut stores_plan, context.programs);
-        // The phase holds the registry's lock from each trim's final check through its program's end.
-        let mut registry_lock = None;
         let docker = &context.programs.docker;
+        let boundary = stores::Boundary {
+            directories: context.directories,
+            environment: context.environment,
+        };
         report.stores = Some(
             stores::apply_gated(
                 &mut journal,
@@ -1632,18 +1635,9 @@ fn maintain_locked(
                 Authority::StandingApproval,
                 &tracker,
                 true,
+                &boundary,
                 &mut |entry| stores::measure_after_with_tracker(entry, docker, &tracker),
-                &mut |entry| {
-                    store_gate(
-                        context.directories,
-                        context.environment,
-                        &tracker,
-                        true,
-                        &mut registry_lock,
-                        entry,
-                    )?;
-                    observation.before_removal(&|pass| counted_entry(pass, entry))
-                },
+                &mut |entry| observation.before_removal(&|pass| counted_entry(pass, entry)),
             )
             .map_err(|err| err.to_string())?,
         );
@@ -1815,6 +1809,7 @@ fn run_pending_evictions(
             }
         }
         block_trim_inside_checkout(entry);
+        stores::block_trim_without_reader_exclusion(entry);
         selection.bind_entry(entry, context.programs);
     };
     let mut journal =
@@ -1825,17 +1820,7 @@ fn run_pending_evictions(
     // run's own pass and the observation's pass each take the mark where they counted the cache.
     let mut marked = false;
     let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
-    // The phase holds the registry's lock from each trim's final check through its program's end.
-    let mut registry_lock = None;
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        store_gate(
-            context.directories,
-            context.environment,
-            tracker,
-            true,
-            &mut registry_lock,
-            entry,
-        )?;
         if let Some((cursor_path, cursor, judged)) = &own
             && !marked
             && counted_entry(judged, entry)?
@@ -1858,6 +1843,10 @@ fn run_pending_evictions(
         Authority::StandingApproval,
         tracker,
         true,
+        &stores::Boundary {
+            directories: context.directories,
+            environment: context.environment,
+        },
         &mut prepare,
         &mut |entry| stores::measure_after_with_tracker(entry, docker, tracker),
         &mut before_removal,
@@ -1868,14 +1857,6 @@ fn run_pending_evictions(
     state::write_pending_evictions(path, &[])?;
     Ok((Some(report), marked))
 }
-
-/// The stores whose program excludes the store's readers while it removes, as its own documentation states: ccache
-/// runs the same cleanup within each compilation that stores a result, so its removals run beside concurrent builds by
-/// design, and `uv cache prune` makes in-use checks unless `--force` asks it not to.
-const EXCLUDES_ITS_READERS: [&str; 2] = ["ccache.cache", "uv.cache"];
-
-/// The stores whose trim removes every entry of the store, as the guide's table of stores states.
-const REMOVES_THE_WHOLE_STORE: [&str; 3] = ["go.module-cache", "pip.cache", "npm.cache"];
 
 /// The registry's coordination lock, which a phase of trims holds from each trim's final check through its program's
 /// end, so no client registers a checkout that a running trim could reach. A lock that Suds cannot take refuses every
@@ -1907,22 +1888,22 @@ pub fn store_gate(
     directories: &Directories,
     environment: &development::Environment,
     tracker: &Arc<BudgetTracker>,
-    unattended: bool,
     registry: &mut Option<Result<registry::CoordinationLock, String>>,
     entry: &stores::Entry,
 ) -> Result<(), String> {
-    match entry.decision {
-        stores::Decision::Trim { .. } => {}
-        // Suds evicts from Go's build cache under Go's own policy, and the eviction changes what the published reading
-        // measured as a trim does.
-        stores::Decision::Evict { .. } => {
-            return invalidate_pressure(
-                &directories.pressure(),
-                entry.measured_bytes.unwrap_or(u64::MAX),
-            );
+    match &entry.decision {
+        // A check of the processes holds at its moment alone, and a build outside the registry can open an entry after
+        // it. So only a program that proves that no other process reads or writes what it removes may trim, whoever
+        // approved the run, and the boundary refuses any other before it spends a lock or a read.
+        stores::Decision::Trim { trim } if !trim.excludes_readers => {
+            return Err(stores::reader_exclusion_refusal(&entry.id));
         }
+        // Suds evicts from Go's build cache under Go's own rules for each entry, so an eviction skips the checks of a
+        // program's trim, and it shares the registry's lock and the overlap's checks below.
+        stores::Decision::Trim { .. } | stores::Decision::Evict { .. } => {}
         _ => return Ok(()),
     }
+    let eviction = matches!(entry.decision, stores::Decision::Evict { .. });
     let Some(path) = entry.path.as_ref() else {
         return Ok(());
     };
@@ -1959,20 +1940,35 @@ pub fn store_gate(
             ));
         }
     }
-    // A program that removes the whole store would remove a checkout that no client registered inside it too.
-    if REMOVES_THE_WHOLE_STORE.contains(&entry.id.as_str())
-        && let Some(checkout) = stores::checkout_beneath(path.as_path(), tracker)?
-    {
+    // A mount at or beneath the store or a held checkout can carry one's entries into the other, as a bind mount of a
+    // checkout's directory into a cache bucket does, and no comparison of paths shows it. So any such mount refuses.
+    let mut roots = vec![path.as_path()];
+    roots.extend(
+        standings
+            .iter()
+            .filter(|(_, standing)| standing.event == registry::Event::Registered)
+            .map(|(held, _)| held.as_path()),
+    );
+    if let Some((point, root)) = crate::mounts::mount_beneath(&roots, tracker)? {
+        return Err(format!(
+            "{} is a mount point at or beneath {}, so Suds cannot exclude an overlap of the store and a held checkout",
+            point.display(),
+            root.display()
+        ));
+    }
+    // The eviction changes what the published reading measured, as a trim does.
+    if eviction {
+        return invalidate_pressure(
+            &directories.pressure(),
+            entry.measured_bytes.unwrap_or(u64::MAX),
+        );
+    }
+    // A program removes what it chooses, a whole store or one unreferenced directory, so a checkout that no client
+    // registered anywhere inside the store could go with it.
+    if let Some(checkout) = stores::checkout_beneath(path.as_path(), tracker)? {
         return Err(format!(
             "{} lies inside the store, and the trim would remove it with the store",
             checkout.display()
-        ));
-    }
-    let marker = development::store_layout(environment, &entry.id, path.as_path())?;
-    if entry.marker_identity.is_some() && marker != entry.marker_identity {
-        return Err(format!(
-            "the marker of {} changed since the plan measured the store",
-            path.as_path().display()
         ));
     }
     // A process that holds an entry of the store could lose it to the program, so its holder refuses the trim.
@@ -1985,13 +1981,13 @@ pub fn store_gate(
             ));
         }
     }
-    // A check of the processes holds at its moment alone, and a build outside the registry can open an entry after it.
-    // Only a program that excludes the store's readers itself proves that no process reads what it removes, so a run
-    // without a person trims no other store.
-    if unattended && !EXCLUDES_ITS_READERS.contains(&entry.id.as_str()) {
+    // The checks above can take a while, as the listing of every open file does, so the proof of the store's layout
+    // comes last: the store is still the directory that the plan measured, with the marker that the plan bound.
+    let marker = development::store_layout(environment, &entry.id, path.as_path(), entry.identity)?;
+    if entry.marker_identity.is_some() && marker != entry.marker_identity {
         return Err(format!(
-            "the program of {} excludes none of the store's readers while it removes, so only a person's run trims it",
-            entry.id
+            "the marker of {} changed since the plan measured the store",
+            path.as_path().display()
         ));
     }
     // A store of unknown size could hold the whole usage.

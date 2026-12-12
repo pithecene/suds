@@ -51,9 +51,10 @@ suds reclaim --root ~/workspace --save
 # Remove what that plan names.
 suds reclaim --apply PLAN
 
-# Plan each shared store's trim to its budget, then run the trims.
-suds stores
-suds stores --apply
+# Plan each shared store's trim to its budget and save the plan.
+suds stores --save
+# Run the trims of that saved plan.
+suds stores --apply PLAN
 
 # Plan the schedule that runs `suds maintain`, then place it.
 suds schedule --install

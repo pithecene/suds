@@ -4,7 +4,8 @@ This guide describes the `suds stores` command, which holds each shared store to
 
 ```sh
 suds stores                                  # the plan, with nothing changed
-suds stores --apply                          # run each trim that the plan names
+suds stores --save                           # the plan, saved for an apply
+suds stores --apply PLAN                     # run the trims of that saved plan
 suds stores --budget go.build-cache=20G --budget docker.images=40G
 ```
 
@@ -13,17 +14,32 @@ The command measures each store of the
 usage. A store that exceeds its budget takes the trim of its own program, and Suds
 evicts from Go's build cache itself.
 Without `--apply` the command prints the plan, with each command that it
-would run, and changes nothing.
+would run, and changes nothing. With `--save` it also records the plan in
+the journal and prints the command that applies the saved plan. The plan's identifier
+binds its whole content, so `--apply PLAN` runs the plan that a person
+read and builds no other. Suds refuses a record that changed after it
+saved the plan, and it blocks each store that a trim began on since then.
 
-With `--apply`, each trim passes the same check that a scheduled run's
-trims pass, immediately before its program starts: the store keeps the
-layout that its program writes, no checkout that a client holds overlaps
-it, no process of the user holds an entry beneath it, and a trim that
-empties the whole store finds no checkout inside it. The registry's lock
-holds from the first such check through the last program's end. A
-person's run trims every store; a scheduled run trims only a store whose
-program excludes its readers itself, as [Maintenance](maintenance.md)
-describes.
+Each trim and each eviction passes one boundary immediately before it
+starts, whether a person applies a saved plan or a scheduled run trims:
+
+- The program must prove that no other process reads or writes an entry
+  that it removes. A check of the processes holds at its moment alone,
+  and no program of this release proves that, so the boundary refuses
+  each trim through a store's own program, Docker's included. The plan
+  shows each such store as blocked. Suds' eviction from Go's build cache
+  follows Go's own rules for each entry.
+- No checkout that a client holds overlaps the store, by device and inode
+  along either path, and no mount point lies at or beneath the store or a
+  held checkout.
+- No checkout lies anywhere inside the store, since a program removes
+  what it chooses.
+- No process of the user holds an entry beneath the store.
+- The store is still the directory that the plan measured, with the
+  layout that its program writes.
+
+The registry's lock holds from the first such check through the last
+program's end.
 
 | Store | Default budget | Trim | What the trim removes |
 | :--- | :--- | :--- | :--- |

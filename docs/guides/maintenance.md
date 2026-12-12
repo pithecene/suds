@@ -128,27 +128,22 @@ another. Each reading says in its `enforced` field whether a filesystem
 limit enforces the ceiling, as [Arena](arena.md) describes.
 
 With the owner's standing approval in the settings, `maintain` reclaims
-derived state and trims the stores whose own program excludes their
-readers while it removes: ccache, whose compilations run the same
-cleanup beside each other, and uv, whose `cache prune` checks that no
-process uses the cache. A check of the processes holds at its moment
-alone, so the run trims no other store; `suds stores --apply` trims
-those for a person. The journal records the standing approval as the
-run's authority. Suds evicts from Go's build cache itself, and each other store's own
-program trims that store. A trim's program runs in a process group of its
-own under the run's budget: the run's deadline or its cancellation kills
-the group, so a trim cannot hold the run past its budget. Such a trim
-reports the store as stopped, with its size unknown. The run reads no
-container engine, so it trims none of Docker's storage. Immediately
-before each program starts, under the registry's lock, the run proves the
-store's layout again and refuses the trim where a checkout that a client
-holds contains the store or lies inside it, or where a process of the user
-holds an entry beneath the store: its working directory, its program, an
-open file, or a mapped file. A process that Suds cannot read refuses the
-trim too. The lock holds until the program ends. The gate also marks the
-published pressure reading incomplete, so a run that stops after a trim
-and before its next reading leaves no total that reads as current; the
-level stands until a complete reading.
+derived state and evicts from Go's build cache. It trims a store through
+the store's own program only where that program proves that no other
+process reads or writes an entry that it removes. A check of the
+processes holds at its moment alone, and no program of this release
+proves that, so the run trims no such store, and neither does
+`suds stores --apply`, as [Store Budgets](stores.md) describes. The
+journal records the standing approval as the run's authority. The run
+reads no container engine, so it trims none of Docker's storage.
+
+Immediately before an eviction's first removal, the run takes the
+registry's lock and refuses the eviction where a checkout that a client
+holds overlaps the cache, or where a mount point lies at or beneath the
+cache or a held checkout. The lock holds until the eviction ends. The
+boundary also marks the published pressure reading incomplete. A run that
+stops after a removal and before its next reading then leaves no total
+that reads as current, and the level stands until a complete reading.
 
 A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its

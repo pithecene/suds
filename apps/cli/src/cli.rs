@@ -256,10 +256,15 @@ pub struct StoresArgs {
     #[arg(long, value_name = "MINUTES", default_value_t = 60)]
     pub idle_minutes: u64,
 
-    /// Run the trims that the plan names. Without the option, Suds prints
-    /// the plan and changes nothing.
-    #[arg(long)]
-    pub apply: bool,
+    /// Record the plan in the journal, so a person can apply it by its
+    /// identifier, which binds the plan's whole content.
+    #[arg(long, conflicts_with = "apply")]
+    pub save: bool,
+
+    /// Run the trims of the saved plan of this identifier, and nothing else.
+    /// Without the option, Suds prints a plan and changes nothing.
+    #[arg(long, value_name = "PLAN")]
+    pub apply: Option<String>,
 
     /// The output format.
     #[arg(long, value_enum, default_value_t = Format::Table)]

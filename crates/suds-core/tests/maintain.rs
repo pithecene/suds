@@ -2662,6 +2662,9 @@ fn stale_ccache(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
         .insert("CCACHE_DIR".to_owned(), store.clone().into());
     fixture.programs.ccache = ccache;
     fixture.programs.search = Some(programs);
+    // The stub stands for an adapter outside Suds that proves that no other process reads what it removes, which no
+    // program of this release does, so the run reaches its command past the boundary.
+    fixture.programs.excluding_readers = vec!["ccache.cache".to_owned()];
     (store, log)
 }
 
@@ -2706,6 +2709,27 @@ fn a_pending_trim_runs_the_store_program() {
     assert!(!store.join("stale-a").exists());
     let left = suds_core::state::read_pending_evictions(&fixture.directories.maintain_evictions());
     assert!(left.unwrap().is_empty());
+}
+
+/// A pending trim whose program cannot prove that no other process reads what it removes starts no program under the
+/// standing approval, and its store reads as blocked before any question to the program.
+#[test]
+fn a_pending_trim_without_reader_exclusion_starts_no_program() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    fixture.programs.excluding_readers = Vec::new();
+    let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cannot prove")),
+        "{outcome:?}"
+    );
+    assert!(!log.exists());
+    assert!(store.join("stale-a").exists());
 }
 
 /// A pending trim keeps a store that a build changed within the idle time, as the stores phase does, and starts no
@@ -3023,6 +3047,8 @@ fn whole_store_trim_over_a_checkout_at(checkout: &str, fragment: &str) {
     );
     fixture.programs.go = go;
     fixture.programs.search = Some(programs);
+    // The stub stands for a qualified adapter, so the run reaches the checks that follow the one of its readers.
+    fixture.programs.excluding_readers = vec!["go.module-cache".to_owned()];
     fixture
         .environment
         .variables
@@ -3052,4 +3078,39 @@ fn whole_store_trim_over_a_checkout_at(checkout: &str, fragment: &str) {
     );
     assert!(!go_log.exists());
     assert!(project.join("main.go").exists());
+}
+
+/// A checkout that a client holds inside Go's build cache keeps the eviction from its first removal, since the shared
+/// check of overlaps runs under the registry's lock before it.
+#[test]
+fn a_held_checkout_inside_the_go_cache_keeps_its_eviction() {
+    let mut fixture = Fixture::new();
+    let (stale, pending, settings) = cache_over_budget(&mut fixture);
+    let checkout = pending.path.as_path().join("held");
+    fs::create_dir_all(&checkout).unwrap();
+    suds_core::registry::register(
+        &fixture.directories.registry(),
+        &checkout,
+        "bosun",
+        Some("wf-held"),
+        None,
+        100,
+    )
+    .unwrap();
+    suds_core::state::write_pending_evictions(
+        &fixture.directories.maintain_evictions(),
+        std::slice::from_ref(&pending),
+    )
+    .unwrap();
+    let report = run_one_slice(&fixture, &settings);
+    let outcome = pending_outcome(&report);
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("overlaps the store")),
+        "{outcome:?}"
+    );
+    assert!(stale.iter().all(|path| path.exists()));
 }

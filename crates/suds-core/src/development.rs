@@ -944,6 +944,7 @@ pub fn store_layout(
     environment: &Environment,
     id: &str,
     path: &Path,
+    identity: Option<(u64, u64)>,
 ) -> Result<Option<(u64, u64)>, String> {
     let Some(spec) = store_specs(environment)
         .into_iter()
@@ -951,16 +952,8 @@ pub fn store_layout(
     else {
         return Err(format!("discovery knows no store {id}"));
     };
-    if let Some(refusal) = layout_refusal(&spec.markers, &spec.any_marker, path)
+    layout_refusal(&spec.markers, &spec.any_marker, path, identity)
         .map_err(|err| format!("could not read the layout of {}: {err}", path.display()))?
-    {
-        return Err(refusal);
-    }
-    let Some(marker) = spec.markers.first() else {
-        return Ok(None);
-    };
-    let marker = path.join(&marker.path);
-    directory_identity(&marker).map_err(|err| format!("could not read {}: {err}", marker.display()))
 }
 
 /// The directory of each store that exists, without a measurement. An
@@ -1021,29 +1014,40 @@ impl Marker {
     /// marker states: a symbolic link names an entry elsewhere, so it proves nothing about the store's own layout, and
     /// a directory replaced during the walk cannot lead it outside the store. An entry that Suds cannot read is an
     /// error, not a missing marker.
-    fn stands(&self, store: &std::os::fd::OwnedFd) -> io::Result<bool> {
+    /// Returns none where the marker does not stand, and otherwise the identity of a directory marker, read from the
+    /// descriptor that the walk opened, or none for a file marker.
+    fn stands(&self, store: &std::os::fd::OwnedFd) -> io::Result<Option<Option<(u64, u64)>>> {
         use rustix::fs::{AtFlags, FileType};
         let components: Vec<_> = Path::new(&self.path).components().collect();
         let mut descriptor = store.try_clone()?;
         for (position, component) in components.iter().enumerate() {
             let std::path::Component::Normal(name) = component else {
-                return Ok(false);
+                return Ok(None);
             };
             let last = position + 1 == components.len();
             if last && !self.directory {
                 return match rustix::fs::statat(&descriptor, *name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile),
-                    Err(rustix::io::Errno::NOENT) => Ok(false),
+                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                        Ok(Some(None))
+                    }
+                    Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(None),
                     Err(err) => Err(err.into()),
                 };
             }
             match open_component(&descriptor, name)? {
                 Ok(next) => descriptor = next,
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(None),
             }
         }
-        Ok(true)
+        Ok(Some(Some(descriptor_identity(&descriptor)?)))
     }
+}
+
+/// The device and inode of the open file `descriptor`.
+fn descriptor_identity(descriptor: &std::os::fd::OwnedFd) -> io::Result<(u64, u64)> {
+    let stat = rustix::fs::fstat(descriptor)?;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
 /// Why `path` lacks the layout of a store whose entries `markers` must all stand and one of `any_marker` where it names
@@ -1052,7 +1056,8 @@ fn layout_refusal(
     markers: &[Marker],
     any_marker: &[Marker],
     path: &Path,
-) -> io::Result<Option<String>> {
+    identity: Option<(u64, u64)>,
+) -> io::Result<Result<Option<(u64, u64)>, String>> {
     // The markers open beneath the store's own descriptor, so a change of the path during the checks moves none of them
     // outside the store.
     let store = match rustix::fs::open(
@@ -1062,38 +1067,52 @@ fn layout_refusal(
     ) {
         Ok(store) => store,
         Err(rustix::io::Errno::NOENT) => {
-            return Ok(Some(format!("{} does not exist", path.display())));
+            return Ok(Err(format!("{} does not exist", path.display())));
         }
         Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-            return Ok(Some(format!("{} is no directory", path.display())));
+            return Ok(Err(format!("{} is no directory", path.display())));
         }
         Err(err) => return Err(err.into()),
     };
-    for marker in markers {
-        if !marker.stands(&store)? {
-            return Ok(Some(format!(
-                "{} lacks the store's marker {}",
-                path.display(),
-                marker.path
-            )));
+    // The proof holds for the directory that the plan measured alone, so another directory at the path refuses it.
+    if identity.is_some_and(|identity| identity != descriptor_identity(&store).unwrap_or((0, 0))) {
+        return Ok(Err(format!(
+            "another directory stands at {} since the plan measured the store",
+            path.display()
+        )));
+    }
+    // The first marker's identity comes from the same walk that proves it, so a marker replaced after the walk cannot
+    // lend its identity to the proof.
+    let mut first_identity = None;
+    for (position, marker) in markers.iter().enumerate() {
+        match marker.stands(&store)? {
+            None => {
+                return Ok(Err(format!(
+                    "{} lacks the store's marker {}",
+                    path.display(),
+                    marker.path
+                )));
+            }
+            Some(identity) if position == 0 => first_identity = identity,
+            Some(_) => {}
         }
     }
     if !any_marker.is_empty() {
         let mut found = false;
         for marker in any_marker {
-            if marker.stands(&store)? {
+            if marker.stands(&store)?.is_some() {
                 found = true;
                 break;
             }
         }
         if !found {
-            return Ok(Some(format!(
+            return Ok(Err(format!(
                 "{} holds none of the store's markers",
                 path.display()
             )));
         }
     }
-    Ok(None)
+    Ok(Ok(first_identity))
 }
 
 /// Whether `own` has the layout of Go's build cache: its notice, its trim
@@ -1654,9 +1673,9 @@ pub(crate) fn inspect_with_tracker(
             } else if !present {
                 StoreStatus::Absent
             } else {
-                match layout_refusal(&spec.markers, &spec.any_marker, &path) {
-                    Ok(None) => StoreStatus::Present,
-                    Ok(Some(_)) => StoreStatus::Unrecognized,
+                match layout_refusal(&spec.markers, &spec.any_marker, &path, identity) {
+                    Ok(Ok(_)) => StoreStatus::Present,
+                    Ok(Err(_)) => StoreStatus::Unrecognized,
                     // A marker that Suds cannot read leaves the store unproven, and the error stands in the scan.
                     Err(err) => {
                         scan.record_error(&path, &err);

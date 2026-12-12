@@ -126,6 +126,10 @@ pub enum Event {
     ReclaimPlanned {
         plan: ReclaimPlan,
     },
+    /// A person saved this plan of trims, so a later apply runs it and builds no other.
+    StoresPlanned {
+        plan: crate::stores::StoresPlan,
+    },
     ReclaimStarted {
         run: String,
         plan: String,
@@ -834,6 +838,8 @@ impl JournalState {
             Event::ReclaimPlanned { plan } => {
                 self.reclaim_plans.insert(plan.id.clone(), plan.clone());
             }
+            // A saved plan of trims starts no run, and an apply reads it from the records.
+            Event::StoresPlanned { .. } => {}
             Event::ReclaimStarted {
                 run,
                 plan,

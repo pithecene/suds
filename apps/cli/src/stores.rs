@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use suds_core::coordination::Mutation;
 use suds_core::development::{self, Environment};
 use suds_core::installed::Executable;
-use suds_core::organize::journal::Journal;
+use suds_core::organize::journal::{Event, Journal};
 use suds_core::reclaim::execute::Authority;
 use suds_core::stores::{
     self, Budgets, Decision, EngineUsage, Entry, Inputs, ProgramSelection, StoreOutcome,
@@ -25,6 +25,9 @@ pub fn stores_command(args: &StoresArgs) -> ExitCode {
 }
 
 fn run(args: &StoresArgs) -> Result<ExitCode, String> {
+    if let Some(id) = &args.apply {
+        return apply(args, id);
+    }
     let mut budgets = Budgets::default();
     for word in &args.budgets {
         let (id, bytes) = parse_budget(word)?;
@@ -64,18 +67,35 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         now: now_seconds(),
     };
     let mut plan = plan_stores(&scan, &inputs);
+    // The boundary refuses a trim whose program cannot prove that it excludes the store's readers, so the plan shows
+    // that refusal before it asks any program a question.
+    stores::block_trims_without_reader_exclusion(&mut plan);
     // A run from the command line may start each trim's program, so the plan binds the files that it starts.
     selection.bind(&mut plan, &programs);
 
-    if !args.apply {
-        return planned(emit(args.format, &plan, write_plan));
+    // A saved plan's identifier binds its whole content, so the person who reads this plan applies exactly it.
+    if args.save {
+        stores::seal(&mut plan)?;
+        let directory = journal_directory(&args.journal)?;
+        let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
+        journal
+            .append(Event::StoresPlanned { plan: plan.clone() })
+            .map_err(|err| err.to_string())?;
     }
+    planned(emit(args.format, &plan, |out, plan| {
+        write_plan(out, plan, args.save)
+    }))
+}
 
+/// Applies the plan that the journal records as `id`. A person inspected that plan, so the run builds no other, and
+/// each trim still passes the boundary of every store mutation.
+fn apply(args: &StoresArgs, id: &str) -> Result<ExitCode, String> {
     // A trim changes what a maintenance pass measures, so it waits for any maintenance run and marks each pass that
     // counted its store. Maintenance takes its lock before the journal, and the trim takes the two in the same order.
     let mut mutation = Mutation::begin(&crate::state_directories()?)?;
     let directory = journal_directory(&args.journal)?;
     let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
+    let plan = stores::recorded(&journal, id)?;
     let report = stores::apply(
         &mut journal,
         &plan,
@@ -83,15 +103,20 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
         &mut mutation,
         &Environment::of_process(),
         &mut |entry| {
-            // The engine's measure after a trim comes from the Docker that the plan bound, or from none, so the binding
-            // must hold before and after the measure.
-            let engine_entry = entry.path.is_none();
-            let check = || match &docker {
-                Ok(found) if engine_entry => found.refusal().map_or(Ok(()), Err),
-                _ => Ok(()),
+            // The engine's measure after a trim comes from the Docker that the plan bound, so that binding must hold
+            // before and after the measure.
+            let Decision::Trim { trim } = &entry.decision else {
+                return measure_after(entry, std::path::Path::new("docker"));
+            };
+            let check = || {
+                if entry.path.is_none() {
+                    trim.refusal().map_or(Ok(()), Err)
+                } else {
+                    Ok(())
+                }
             };
             check()?;
-            let measured = measure_after(entry, &programs.docker)?;
+            let measured = measure_after(entry, &trim.program)?;
             check()?;
             Ok(measured)
         },
@@ -155,7 +180,7 @@ fn plan_row(entry: &Entry) -> Vec<String> {
     ]
 }
 
-fn write_plan(out: &mut impl Write, plan: &StoresPlan) -> io::Result<()> {
+fn write_plan(out: &mut impl Write, plan: &StoresPlan, saved: bool) -> io::Result<()> {
     let header = ["STORE", "MEASURED", "BUDGET", "DECISION", "DETAIL"].map(str::to_owned);
     let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
         .chain(plan.entries.iter().map(plan_row))
@@ -174,8 +199,13 @@ fn write_plan(out: &mut impl Write, plan: &StoresPlan) -> io::Result<()> {
     writeln!(out)?;
     writeln!(
         out,
-        "The plan runs {trims} trims, each through the store's own program, except that Suds evicts from Go's build cache itself. Suds changed nothing. Run the command with --apply to run them."
-    )
+        "The plan runs {trims} trims, each through the store's own program, except that Suds evicts from Go's build cache itself. Suds changed nothing."
+    )?;
+    if saved {
+        writeln!(out, "Apply the plan with: suds stores --apply {}", plan.id)
+    } else {
+        writeln!(out, "Save the plan with --save to apply it.")
+    }
 }
 
 fn write_report(out: &mut impl Write, report: &StoresReport) -> io::Result<()> {

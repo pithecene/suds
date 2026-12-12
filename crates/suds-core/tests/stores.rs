@@ -196,6 +196,8 @@ impl Stubs {
             // The stubs' own directory is their search path, and their script names each system program by its
             // path, so no host's system directory, which may hold a Node, takes part in a test.
             search: Some(self.dir.path().to_path_buf()),
+            // A plan of the stubs names no qualified program, so a test that reaches a command qualifies it itself.
+            excluding_readers: Vec::new(),
         }
     }
 
@@ -342,11 +344,52 @@ fn plan_one(programs: &Programs, id: &str, ecosystem: Ecosystem, gib: u64) -> St
     )
 }
 
-/// A plan of `scan`, bound to its programs as the command binds it, since a run starts only a bound program.
+/// A plan of `scan`, bound to its programs as the command binds it, since a run starts only a bound program. Each stub
+/// stands for an adapter that proves that no other process reads what it removes, so the tests of each adapter's
+/// command reach the command past the boundary, which refuses every trim of a real program.
 fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
     let mut plan = plan_unbound(scan, programs, now);
     bind_programs(&mut plan, programs);
+    admit_readers(&mut plan);
     plan
+}
+
+/// Marks each trim of `plan` as one whose program excludes the store's readers, as a qualified adapter would.
+fn admit_readers(plan: &mut StoresPlan) {
+    for entry in &mut plan.entries {
+        if let Decision::Trim { trim } = &mut entry.decision {
+            trim.excludes_readers = true;
+        }
+    }
+}
+
+/// A state directory of its own and the process's environment, which the boundary of every mutation reads.
+struct BoundaryState {
+    _dir: TempDir,
+    directories: Directories,
+    environment: suds_core::development::Environment,
+}
+
+impl BoundaryState {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let directories = Directories {
+            state: dir.path().to_path_buf(),
+            config: dir.path().to_path_buf(),
+        };
+        BoundaryState {
+            _dir: dir,
+            directories,
+            environment: suds_core::development::Environment::of_process(),
+        }
+    }
+
+    fn boundary(&self) -> suds_core::stores::Boundary<'_> {
+        suds_core::stores::Boundary {
+            directories: &self.directories,
+            environment: &self.environment,
+        }
+    }
 }
 
 fn decision<'a>(plan: &'a StoresPlan, id: &str) -> &'a Decision {
@@ -1054,12 +1097,14 @@ fn a_run_without_external_trims_reads_them_as_not_scheduled() {
     let plan = plan(&every_store(&stubs), &stubs.programs(), NOW);
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let gate_state = BoundaryState::new();
     let report = apply_with_tracker(
         &mut journal,
         &plan,
         Authority::StandingApproval,
         &tracker,
         false,
+        &gate_state.boundary(),
         &mut |entry| Ok(entry.budget_bytes.unwrap_or(0)),
     )
     .unwrap();
@@ -1168,12 +1213,14 @@ fn a_trim_stopped_before_its_program_keeps_the_plans_deficit() {
         .store(true, std::sync::atomic::Ordering::Release);
     let tracker = Arc::new(BudgetTracker::new(budget));
     let mut journal = Journal::open(&stubs.dir.path().join("journal")).unwrap();
+    let gate_state = BoundaryState::new();
     let report = apply_with_tracker(
         &mut journal,
         &plan,
         Authority::Person,
         &tracker,
         true,
+        &gate_state.boundary(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -2817,12 +2864,22 @@ fn a_run_cancelled_at_the_first_removal_stops_its_eviction() {
     };
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let mut journal = Journal::open(&dir.path().join("journal.jsonl")).unwrap();
+    let state = Directories {
+        state: dir.path().join("state"),
+        config: dir.path().join("state"),
+    };
+    fs::create_dir_all(&state.state).unwrap();
+    let environment = suds_core::development::Environment::of_process();
     let report = suds_core::stores::apply_gated(
         &mut journal,
         &plan,
         Authority::Person,
         &tracker,
         true,
+        &suds_core::stores::Boundary {
+            directories: &state,
+            environment: &environment,
+        },
         &mut |_| Ok(0),
         &mut |_| {
             tracker.cancel();
@@ -3021,12 +3078,14 @@ fn a_stop_during_the_gate_holds_the_trims_program() {
     let plan = ccache_trim(&root, ": > \"${0%/*}/ran\"");
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let gate_state = BoundaryState::new();
     let report = apply_gated(
         &mut journal,
         &plan,
         Authority::Person,
         &tracker,
         true,
+        &gate_state.boundary(),
         &mut |_| Ok(0),
         &mut |_| {
             tracker.cancel();
@@ -3079,7 +3138,8 @@ fn a_trim_that_outlives_the_deadline_stops_and_its_program_ends() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let store_path = root.join("ccache");
-    fs::create_dir(&store_path).unwrap();
+    fs::create_dir_all(store_path.join("0")).unwrap();
+    fs::write(store_path.join("0/CACHEDIR.TAG"), b"").unwrap();
     let started = root.join("started");
     let ccache = root.join("ccache-program");
     let script = format!(
@@ -3109,12 +3169,14 @@ fn a_trim_that_outlives_the_deadline_stops_and_its_program_ends() {
         ..Budget::default()
     }));
     let began = std::time::Instant::now();
+    let gate_state = BoundaryState::new();
     let report = apply_with_tracker(
         &mut journal,
         &plan,
         Authority::StandingApproval,
         &tracker,
         true,
+        &gate_state.boundary(),
         &mut |_| Ok(0),
     )
     .unwrap();
@@ -3367,14 +3429,27 @@ fn trim_a_real_ccache(budget: u64) {
         "{:?}",
         plan.entries[0].decision
     );
+    // The test reads what the real program's command removes, so it qualifies the program as an adapter that proves
+    // its exclusion of readers, which no adapter of this release does.
+    admit_readers(&mut plan);
     let mut journal = Journal::open(&root.join("journal")).unwrap();
     let tracker = BudgetTracker::new(Budget::default());
+    let state = Directories {
+        state: root.join("state"),
+        config: root.join("state"),
+    };
+    fs::create_dir_all(&state.state).unwrap();
+    let environment = suds_core::development::Environment::of_process();
     let report = suds_core::stores::apply_with_tracker(
         &mut journal,
         &plan,
         Authority::Person,
         &tracker,
         true,
+        &suds_core::stores::Boundary {
+            directories: &state,
+            environment: &environment,
+        },
         &mut |entry| suds_core::stores::measure_after(entry, &programs.docker),
     )
     .unwrap();
@@ -3465,6 +3540,8 @@ fn a_module_cache_that_go_removed_whole_reads_as_freed() {
     plan.entries[0].measured_bytes =
         Some(measure_after(&plan.entries[0], &programs.docker).unwrap());
     bind_programs(&mut plan, &programs);
+    // The stub of Go stands for a qualified adapter, so the trim reaches its command past the boundary.
+    admit_readers(&mut plan);
     assert!(
         matches!(plan.entries[0].decision, Decision::Trim { .. }),
         "{:?}",
@@ -3472,12 +3549,14 @@ fn a_module_cache_that_go_removed_whole_reads_as_freed() {
     );
     let mut journal = Journal::open(&root.join("journal")).unwrap();
     let tracker = BudgetTracker::new(Budget::default());
+    let gate_state = BoundaryState::new();
     let report = apply_with_tracker(
         &mut journal,
         &plan,
         Authority::Person,
         &tracker,
         true,
+        &gate_state.boundary(),
         &mut |entry| measure_after(entry, &programs.docker),
     )
     .unwrap();
@@ -3517,9 +3596,9 @@ fn a_marker_proves_the_layout_only_with_its_own_kind_and_directories() {
         .into_iter()
         .collect(),
     };
-    let linked = store_layout(&environment, "ccache.cache", &ccache);
+    let linked = store_layout(&environment, "ccache.cache", &ccache, None);
     assert!(linked.is_err(), "{linked:?}");
-    let file = store_layout(&environment, "go.module-cache", &gomod);
+    let file = store_layout(&environment, "go.module-cache", &gomod, None);
     assert!(file.is_err(), "{file:?}");
     // The same layouts written by their programs prove the stores.
     fs::remove_file(ccache.join("0")).unwrap();
@@ -3529,10 +3608,10 @@ fn a_marker_proves_the_layout_only_with_its_own_kind_and_directories() {
         "Signature: 8a477f597d28d172789f06886806bc55",
     )
     .unwrap();
-    assert!(store_layout(&environment, "ccache.cache", &ccache).is_ok());
+    assert!(store_layout(&environment, "ccache.cache", &ccache, None).is_ok());
     fs::remove_file(gomod.join("cache/download")).unwrap();
     fs::create_dir_all(gomod.join("cache/download")).unwrap();
-    assert!(store_layout(&environment, "go.module-cache", &gomod).is_ok());
+    assert!(store_layout(&environment, "go.module-cache", &gomod, None).is_ok());
 }
 
 /// A module cache that is itself a checkout keeps a person's `go clean -modcache` from starting, since the program
@@ -3574,4 +3653,179 @@ fn a_persons_whole_store_trim_of_a_checkout_starts_no_program() {
     // The scan plans Docker's trims too, and only the program of the module cache stays unstarted.
     let log = stubs.log();
     assert!(log.iter().all(|line| !line.starts_with("go ")), "{log:?}");
+}
+
+/// A program that cannot prove that no other process reads what it removes starts nothing, whoever applies the plan,
+/// and its store reads as blocked with the reason.
+#[test]
+fn a_trim_without_reader_exclusion_starts_no_program() {
+    let stubs = Stubs::new();
+    let scanned = scan(vec![store(
+        "ccache.cache",
+        Ecosystem::Ccache,
+        12,
+        StoreStatus::Present,
+    )]);
+    let mut plan = plan_unbound(&scanned, &stubs.programs(), NOW);
+    bind_programs(&mut plan, &stubs.programs());
+    let dir = TempDir::new().unwrap();
+    let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
+    let report = apply(
+        &mut journal,
+        &plan,
+        Authority::Person,
+        &mut coordinated().mutation,
+        &suds_core::development::Environment::of_process(),
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    let ccache = outcome(&report, "ccache.cache");
+    assert_eq!(ccache.state, TrimState::Blocked, "{ccache:?}");
+    assert!(
+        ccache
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cannot prove")),
+        "{ccache:?}"
+    );
+    let log = stubs.log();
+    assert!(
+        log.iter().all(|line| !line.starts_with("ccache ")),
+        "{log:?}"
+    );
+}
+
+/// A plan shows each trim whose program cannot prove that it excludes the store's readers as blocked, before any
+/// question to a program.
+#[test]
+fn a_plan_blocks_each_trim_without_reader_exclusion() {
+    let stubs = Stubs::new();
+    let mut plan = plan_unbound(&every_store(&stubs), &stubs.programs(), NOW);
+    suds_core::stores::block_trims_without_reader_exclusion(&mut plan);
+    assert!(
+        plan.entries
+            .iter()
+            .all(|entry| !matches!(entry.decision, Decision::Trim { .. })),
+        "{plan:?}"
+    );
+    assert!(matches!(
+        decision(&plan, "ccache.cache"),
+        Decision::Blocked { .. }
+    ));
+}
+
+/// A saved plan reads back as Suds saved it, and a record whose content no longer matches its identifier refuses the
+/// whole plan, as does an identifier that the journal does not record.
+#[test]
+fn a_saved_plan_reads_back_as_saved_and_a_changed_record_refuses() {
+    use suds_core::organize::journal::Event;
+    let stubs = Stubs::new();
+    let mut saved = plan(&every_store(&stubs), &stubs.programs(), NOW);
+    suds_core::stores::seal(&mut saved).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
+    journal
+        .append(Event::StoresPlanned {
+            plan: saved.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        suds_core::stores::recorded(&journal, &saved.id).unwrap(),
+        saved
+    );
+    assert!(suds_core::stores::recorded(&journal, "stores-none").is_err());
+
+    let mut changed = saved.clone();
+    changed.entries[0].budget_bytes = Some(1);
+    let other = TempDir::new().unwrap();
+    let mut journal = Journal::open(&other.path().join("journal")).unwrap();
+    journal
+        .append(Event::StoresPlanned { plan: changed })
+        .unwrap();
+    let refused = suds_core::stores::recorded(&journal, &saved.id);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|reason| reason.contains("no longer matches")),
+        "{refused:?}"
+    );
+}
+
+/// A trim that began on a store after Suds saved the plan leaves the plan's measure of that store stale, so the
+/// store's entry reads as blocked, and every other entry stays as saved.
+#[test]
+fn a_trim_after_the_saved_plan_blocks_its_store() {
+    use suds_core::organize::journal::Event;
+    let stubs = Stubs::new();
+    let mut saved = plan(&every_store(&stubs), &stubs.programs(), NOW);
+    suds_core::stores::seal(&mut saved).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
+    journal
+        .append(Event::StoresPlanned {
+            plan: saved.clone(),
+        })
+        .unwrap();
+    journal
+        .append(Event::StoreTrimStarted {
+            run: "run-later".to_owned(),
+            store: "ccache.cache".to_owned(),
+            command: "ccache --cleanup".to_owned(),
+        })
+        .unwrap();
+    let read = suds_core::stores::recorded(&journal, &saved.id).unwrap();
+    assert!(
+        matches!(decision(&read, "ccache.cache"), Decision::Blocked { reason } if reason.contains("after Suds saved"))
+    );
+    assert_eq!(decision(&read, "uv.cache"), decision(&saved, "uv.cache"));
+}
+
+/// The proof of a store's layout holds for the directory that the plan measured alone, so another directory at the
+/// same path refuses it.
+#[test]
+fn a_layout_proof_holds_for_the_measured_directory_alone() {
+    let environment = suds_core::development::Environment::of_process();
+    let ccache = fixture_store("ccache.cache");
+    let identity = directory_identity(&ccache);
+    assert!(
+        suds_core::development::store_layout(&environment, "ccache.cache", &ccache, identity)
+            .is_ok()
+    );
+    let other =
+        suds_core::development::store_layout(&environment, "ccache.cache", &ccache, Some((0, 0)));
+    assert!(
+        other
+            .as_ref()
+            .is_err_and(|reason| reason.contains("another directory stands")),
+        "{other:?}"
+    );
+}
+
+/// An adapter that proves that no other process reads what it removes trims a disposable store under the standing
+/// approval, past the same boundary that a person's apply passes.
+#[test]
+fn a_qualified_adapter_trims_under_the_standing_approval() {
+    let dir = TempDir::new().unwrap();
+    let (root, state) = root_and_state(&dir);
+    let ran = root.join("ran");
+    let plan = ccache_trim(&root, &format!("/usr/bin/touch \"{}\"", ran.display()));
+    let mut journal = Journal::open(&root.join("journal")).unwrap();
+    let tracker = Arc::new(BudgetTracker::new(Budget::default()));
+    let environment = suds_core::development::Environment::of_process();
+    let report = apply_with_tracker(
+        &mut journal,
+        &plan,
+        Authority::StandingApproval,
+        &tracker,
+        true,
+        &suds_core::stores::Boundary {
+            directories: &state,
+            environment: &environment,
+        },
+        &mut |_| Ok(0),
+    )
+    .unwrap();
+    let ccache = outcome(&report, "ccache.cache");
+    assert_eq!(ccache.state, TrimState::Freed, "{ccache:?}");
+    assert!(ran.exists());
 }

@@ -125,6 +125,9 @@ pub struct Programs {
     /// search path. Such a program may start another, as a launcher of
     /// pnpm starts Node, and that one stands beside it.
     pub search: Option<PathBuf>,
+    /// The stores whose program proves that no other process reads or writes an entry that it removes. No program of
+    /// this release proves that, so a run names none, and a test names a stub that stands for such a program.
+    pub excluding_readers: Vec<String>,
 }
 
 /// The programs as a run finds them, with each directory that the search
@@ -152,6 +155,7 @@ impl Default for Programs {
             npm: PathBuf::from("npm"),
             node: PathBuf::from("node"),
             search: None,
+            excluding_readers: Vec::new(),
         }
     }
 }
@@ -250,6 +254,7 @@ impl Programs {
                 npm,
                 node,
                 search: search.filter(|_| beyond),
+                excluding_readers: Vec::new(),
             },
             unread,
         }
@@ -308,6 +313,10 @@ pub struct Trim {
     /// Each variable that sets a value of the command other than a path, such as the size that it trims to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<(String, String)>,
+    /// Whether the program proves that no other process reads or writes an entry that it removes. The boundary of
+    /// every store mutation refuses a trim without that proof, and no adapter of this release has one.
+    #[serde(default)]
+    pub excludes_readers: bool,
 }
 
 /// A directory that a plan bound by its path and its identity, or by its absence where no directory stood there.
@@ -371,6 +380,7 @@ impl Trim {
             directories: Vec::new(),
             layout: None,
             settings: Vec::new(),
+            excludes_readers: false,
         }
     }
 
@@ -658,6 +668,10 @@ impl Trim {
             ));
         }
         gate.map_err(TrimFailure::Refused)?;
+        // The gate can take a while, so the files and directories that the plan bound must still stand after it.
+        if let Some(reason) = self.refusal() {
+            return Err(TrimFailure::Refused(reason));
+        }
         // The program runs in a process group of its own under the run's budget. A cancellation, a terminal's
         // interrupt included, or the run's deadline kills the group, so an unattended run's trim ends within its
         // budget and the hold on the maintenance lock ends with it.
@@ -799,6 +813,7 @@ pub fn reduces(id: &str) -> bool {
         npm: unnamed.clone(),
         node: unnamed,
         search: None,
+        excluding_readers: Vec::new(),
     };
     let budgets = Budgets::default();
     let engine = Err(String::new());
@@ -1245,12 +1260,14 @@ pub fn plan_stores(scan: &DevelopmentScan, inputs: &Inputs<'_>) -> StoresPlan {
             },
         }),
     }
-    StoresPlan {
+    let mut plan = StoresPlan {
         schema: STORES_SCHEMA.to_owned(),
         id: new_id("stores"),
         created_at: timestamp::format_utc(inputs.now),
         entries,
-    }
+    };
+    qualify_reader_exclusion(&mut plan, inputs.programs);
+    plan
 }
 
 /// The decision for a store that changed at `newest`, after `idle_since`: a build may still write it, so it stays.
@@ -1356,6 +1373,7 @@ pub fn plan_pending(
                                 environment,
                                 &store.id,
                                 store.path.as_path(),
+                                Some(identity),
                             ) {
                                 Ok(marker) => {
                                     marker_identity = marker;
@@ -1391,12 +1409,14 @@ pub fn plan_pending(
             }
         })
         .collect();
-    StoresPlan {
+    let mut plan = StoresPlan {
         schema: STORES_SCHEMA.to_owned(),
         id: new_id("stores"),
         created_at: timestamp::format_utc(inputs.now),
         entries,
-    }
+    };
+    qualify_reader_exclusion(&mut plan, inputs.programs);
+    plan
 }
 
 /// Whether a store's program runs on Node. Suds starts such a program through the selected Node by its path, so no
@@ -2635,6 +2655,119 @@ pub struct TrimOutcome {
     pub failure: Option<String>,
 }
 
+/// The identifier that binds the whole content of `plan`: the SHA-256 digest of the plan's record without its own
+/// identifier. A record that changed after Suds saved it no longer matches its identifier.
+pub fn sealed_id(plan: &StoresPlan) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut content = plan.clone();
+    content.id = String::new();
+    let bytes =
+        serde_json::to_vec(&content).map_err(|err| format!("could not encode the plan: {err}"))?;
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("stores-{digest}"))
+}
+
+/// Gives `plan` the identifier that binds its content, so a person who saves it applies it by that identifier alone.
+pub fn seal(plan: &mut StoresPlan) -> Result<(), String> {
+    plan.id = sealed_id(plan)?;
+    Ok(())
+}
+
+/// The plan that the journal records as `id`, as a person inspected it. A record whose content no longer matches its
+/// identifier refuses the whole plan. A store that a trim or an eviction began after the record holds no longer what
+/// the plan measured, so its entry reads as blocked, and the record itself stays as it was.
+pub fn recorded(journal: &Journal, id: &str) -> Result<StoresPlan, String> {
+    let records = journal.records();
+    let Some((position, plan)) =
+        records
+            .iter()
+            .enumerate()
+            .find_map(|(position, record)| match &record.event {
+                Event::StoresPlanned { plan } if plan.id == id => Some((position, plan)),
+                _ => None,
+            })
+    else {
+        return Err(format!("the journal records no plan of trims {id}"));
+    };
+    if sealed_id(plan)? != id {
+        return Err(format!(
+            "the journal's record of the plan {id} no longer matches its identifier, so Suds applies none of it"
+        ));
+    }
+    let changed: std::collections::HashSet<&str> = records[position + 1..]
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::StoreTrimStarted { store, .. } => Some(store.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut plan = plan.clone();
+    for entry in &mut plan.entries {
+        if changed.contains(entry.id.as_str())
+            && matches!(
+                entry.decision,
+                Decision::Trim { .. } | Decision::Evict { .. }
+            )
+        {
+            entry.decision = Decision::Blocked {
+                reason: format!(
+                    "a trim of {} began after Suds saved the plan, so the plan's measure of it no longer holds",
+                    entry.id
+                ),
+            };
+        }
+    }
+    Ok(plan)
+}
+
+/// What the boundary of every store mutation reads: Suds' own state, for the registry and the published reading, and
+/// the environment that names each store's layout.
+pub struct Boundary<'a> {
+    pub directories: &'a crate::state::Directories,
+    pub environment: &'a Environment,
+}
+
+/// Marks each trim of `plan` whose store `programs` names among those whose program excludes its readers.
+fn qualify_reader_exclusion(plan: &mut StoresPlan, programs: &Programs) {
+    for entry in &mut plan.entries {
+        if let Decision::Trim { trim } = &mut entry.decision {
+            trim.excludes_readers = programs.excluding_readers.contains(&entry.id);
+        }
+    }
+}
+
+/// Blocks each trim of `plan` whose program cannot prove that no other process reads or writes an entry that it
+/// removes, before any question to the program, so a run spends none of its budget on a trim that the boundary would
+/// refuse.
+pub fn block_trims_without_reader_exclusion(plan: &mut StoresPlan) {
+    for entry in &mut plan.entries {
+        block_trim_without_reader_exclusion(entry);
+    }
+}
+
+/// Blocks the trim of one `entry` whose program cannot prove that it excludes the store's readers, as
+/// [`block_trims_without_reader_exclusion`] does for a plan.
+pub fn block_trim_without_reader_exclusion(entry: &mut Entry) {
+    if let Decision::Trim { trim } = &entry.decision
+        && !trim.excludes_readers
+    {
+        entry.decision = Decision::Blocked {
+            reason: reader_exclusion_refusal(&entry.id),
+        };
+    }
+}
+
+/// The reason that the boundary gives for a trim whose program cannot prove that it excludes the store's readers.
+pub fn reader_exclusion_refusal(id: &str) -> String {
+    format!(
+        "the program of {id} cannot prove that no other process reads or writes an entry that it removes, so Suds \
+         refuses the trim"
+    )
+}
+
 /// Runs each trim of `plan` and measures each store again through `measure`. Each trim first passes the boundary of
 /// every store mutation, which a scheduled run's trims pass too, with the stores found in `environment`, and then asks
 /// `mutation`, which refuses it where a pass that counted the store cannot take its mark. One failure leaves the other
@@ -2649,23 +2782,19 @@ pub fn apply(
 ) -> Result<StoresReport, JournalError> {
     let tracker = Arc::new(BudgetTracker::new(Budget::default()));
     let directories = mutation.directories().clone();
-    let mut registry_lock = None;
+    let boundary = Boundary {
+        directories: &directories,
+        environment,
+    };
     apply_gated(
         journal,
         plan,
         authority,
         &tracker,
         true,
+        &boundary,
         measure,
         &mut |entry| {
-            crate::maintain::store_gate(
-                &directories,
-                environment,
-                &tracker,
-                matches!(authority, Authority::StandingApproval),
-                &mut registry_lock,
-                entry,
-            )?;
             mutation.before_store_removal(
                 &entry.id,
                 entry.path.as_ref().map(|path| path.as_path()),
@@ -2684,6 +2813,7 @@ pub fn apply_with_tracker(
     authority: Authority,
     tracker: &Arc<BudgetTracker>,
     allow_external_trims: bool,
+    boundary: &Boundary,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
 ) -> Result<StoresReport, JournalError> {
     apply_gated(
@@ -2692,6 +2822,7 @@ pub fn apply_with_tracker(
         authority,
         tracker,
         allow_external_trims,
+        boundary,
         measure,
         &mut |_| Ok(()),
     )
@@ -2706,6 +2837,7 @@ pub fn apply_gated(
     authority: Authority,
     tracker: &Arc<BudgetTracker>,
     allow_external_trims: bool,
+    boundary: &Boundary,
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
     before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
 ) -> Result<StoresReport, JournalError> {
@@ -2715,6 +2847,7 @@ pub fn apply_gated(
         authority,
         tracker,
         allow_external_trims,
+        boundary,
         &mut |_| {},
         measure,
         before_removal,
@@ -2731,10 +2864,25 @@ pub fn apply_prepared(
     authority: Authority,
     tracker: &Arc<BudgetTracker>,
     allow_external_trims: bool,
+    boundary: &Boundary,
     prepare: &mut dyn FnMut(&mut Entry),
     measure: &mut dyn FnMut(&Entry) -> Result<u64, String>,
     before_removal: &mut dyn FnMut(&Entry) -> Result<(), String>,
 ) -> Result<StoresReport, JournalError> {
+    // Every route to a store's mutation passes this boundary before the caller's own check, so no caller can run a
+    // trim or an eviction past it. The run takes the registry's lock at its first mutation and holds it to the end.
+    let mut registry_lock = None;
+    let mut before_removal = |entry: &Entry| -> Result<(), String> {
+        crate::maintain::store_gate(
+            boundary.directories,
+            boundary.environment,
+            tracker,
+            &mut registry_lock,
+            entry,
+        )?;
+        before_removal(entry)
+    };
+    let before_removal = &mut before_removal;
     let run = new_id("run");
     journal.append(Event::StoresStarted {
         run: run.clone(),

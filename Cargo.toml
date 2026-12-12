@@ -38,6 +38,9 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 libc = "=0.2.191"
+# The identifier of a saved plan of trims binds the plan's whole content through its SHA-256 digest, so an apply
+# refuses a record that changed after a person inspected it.
+sha2 = "=0.10.9"
 # getrusage on macOS, which rustix lacks: the benchmark suite reads CPU time and the peak resident size through it.
 nix = { version = "=0.32.0", features = ["resource"] }
 # Safe SIGINT/SIGTERM handling without unsafe code so CLI shutdown coordinates

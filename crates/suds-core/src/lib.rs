@@ -41,6 +41,7 @@ pub mod inspection;
 pub mod installed;
 pub mod maintain;
 pub mod model;
+pub mod mounts;
 pub mod organize;
 pub mod platform;
 pub mod pressure;

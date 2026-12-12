@@ -1,0 +1,194 @@
+//! The mount points of the system, which the boundary of a store's mutation reads to exclude an overlap that no path
+//! shows: a bind mount, or another mount, within the store or within a checkout that a client holds.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::budget::BudgetTracker;
+
+/// The first mount point that lies at or beneath one of `roots`, with that root, or none. A mount at a root or
+/// beneath it can carry entries of another directory into it, so the caller cannot exclude an overlap through paths
+/// alone. A root that no longer exists holds no mount.
+pub fn mount_beneath(
+    roots: &[&Path],
+    tracker: &Arc<BudgetTracker>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let points = mount_points(tracker)?;
+    for root in roots {
+        let resolved = match std::fs::canonicalize(root) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("could not resolve {}: {err}", root.display())),
+        };
+        for spelling in spellings(&resolved) {
+            if let Some(point) = points.iter().find(|point| point.starts_with(&spelling)) {
+                return Ok(Some((point.clone(), root.to_path_buf())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Each spelling of `resolved` that the mount table may use. On macOS, the system's mount table names a path of the
+/// user's data through the data volume's mount point, which a firmlink hides from the resolved path.
+fn spellings(resolved: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![resolved.to_path_buf()];
+    if cfg!(target_os = "macos")
+        && let Ok(relative) = resolved.strip_prefix("/")
+    {
+        spellings.push(Path::new("/System/Volumes/Data").join(relative));
+    }
+    spellings
+}
+
+/// Every mount point of the process's view of the system, read from `/proc/self/mountinfo`.
+#[cfg(target_os = "linux")]
+fn mount_points(tracker: &Arc<BudgetTracker>) -> Result<Vec<PathBuf>, String> {
+    let table = std::fs::read("/proc/self/mountinfo")
+        .map_err(|err| format!("could not read /proc/self/mountinfo: {err}"))?;
+    if tracker.is_stopped() {
+        return Err("the run's budget stopped while Suds read the mount table".to_owned());
+    }
+    parse_mountinfo(&table)
+}
+
+/// Every mount point that the system's `mount` program lists. The program owns no state of Suds, and it reads the
+/// mount table, which macOS offers to a safe call only through it.
+#[cfg(target_os = "macos")]
+fn mount_points(tracker: &Arc<BudgetTracker>) -> Result<Vec<PathBuf>, String> {
+    let runner = crate::helper::HelperRunner::new(crate::helper::HelperPolicy {
+        tracker: Some(Arc::clone(tracker)),
+        ..crate::helper::HelperPolicy::default()
+    });
+    let output = runner
+        .run(crate::helper::HelperSpec {
+            operation: "mount".to_owned(),
+            program: PathBuf::from("/sbin/mount"),
+            args: Vec::new(),
+            current_dir: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+        })
+        .map_err(|err| format!("could not run /sbin/mount: {err}"))?;
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || !warnings.trim().is_empty() {
+        return Err(format!(
+            "/sbin/mount could not list every mount ({}): {}",
+            output.status,
+            warnings.trim()
+        ));
+    }
+    Ok(parse_mount_listing(&output.stdout))
+}
+
+/// The mount points of a `/proc/self/mountinfo` table. The fifth field holds each mount point, with a space, a tab, a
+/// newline, and a backslash written as a backslash and three octal digits.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo(table: &[u8]) -> Result<Vec<PathBuf>, String> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut points = Vec::new();
+    for line in table.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let point = line
+            .split(|byte| *byte == b' ')
+            .nth(4)
+            .ok_or_else(|| "a record of the mount table holds fewer than five fields".to_owned())?;
+        points.push(PathBuf::from(std::ffi::OsString::from_vec(unescape_octal(
+            point,
+        )?)));
+    }
+    Ok(points)
+}
+
+/// The bytes of `field` with each escape of a backslash and three octal digits read back as its byte.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_octal(field: &[u8]) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut position = 0;
+    while position < field.len() {
+        if field[position] != b'\\' {
+            bytes.push(field[position]);
+            position += 1;
+            continue;
+        }
+        let digits = field
+            .get(position + 1..position + 4)
+            .filter(|digits| digits.iter().all(|digit| (b'0'..=b'7').contains(digit)))
+            .ok_or_else(|| "a mount point of the mount table holds an unknown escape".to_owned())?;
+        let value = digits
+            .iter()
+            .fold(0u32, |value, digit| value * 8 + u32::from(digit - b'0'));
+        bytes.push(
+            u8::try_from(value).map_err(|_| "a mount point's escape exceeds a byte".to_owned())?,
+        );
+        position += 4;
+    }
+    Ok(bytes)
+}
+
+/// The mount points of the listing of macOS's `mount`, one line of `SOURCE on POINT (OPTIONS)` for each mount. The
+/// listing escapes nothing, so a line whose source or point holds ` on /` has more than one reading, and the function
+/// returns each, so an ambiguous line can only add a mount beneath a root.
+#[cfg(any(target_os = "macos", test))]
+fn parse_mount_listing(listing: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut points = Vec::new();
+    for line in listing.split(|byte| *byte == b'\n') {
+        let Some(end) = line.windows(2).rposition(|pair| pair == b" (") else {
+            continue;
+        };
+        let body = &line[..end];
+        for start in 0..body.len() {
+            if body[start..].starts_with(b" on /") {
+                let point = &body[start + 4..];
+                points.push(PathBuf::from(std::ffi::OsStr::from_bytes(point)));
+            }
+        }
+    }
+    points
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{parse_mount_listing, parse_mountinfo};
+
+    /// The table's fifth field names each mount point, and an escaped space or backslash reads back as itself.
+    #[test]
+    fn a_mountinfo_table_names_each_mount_point() {
+        let table = b"22 1 0:21 / / rw - ext4 /dev/root rw\n\
+                      40 22 0:35 /src /home/a\\040b/store rw - ext4 /dev/sda1 rw\n\
+                      41 22 0:36 / /home/c\\134d rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            parse_mountinfo(table).unwrap(),
+            vec![
+                PathBuf::from("/"),
+                PathBuf::from("/home/a b/store"),
+                PathBuf::from("/home/c\\d"),
+            ]
+        );
+        assert!(parse_mountinfo(b"22 1 0:21 / /a\\9 rw\n").is_err());
+        assert!(parse_mountinfo(b"22 1 0:21\n").is_err());
+    }
+
+    /// Each line of the listing names its mount point, and a line with two readings yields both.
+    #[test]
+    fn a_mount_listing_names_each_mount_point() {
+        let listing = b"/dev/disk3s1 on /System/Volumes/Data (apfs, local)\n\
+                        map auto_home on /System/Volumes/Data/home (autofs, automounted)\n\
+                        //u@host/share on /Volumes/x on /y (smbfs)\n";
+        assert_eq!(
+            parse_mount_listing(listing),
+            vec![
+                PathBuf::from("/System/Volumes/Data"),
+                PathBuf::from("/System/Volumes/Data/home"),
+                PathBuf::from("/Volumes/x on /y"),
+                PathBuf::from("/y"),
+            ]
+        );
+    }
+}

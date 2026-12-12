@@ -648,13 +648,19 @@ impl Trim {
             .run_holding(spec, ())
             .map(|(output, ())| output)
             .map_err(|err| match err {
+                // A stop after the program started may follow its first removal.
+                HelperError::Cancelled { .. } | HelperError::BudgetExhausted { .. }
+                    if runner.launches() > 0 =>
+                {
+                    TrimFailure::Interrupted(format!("the run's budget stopped the trim: {err}"))
+                }
                 HelperError::Cancelled { .. } | HelperError::BudgetExhausted { .. } => {
                     TrimFailure::Stopped(format!("the run's budget stopped the trim: {err}"))
                 }
                 // The run's deadline reached while the program ran reads as a timeout of the call, and the tracker
                 // notes the run's stop. A timeout without that stop is the trim's own bound.
                 HelperError::TimedOut { .. } if tracker.is_stopped() => {
-                    TrimFailure::Stopped(format!("the run's budget stopped the trim: {err}"))
+                    TrimFailure::Interrupted(format!("the run's budget stopped the trim: {err}"))
                 }
                 HelperError::SpawnFailed { .. } => TrimFailure::Launch(err.to_string()),
                 HelperError::TimedOut { .. } | HelperError::OutputExceeded { .. } => {
@@ -701,8 +707,10 @@ enum TrimFailure {
     Launch(String),
     /// The program ran and failed.
     Run(String),
-    /// The run's budget stopped the trim, before its program started or while it ran.
+    /// The run's budget stopped the trim before its program started.
     Stopped(String),
+    /// The run's budget stopped the trim while its program ran, so the program may have changed the store.
+    Interrupted(String),
 }
 
 impl TrimFailure {
@@ -711,8 +719,14 @@ impl TrimFailure {
             TrimFailure::Refused(reason)
             | TrimFailure::Launch(reason)
             | TrimFailure::Run(reason)
-            | TrimFailure::Stopped(reason) => reason,
+            | TrimFailure::Stopped(reason)
+            | TrimFailure::Interrupted(reason) => reason,
         }
+    }
+
+    /// Whether the store may differ from the plan's measure, since the program ran.
+    fn may_have_changed(&self) -> bool {
+        matches!(self, TrimFailure::Run(_) | TrimFailure::Interrupted(_))
     }
 
     fn state(&self) -> TrimState {
@@ -720,7 +734,7 @@ impl TrimFailure {
             TrimFailure::Refused(_) => TrimState::Blocked,
             TrimFailure::Launch(_) => TrimState::FailedToLaunch,
             TrimFailure::Run(_) => TrimState::Failed,
-            TrimFailure::Stopped(_) => TrimState::Stopped,
+            TrimFailure::Stopped(_) | TrimFailure::Interrupted(_) => TrimState::Stopped,
         }
     }
 }
@@ -2632,11 +2646,13 @@ pub fn apply_gated(
                 let (trim, outcome) =
                     run_trim(journal, &run, entry, tracker, measure, before_removal)?;
                 trims.push(trim);
-                stores.push(store_outcome(entry, outcome.0, outcome.1, outcome.2));
+                stores.push(store_outcome(
+                    entry, outcome.0, outcome.1, outcome.2, outcome.3,
+                ));
                 continue;
             }
         };
-        stores.push(store_outcome(entry, state, reason, None));
+        stores.push(store_outcome(entry, state, reason, None, false));
     }
     let succeeded = trims.iter().filter(|trim| trim.failure.is_none()).count();
     let freed_bytes = trims
@@ -2661,8 +2677,9 @@ pub fn apply_gated(
     })
 }
 
-/// The state of a store whose trim the run attempts, its reason, and its measure after the trim.
-type Attempt = (TrimState, Option<String>, Option<u64>);
+/// The state of a store whose trim the run attempts, its reason, its measure after the trim, and whether a program that
+/// ran may have changed the store without a measure after it.
+type Attempt = (TrimState, Option<String>, Option<u64>, bool);
 
 /// Runs the trim or the eviction of `entry`, journals it, and measures the store again.
 fn run_trim(
@@ -2693,7 +2710,7 @@ fn run_trim(
             after_bytes: None,
             failure: Some(reason.clone()),
         };
-        return Ok((trim, (TrimState::Stopped, Some(reason), None)));
+        return Ok((trim, (TrimState::Stopped, Some(reason), None, false)));
     }
     journal.append(Event::StoreTrimStarted {
         run: run.to_owned(),
@@ -2727,9 +2744,14 @@ fn run_trim(
         },
     })?;
     let attempt = match &outcome {
-        Ok(after) if *after < before_bytes => (TrimState::Freed, None, Some(*after)),
-        Ok(after) => (TrimState::FreedNothing, None, Some(*after)),
-        Err(failure) => (failure.state(), Some(failure.reason().to_owned()), None),
+        Ok(after) if *after < before_bytes => (TrimState::Freed, None, Some(*after), false),
+        Ok(after) => (TrimState::FreedNothing, None, Some(*after), false),
+        Err(failure) => (
+            failure.state(),
+            Some(failure.reason().to_owned()),
+            None,
+            failure.may_have_changed(),
+        ),
     };
     let trim = TrimOutcome {
         store: entry.id.clone(),
@@ -2747,11 +2769,14 @@ fn store_outcome(
     state: TrimState,
     reason: Option<String>,
     after_bytes: Option<u64>,
+    may_have_changed: bool,
 ) -> StoreOutcome {
-    // A program that ran and failed may have changed the store, so its size is unknown. A trim that never started
-    // left the store as the plan measured it, so that measure still states the deficit.
+    // A program that ran and failed, or that the run stopped while it ran, may have changed the store, so its size is
+    // unknown. A trim that never started left the store as the plan measured it, so that measure still states the
+    // deficit.
     let latest = match state {
         TrimState::Freed | TrimState::FreedNothing => after_bytes,
+        _ if may_have_changed => None,
         TrimState::Failed => None,
         _ => entry.measured_bytes,
     };

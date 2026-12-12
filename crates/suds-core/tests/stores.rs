@@ -3095,6 +3095,8 @@ fn a_trim_that_outlives_the_deadline_stops_and_its_program_ends() {
     assert!(began.elapsed() < std::time::Duration::from_secs(20));
     let store = outcome(&report, "ccache.cache");
     assert_eq!(store.state, TrimState::Stopped, "{store:?}");
+    // The program ran before the stop, so it may have removed entries, and the report states no deficit.
+    assert_eq!(store.deficit_bytes, None, "{store:?}");
     // The run killed the program's group and reaped the program, so no process holds its identifier.
     let pid = fs::read_to_string(&started).unwrap();
     let alive = Command::new("/bin/kill")

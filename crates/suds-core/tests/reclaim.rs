@@ -2415,68 +2415,6 @@ fn a_termination_signal_during_the_gate_alone() {
     assert!(report.removals.iter().all(|removal| !removal.removed));
 }
 
-/// A cancellation that ends the wait for the registry's lock is the run's stop: the run records its cause, and the
-/// refused removal reads as stopped by the run, so its checkout returns to the pass for a later run.
-#[test]
-fn a_cancellation_during_the_lock_wait_reads_as_the_run_stop() {
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
-    use suds_core::budget::{Budget, BudgetTracker, StopCause};
-    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
-
-    let fixture = Fixture::new();
-    fixture.record(&fixture.linked, registry::Event::Released);
-    let plan = fixture.plan(&nobody(), false);
-    assert_eq!(find(&plan, &fixture.linked).decision, Decision::Remove);
-    let tracker = BudgetTracker::new(Budget::default());
-    let bounds = ExecutionBounds {
-        tracker: Arc::clone(&tracker),
-        lock_timeout: std::time::Duration::from_secs(2),
-        max_entries_per_candidate: None,
-    };
-    let cancel = |_: &suds_core::reclaim::plan::Candidate| {
-        tracker.cancel_flag().store(true, Ordering::Release);
-    };
-    let mut cancel = cancel;
-    let registry_path = fixture.registry();
-    let mut journal = open_journal(&fixture.journal);
-    let report = apply_with_bounds(
-        &mut journal,
-        &plan,
-        Conditions {
-            authority: Authority::Person,
-            observe: &mut nobody,
-            registry: &mut || fixture.standings(),
-            registry_path: Some(&registry_path),
-            git: &Git::default(),
-            now: now() + 2 * IDLE_SECONDS,
-        },
-        ApplyHooks {
-            before_lock: Some(&mut cancel),
-            under_lock_before_remove: None,
-            before_removal: None,
-        },
-        Some(&bounds),
-    )
-    .unwrap();
-    assert!(fixture.linked.exists());
-    let removal = report
-        .removals
-        .iter()
-        .find(|r| r.path.as_path() == fixture.linked)
-        .unwrap();
-    assert!(!removal.removed);
-    assert!(
-        removal
-            .refusal
-            .as_deref()
-            .is_some_and(|r| r.contains("cancelled waiting for coordination lock")),
-        "{removal:?}"
-    );
-    assert!(removal.stopped_by_run, "{removal:?}");
-    assert_eq!(tracker.stop_cause(), Some(StopCause::Cancelled));
-}
-
 /// A launch that the launch limit refuses during a removal's verification refuses the removal, and the checkout
 /// returns to no pass: the limit is no stop of the run, so the run records no stop cause.
 #[test]
@@ -2536,6 +2474,14 @@ fn a_launch_limit_refusal_in_verification_leaves_the_checkout_in_place() {
     assert_eq!(tracker.stop_cause(), None);
 }
 
+/// A cancellation that ends the wait for the registry's lock is the run's stop: the run records its cause, and the
+/// refused removal reads as stopped by the run, so its checkout returns to the pass for a later run.
+#[test]
+fn a_cancellation_during_the_lock_wait_reads_as_the_run_stop() {
+    use std::sync::atomic::Ordering;
+    lock_wait_cancelled_by(&mut |tracker| tracker.cancel_flag().store(true, Ordering::Release));
+}
+
 /// A termination signal that ends the wait for the registry's lock is the run's stop, though the run's own flag stays
 /// clear: the executor reads the cause from the lock's outcome, not from its flag.
 #[test]
@@ -2546,14 +2492,23 @@ fn a_termination_signal_during_the_lock_wait_reads_as_the_run_stop() {
 #[test]
 #[ignore = "it raises the process-wide flag of a termination signal, so only a process of its own runs it"]
 fn a_termination_signal_during_the_lock_wait_alone() {
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use suds_core::budget::{Budget, BudgetTracker, StopCause};
-    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
-
     if std::env::var_os(support::ALONE).is_none() {
         return;
     }
+    let tracker = lock_wait_cancelled_by(&mut |_| suds_core::helper::request_global_cancel());
+    assert!(!tracker.cancel_flag().load(Ordering::Acquire));
+}
+
+/// Applies a plan that removes a released checkout, with `cancel` run before the wait for the registry's lock, and
+/// checks that the cancellation refused the removal as the run's stop. It returns the run's tracker.
+fn lock_wait_cancelled_by(
+    cancel: &mut dyn FnMut(&suds_core::budget::BudgetTracker),
+) -> std::sync::Arc<suds_core::budget::BudgetTracker> {
+    use std::sync::Arc;
+    use suds_core::budget::{Budget, BudgetTracker, StopCause};
+    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
+
     let fixture = Fixture::new();
     fixture.record(&fixture.linked, registry::Event::Released);
     let plan = fixture.plan(&nobody(), false);
@@ -2564,9 +2519,7 @@ fn a_termination_signal_during_the_lock_wait_alone() {
         lock_timeout: std::time::Duration::from_secs(2),
         max_entries_per_candidate: None,
     };
-    let mut signal = |_: &suds_core::reclaim::plan::Candidate| {
-        suds_core::helper::request_global_cancel();
-    };
+    let mut before_lock = |_: &suds_core::reclaim::plan::Candidate| cancel(&tracker);
     let registry_path = fixture.registry();
     let mut journal = open_journal(&fixture.journal);
     let report = apply_with_bounds(
@@ -2581,20 +2534,20 @@ fn a_termination_signal_during_the_lock_wait_alone() {
             now: now() + 2 * IDLE_SECONDS,
         },
         ApplyHooks {
-            before_lock: Some(&mut signal),
+            before_lock: Some(&mut before_lock),
             under_lock_before_remove: None,
             before_removal: None,
         },
         Some(&bounds),
     )
     .unwrap();
-    assert!(!tracker.cancel_flag().load(Ordering::Acquire));
     assert!(fixture.linked.exists());
     let removal = report
         .removals
         .iter()
         .find(|r| r.path.as_path() == fixture.linked)
         .unwrap();
+    assert!(!removal.removed);
     assert!(
         removal
             .refusal
@@ -2604,4 +2557,5 @@ fn a_termination_signal_during_the_lock_wait_alone() {
     );
     assert!(removal.stopped_by_run, "{removal:?}");
     assert_eq!(tracker.stop_cause(), Some(StopCause::Cancelled));
+    tracker
 }

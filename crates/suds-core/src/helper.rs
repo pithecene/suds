@@ -108,7 +108,7 @@ pub const DEFAULT_PER_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Limits applied to every helper process launched through a [`HelperRunner`].
 #[derive(Debug, Clone)]
 pub struct HelperPolicy {
-    /// Maximum helper subprocesses in flight at once.
+    /// Maximum helper subprocesses in flight simultaneously.
     pub max_concurrent: usize,
     /// Per-call timeout covering spawn, execution, and output drain.
     pub per_call_timeout: Duration,
@@ -1000,8 +1000,8 @@ mod tests {
         assert_eq!((tracker.launches(), tracker.refused_launches()), (1, 1));
     }
 
-    /// A program whose descendant leaves its group and keeps the output pipe open ends at the run's deadline: the
-    /// worker leaves the reader that waits on that pipe, and the run holding a lock does not wait past its budget.
+    /// A program whose descendant leaves its group and keeps the output pipe open ends at the run's deadline. The
+    /// worker leaves the reader that waits on that pipe, so a run that holds a lock waits no longer than its budget.
     #[test]
     fn a_descendant_that_keeps_the_pipe_open_holds_no_run_past_its_deadline() {
         let runner = HelperRunner::new(HelperPolicy {
@@ -1013,8 +1013,8 @@ mod tests {
             program: PathBuf::from("/bin/sh"),
             args: vec![
                 "-c".into(),
-                // The descendant closes each descriptor above its own output that it inherited, so it holds no pipe of a call
-                // that another test makes at the same time.
+                // The descendant closes each descriptor above its own output that it inherited, so it holds no pipe of
+                // a call that another test makes at the same time.
                 "/usr/bin/perl -e 'use POSIX qw(setsid); setsid(); POSIX::close($_) for 3 .. 1023; sleep 10' &".into(),
             ],
             current_dir: None,

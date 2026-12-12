@@ -792,8 +792,8 @@ fn store_specs(environment: &Environment) -> Vec<StoreSpec> {
                 .path("CCACHE_DIR")
                 .or_else(|| environment.cache_home().map(|cache| cache.join("ccache"))),
             markers: Vec::new(),
-            // ccache tags each of its sixteen first-level directories, so one tag proves the layout, and a directory
-            // that a variable names by mistake reads as unrecognized.
+            // Each of ccache's sixteen first-level directories carries a tag, so one tag proves the layout, and a
+            // directory that a variable names by mistake reads as unrecognized.
             any_marker: CCACHE_LEVELS
                 .iter()
                 .map(|level| Marker::file(&format!("{level}/CACHEDIR.TAG")))
@@ -938,8 +938,8 @@ pub fn store_path(environment: &Environment, id: &str) -> Option<PathBuf> {
 
 /// Proves again that `path` has the layout that discovery requires of the store `id`: each of its markers stands, and
 /// one of its alternative markers where it names any. Returns the identity of its first marker where that marker is a
-/// directory, as discovery binds it, or none. A pending record carries no proof of its own, so a run that acts on one proves
-/// the layout again rather than trust a directory that only kept its identity.
+/// directory, as discovery binds it, or none. A pending record carries no proof of its own, so a run that acts on one
+/// proves the layout again rather than trust a directory that only kept its identity.
 pub fn store_layout(
     environment: &Environment,
     id: &str,
@@ -1009,13 +1009,10 @@ impl Marker {
         }
     }
 
-    /// Whether the marker stands beneath the opened store `store` with its kind. Each component of its path opens
-    /// beneath the directory above it without following a link, and the last one is a file or a directory as the
-    /// marker states: a symbolic link names an entry elsewhere, so it proves nothing about the store's own layout, and
-    /// a directory replaced during the walk cannot lead it outside the store. An entry that Suds cannot read is an
-    /// error, not a missing marker.
-    /// Returns none where the marker does not stand, and otherwise the identity of a directory marker, read from the
-    /// descriptor that the walk opened, or none for a file marker.
+    /// Whether the marker stands beneath the opened `store` with its kind, walked without following a link. A link
+    /// names an entry elsewhere and proves nothing, and a directory replaced during the walk cannot lead outside the
+    /// store. Returns none where the marker does not stand, and otherwise the identity of a directory marker or none
+    /// for a file marker. An entry that Suds cannot read is an error.
     fn stands(&self, store: &std::os::fd::OwnedFd) -> io::Result<Option<Option<(u64, u64)>>> {
         use rustix::fs::{AtFlags, FileType};
         let components: Vec<_> = Path::new(&self.path).components().collect();
@@ -1058,7 +1055,7 @@ fn layout_refusal(
     path: &Path,
     identity: Option<(u64, u64)>,
 ) -> io::Result<Result<Option<(u64, u64)>, String>> {
-    // The markers open beneath the store's own descriptor, so a change of the path during the checks moves none of them
+    // The markers open beneath the store's own descriptor, so a path that changes during the checks moves none
     // outside the store.
     let store = match rustix::fs::open(
         path,

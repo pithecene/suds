@@ -114,6 +114,23 @@ fn copy_native(native: &Path, path: &Path) {
 /// A time long after every `newest_modified` of the fixture.
 const NOW: i64 = 2_000_000_000;
 
+/// The plan of one ccache store at `store_path`, whose program `ccache` runs `script`.
+fn ccache_plan(store_path: &Path, ccache: PathBuf, script: &str) -> StoresPlan {
+    program(&ccache, script, "755");
+    let mut scanned = scan(vec![store(
+        "ccache.cache",
+        Ecosystem::Ccache,
+        12,
+        StoreStatus::Present,
+    )]);
+    scanned.stores[0].path = store_path.to_path_buf();
+    let programs = Programs {
+        ccache,
+        ..Stubs::new().programs()
+    };
+    plan(&scanned, &programs, NOW)
+}
+
 /// A directory of stub programs. Each stub appends its name and its
 /// arguments to one log, and the stub of pnpm fails.
 struct Stubs {
@@ -345,8 +362,8 @@ fn plan_one(programs: &Programs, id: &str, ecosystem: Ecosystem, gib: u64) -> St
 }
 
 /// A plan of `scan`, bound to its programs as the command binds it, since a run starts only a bound program. Each stub
-/// stands for an adapter that proves that no other process reads what it removes, so the tests of each adapter's
-/// command reach the command past the boundary, which refuses every trim of a real program.
+/// stands for an adapter that proves that no other process reads what it removes, so a test reaches the stub's
+/// command past the boundary.
 fn plan(scan: &DevelopmentScan, programs: &Programs, now: i64) -> StoresPlan {
     let mut plan = plan_unbound(scan, programs, now);
     bind_programs(&mut plan, programs);
@@ -713,26 +730,15 @@ fn a_command_receives_the_bytes_of_a_path_that_is_not_utf8() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let store_path = root.join(OsStr::from_bytes(b"caf\xe9"));
-    fs::create_dir(&store_path).unwrap();
+    fs::create_dir_all(store_path.join("0")).unwrap();
+    fs::write(store_path.join("0/CACHEDIR.TAG"), b"").unwrap();
     let log = root.join("received");
     let ccache = root.join("ccache");
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\ntest -d \"$2\" && echo found > \"{}\"\n",
         log.display()
     );
-    program(&ccache, &script, "755");
-    let mut scanned = scan(vec![store(
-        "ccache.cache",
-        Ecosystem::Ccache,
-        12,
-        StoreStatus::Present,
-    )]);
-    scanned.stores[0].path.clone_from(&store_path);
-    let programs = Programs {
-        ccache,
-        ..Stubs::new().programs()
-    };
-    let plan = plan(&scanned, &programs, NOW);
+    let plan = ccache_plan(&store_path, ccache, &script);
     assert_eq!(plan.entries[0].path.as_ref().unwrap().as_path(), store_path);
     let mut journal = Journal::open(&root.join("journal")).unwrap();
     apply(
@@ -3146,19 +3152,7 @@ fn a_trim_that_outlives_the_deadline_stops_and_its_program_ends() {
         "#!/bin/sh\nif [ \"$1\" = --version ]\nthen\n  echo 'ccache version 4.9.0'\n  exit 0\nfi\necho $$ > \"{}\"\n/bin/sleep 30\n",
         started.display()
     );
-    program(&ccache, &script, "755");
-    let mut scanned = scan(vec![store(
-        "ccache.cache",
-        Ecosystem::Ccache,
-        12,
-        StoreStatus::Present,
-    )]);
-    scanned.stores[0].path.clone_from(&store_path);
-    let programs = Programs {
-        ccache,
-        ..Stubs::new().programs()
-    };
-    let plan = plan(&scanned, &programs, NOW);
+    let plan = ccache_plan(&store_path, ccache, &script);
     assert!(matches!(
         decision(&plan, "ccache.cache"),
         Decision::Trim { .. }
@@ -3335,9 +3329,9 @@ fn a_binding_whose_question_the_launch_limit_refused_reads_as_stopped() {
     assert!(!tracker.is_stopped());
 }
 
-/// A trim of a local ccache through the ccache that `SUDS_TEST_CCACHE` names brings its results under a budget above
-/// nothing. ccache keeps an inode cache in `tmp`, which its limit does not count, so the test counts the results. A stub accepts any command, so only the real program shows that ccache trims a local cache this way. The
-/// test does nothing where the variable names no program.
+/// The ccache that `SUDS_TEST_CCACHE` names trims a local ccache to a budget above nothing. Its inode cache in `tmp`
+/// lies outside its limit, so the test counts the results. A stub accepts any command, so only the real program shows
+/// that ccache trims a local cache this way. The test does nothing where the variable names no program.
 #[test]
 fn a_real_ccache_trims_its_local_cache_to_the_budget() {
     trim_a_real_ccache(64 * 1024);
@@ -3353,7 +3347,6 @@ fn a_real_ccache_under_a_zero_budget_keeps_no_result() {
 /// Fills a local ccache through the ccache that `SUDS_TEST_CCACHE` names, trims it to `budget`, and checks the
 /// results that remain. Where the variable names no program, it does nothing.
 fn trim_a_real_ccache(budget: u64) {
-    use suds_core::development::Environment;
     let Some(ccache) = std::env::var_os("SUDS_TEST_CCACHE").map(PathBuf::from) else {
         eprintln!("SUDS_TEST_CCACHE names no ccache, so the test does nothing");
         return;
@@ -3379,80 +3372,21 @@ fn trim_a_real_ccache(budget: u64) {
             .unwrap();
         assert!(compiled.success());
     }
-    let (device, inode) = directory_identity(&store).unwrap();
-    let pending = suds_core::state::PendingEviction {
-        id: "ccache.cache".to_owned(),
-        path: suds_core::organize::native::NativePath::new(store.clone()),
-        device,
-        inode,
-        measured_bytes: GIB,
-        measured_at: "2033-05-18T03:33:20Z".to_owned(),
-    };
-    let environment = Environment {
-        home: Some(root.clone()),
-        variables: [("CCACHE_DIR".to_owned(), store.as_os_str().to_owned())]
-            .into_iter()
-            .collect(),
-    };
-    let mut budgets = Budgets::default();
-    budgets.set("ccache.cache", budget);
-    let stubs = Stubs::new();
-    let mut programs = stubs.programs();
-    programs.ccache = ccache;
-    let engine = engine();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let mut plan = plan_pending(
-        &[pending],
-        &environment,
-        &Inputs {
-            budgets: &budgets,
-            programs: &programs,
-            engine: &engine,
-            builder_budget_option: "",
-            idle_seconds: 3600,
-            now: i64::try_from(now).unwrap() + 86_400,
+    let (report, plan) = trim_one_pending(
+        &root,
+        "ccache.cache",
+        &store,
+        "CCACHE_DIR",
+        budget,
+        |programs| {
+            programs.ccache = ccache;
         },
     );
-    plan.entries[0].measured_bytes =
-        Some(suds_core::stores::measure_after(&plan.entries[0], &programs.docker).unwrap());
     assert!(
         plan.entries[0].measured_bytes.unwrap() > budget,
         "{:?}",
         plan.entries[0]
     );
-    suds_core::stores::bind_programs(&mut plan, &programs);
-    assert!(
-        matches!(plan.entries[0].decision, Decision::Trim { .. }),
-        "{:?}",
-        plan.entries[0].decision
-    );
-    // The test reads what the real program's command removes, so it qualifies the program as an adapter that proves
-    // its exclusion of readers, which no adapter of this release does.
-    admit_readers(&mut plan);
-    let mut journal = Journal::open(&root.join("journal")).unwrap();
-    let tracker = BudgetTracker::new(Budget::default());
-    let state = Directories {
-        state: root.join("state"),
-        config: root.join("state"),
-    };
-    fs::create_dir_all(&state.state).unwrap();
-    let environment = suds_core::development::Environment::of_process();
-    let report = suds_core::stores::apply_with_tracker(
-        &mut journal,
-        &plan,
-        Authority::Person,
-        &tracker,
-        true,
-        &suds_core::stores::Boundary {
-            directories: &state,
-            environment: &environment,
-        },
-        &mut |entry| suds_core::stores::measure_after(entry, &programs.docker),
-    )
-    .unwrap();
     let outcome = &report.stores[0];
     assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
     assert!(outcome.after_bytes < outcome.measured_bytes, "{outcome:?}");
@@ -3488,38 +3422,37 @@ fn results_bytes(store: &Path) -> u64 {
     total
 }
 
-/// A successful `go clean -modcache` removes the module cache's directory itself, so the trim reads as freed with
-/// nothing left, not as a failed measure.
-#[test]
-fn a_module_cache_that_go_removed_whole_reads_as_freed() {
-    use suds_core::development::Environment;
-    let temporary = TempDir::new().unwrap();
-    let root = fs::canonicalize(temporary.path()).unwrap();
-    let store = root.join("gomod");
-    fs::create_dir_all(store.join("cache/download")).unwrap();
-    fs::write(store.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
-    let go = root.join("go");
-    program(&go, "#!/bin/sh\n/bin/rm -rf \"$GOMODCACHE\"\n", "755");
-    let (device, inode) = directory_identity(&store).unwrap();
+/// Plans the pending trim of the store `id` at `store`, which `variable` names beneath `root`, under `budget`, and
+/// applies it as a person. The closure `program` names the store's program, which stands for an adapter that excludes
+/// the store's readers, so the trim reaches its command past the boundary. Returns the report and the plan as measured.
+fn trim_one_pending(
+    root: &Path,
+    id: &str,
+    store: &Path,
+    variable: &str,
+    budget: u64,
+    program: impl FnOnce(&mut Programs),
+) -> (StoresReport, StoresPlan) {
+    let (device, inode) = directory_identity(store).unwrap();
     let pending = suds_core::state::PendingEviction {
-        id: "go.module-cache".to_owned(),
-        path: suds_core::organize::native::NativePath::new(store.clone()),
+        id: id.to_owned(),
+        path: suds_core::organize::native::NativePath::new(store.to_path_buf()),
         device,
         inode,
         measured_bytes: GIB,
         measured_at: "2033-05-18T03:33:20Z".to_owned(),
     };
-    let environment = Environment {
-        home: Some(root.clone()),
-        variables: [("GOMODCACHE".to_owned(), store.as_os_str().to_owned())]
+    let environment = suds_core::development::Environment {
+        home: Some(root.to_path_buf()),
+        variables: [(variable.to_owned(), store.as_os_str().to_owned())]
             .into_iter()
             .collect(),
     };
     let mut budgets = Budgets::default();
-    budgets.set("go.module-cache", 0);
+    budgets.set(id, budget);
     let stubs = Stubs::new();
     let mut programs = stubs.programs();
-    programs.go = go;
+    program(&mut programs);
     let engine = engine();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3540,7 +3473,6 @@ fn a_module_cache_that_go_removed_whole_reads_as_freed() {
     plan.entries[0].measured_bytes =
         Some(measure_after(&plan.entries[0], &programs.docker).unwrap());
     bind_programs(&mut plan, &programs);
-    // The stub of Go stands for a qualified adapter, so the trim reaches its command past the boundary.
     admit_readers(&mut plan);
     assert!(
         matches!(plan.entries[0].decision, Decision::Trim { .. }),
@@ -3560,6 +3492,30 @@ fn a_module_cache_that_go_removed_whole_reads_as_freed() {
         &mut |entry| measure_after(entry, &programs.docker),
     )
     .unwrap();
+    (report, plan)
+}
+
+/// A successful `go clean -modcache` removes the module cache's directory itself, so the trim reads as freed with
+/// nothing left, not as a failed measure.
+#[test]
+fn a_module_cache_that_go_removed_whole_reads_as_freed() {
+    let temporary = TempDir::new().unwrap();
+    let root = fs::canonicalize(temporary.path()).unwrap();
+    let store = root.join("gomod");
+    fs::create_dir_all(store.join("cache/download")).unwrap();
+    fs::write(store.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
+    let go = root.join("go");
+    program(&go, "#!/bin/sh\n/bin/rm -rf \"$GOMODCACHE\"\n", "755");
+    let (report, _) = trim_one_pending(
+        &root,
+        "go.module-cache",
+        &store,
+        "GOMODCACHE",
+        0,
+        |programs| {
+            programs.go = go;
+        },
+    );
     let outcome = &report.stores[0];
     assert_eq!(outcome.state, TrimState::Freed, "{outcome:?}");
     assert_eq!(outcome.after_bytes, Some(0), "{outcome:?}");
@@ -3567,7 +3523,7 @@ fn a_module_cache_that_go_removed_whole_reads_as_freed() {
 }
 
 /// A marker proves a store's layout only as the entry of the kind that its program writes, beneath directories of the
-/// store's own: a level of ccache that links to a tagged directory elsewhere proves nothing, and neither does a file
+/// store's own. A level of ccache that links to a tagged directory elsewhere proves nothing, and neither does a file
 /// where Go keeps the directory `cache/download`.
 #[test]
 fn a_marker_proves_the_layout_only_with_its_own_kind_and_directories() {
@@ -3714,21 +3670,27 @@ fn a_plan_blocks_each_trim_without_reader_exclusion() {
     ));
 }
 
+/// A journal in `dir` that records a sealed plan of every store, and that plan.
+fn journal_with_saved_plan(dir: &TempDir) -> (StoresPlan, Journal) {
+    let stubs = Stubs::new();
+    let mut saved = plan(&every_store(&stubs), &stubs.programs(), NOW);
+    suds_core::stores::seal(&mut saved).unwrap();
+    let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
+    journal
+        .append(suds_core::organize::journal::Event::StoresPlanned {
+            plan: saved.clone(),
+        })
+        .unwrap();
+    (saved, journal)
+}
+
 /// A saved plan reads back as Suds saved it, and a record whose content no longer matches its identifier refuses the
 /// whole plan, as does an identifier that the journal does not record.
 #[test]
 fn a_saved_plan_reads_back_as_saved_and_a_changed_record_refuses() {
     use suds_core::organize::journal::Event;
-    let stubs = Stubs::new();
-    let mut saved = plan(&every_store(&stubs), &stubs.programs(), NOW);
-    suds_core::stores::seal(&mut saved).unwrap();
     let dir = TempDir::new().unwrap();
-    let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
-    journal
-        .append(Event::StoresPlanned {
-            plan: saved.clone(),
-        })
-        .unwrap();
+    let (saved, journal) = journal_with_saved_plan(&dir);
     assert_eq!(
         suds_core::stores::recorded(&journal, &saved.id).unwrap(),
         saved
@@ -3756,16 +3718,8 @@ fn a_saved_plan_reads_back_as_saved_and_a_changed_record_refuses() {
 #[test]
 fn a_trim_after_the_saved_plan_blocks_its_store() {
     use suds_core::organize::journal::Event;
-    let stubs = Stubs::new();
-    let mut saved = plan(&every_store(&stubs), &stubs.programs(), NOW);
-    suds_core::stores::seal(&mut saved).unwrap();
     let dir = TempDir::new().unwrap();
-    let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
-    journal
-        .append(Event::StoresPlanned {
-            plan: saved.clone(),
-        })
-        .unwrap();
+    let (saved, mut journal) = journal_with_saved_plan(&dir);
     journal
         .append(Event::StoreTrimStarted {
             run: "run-later".to_owned(),

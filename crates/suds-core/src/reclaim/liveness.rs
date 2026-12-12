@@ -169,11 +169,9 @@ fn parse_lsof_with_uid(output: &[u8], this_user: u32) -> Liveness {
 }
 
 /// A process that holds an entry beneath `store`: its working directory, its program, a file that it holds open, or a
-/// file that it maps. None where no process of this user holds one. A store's program removes what it chooses, and an
-/// idle modification time does not show that no build reads an entry, so a trim runs only where no process holds one.
-/// A process of this user that Suds cannot read could hold one, so it is an error, as is any failure to read the
-/// process table but the end of a process or of a descriptor during the scan. Suds skips its own process. The scan
-/// checks the run's budget as it goes, so a stopped run releases its locks without finishing it.
+/// file that it maps, or none. An idle modification time shows no absence of readers, so a trim needs this check.
+/// A process that Suds cannot read, or a failed read of the process table other than an ended process, is an error.
+/// Suds skips its own process, and the scan checks the run's budget, so a stopped run releases its locks.
 #[cfg(target_os = "linux")]
 pub fn holder_beneath(
     store: &Path,

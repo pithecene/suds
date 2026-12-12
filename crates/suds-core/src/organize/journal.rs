@@ -3,7 +3,7 @@
 //! and Suds never rewrites or removes a record. Every move writes a record
 //! before its rename and another after it, so the next run can tell whether
 //! an interrupted rename happened. An exclusive lock on `journal.lock` keeps
-//! two processes from writing at once. Bytes after the last line feed remain
+//! two processes from writing simultaneously. Bytes after the last line feed remain
 //! from an append that did not finish and form no record, so a reader sets
 //! them aside and a writer removes them.
 

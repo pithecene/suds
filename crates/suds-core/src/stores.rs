@@ -658,8 +658,8 @@ impl Trim {
         };
         // Every check passed, so the trim will start its program. Only now may a pass in progress take the mark, which
         // a trim that Suds refused would spend for nothing.
-        // The gate read and wrote the cursors and may have asked a program, so a stop during it, or a launch of its
-        // question that the run's limit refused, holds the trim as stopped whatever the gate answered.
+        // The gate read and wrote the cursors and may have asked a program. So a stop during the gate, or a question
+        // whose launch the run's limit refused, holds the trim as stopped, whatever the gate answered.
         let refused_before_gate = tracker.refused_launches();
         let gate = before_start();
         if tracker.is_stopped() || tracker.refused_launches() != refused_before_gate {
@@ -680,7 +680,7 @@ impl Trim {
             per_call_timeout: TRIM_TIMEOUT,
             ..HelperPolicy::default()
         });
-        // The run waits until the killed group is reaped, so no program of the trim outlives the run's hold on the
+        // The run waits until it reaps the killed group, so no program of the trim outlives the run's hold on the
         // maintenance lock.
         let output = runner
             .run_holding(spec, ())
@@ -793,11 +793,15 @@ pub fn builder_budget_option(docker: &Path) -> &'static str {
     }
 }
 
-/// Whether a run can bring the store `id` within a budget: Suds evicts Go's build cache itself, and another store needs a
-/// trim of its own program. A store without either only reports its size, so no later run acts on a record of it.
-pub fn reduces(id: &str) -> bool {
+/// Whether a run can bring the store `id` within a budget: Suds evicts Go's build cache itself, and another store needs
+/// a trim of its own program that `programs` qualifies. The boundary blocks any other trim, so no run keeps a record of
+/// one.
+pub fn reduces(id: &str, programs: &Programs) -> bool {
     if id == GO_BUILD_CACHE {
         return true;
+    }
+    if !programs.excluding_readers.iter().any(|store| store == id) {
+        return false;
     }
     // The question names a placeholder for every program and path, since it asks only which stores have a trim.
     let unnamed = PathBuf::new();
@@ -850,16 +854,16 @@ fn trim_of(id: &str, path: Option<&Path>, budget: u64, inputs: &Inputs<'_>) -> O
             ],
             "each package file that no project holds by a hard link",
         ),
-        // A local cache refuses the remote cleanup `--trim-dir`, so the program cleans the cache that `CCACHE_DIR` names
-        // to the size that `CCACHE_MAXSIZE` states for this run alone, which changes no configuration. The program
-        // reads a size without a unit in gibibytes, so the adapter states the budget in kibibytes.
+        // A local cache refuses the remote cleanup `--trim-dir`, so the program cleans the cache that `CCACHE_DIR`
+        // names to the size that `CCACHE_MAXSIZE` states for this run alone, which changes no configuration. The
+        // program reads a size without a unit in gibibytes, so the adapter states the budget in kibibytes.
         "ccache.cache" => Trim::new(
             &programs.ccache,
             vec![word("--cleanup")],
             "the least recently used results beyond the budget",
         )
         .with("CCACHE_DIR", path?)
-        // ccache reads a limit of zero as no limit, so a budget below a kibibyte asks for the least that it states.
+        // A limit of zero means no limit to ccache, so a budget below a kibibyte asks for the least that it states.
         .setting(
             "CCACHE_MAXSIZE",
             format!("{}Ki", (budget / 1024).max(1)),
@@ -956,8 +960,8 @@ pub enum Decision {
     /// The store exceeds its budget and Suds trims it, but a check that the
     /// trim needs failed, so the trim waits for a later plan.
     Blocked { reason: String },
-    /// The run's budget or a cancellation stopped the run while it qualified the trim's program, so the store waits for a
-    /// later run.
+    /// The run's budget or a cancellation stopped the run while it qualified the trim's program, so the store waits for
+    /// a later run.
     Stopped { reason: String },
     /// The store exceeds its budget, and no installed tool can maintain it.
     /// The store keeps its measure, and the reason names the missing tool.
@@ -1018,7 +1022,7 @@ pub fn engine_usage(docker: &Path) -> Result<EngineUsage, String> {
 }
 
 /// Like [`engine_usage`], under the execution `tracker`. The question runs in a process group of its own within the
-/// runner's per-call timeout and output bound, and a termination signal or the tracker's stop kills the group, so a
+/// runner's per-call timeout and output bound. A termination signal or the tracker's stop kills the group, so a
 /// stalled engine holds no lock past the bound. Every measure of the engine, before a trim and after it, meets the
 /// same limits.
 pub(crate) fn engine_usage_with_tracker(
@@ -1366,7 +1370,7 @@ pub fn plan_pending(
                             go_eviction(store.path.as_path(), Some(identity), budget, inputs)
                         }
                         // The run that performs the trim judges the store's recent changes, since a pending record
-                        // states none, and it proves the store's layout again, since a directory may keep its
+                        // states none. It also proves the store's layout again, since a directory may keep its
                         // identity and lose the layout that made it a store.
                         Ok(Some(identity)) if identity == (store.device, store.inode) => {
                             match development::store_layout(
@@ -1394,8 +1398,9 @@ pub fn plan_pending(
                     }
                 }
             };
-            // The record's size only scheduled the work, and the run measures each store that it may trim again. A store
-            // that the plan refuses keeps no size, so the report states no deficit from an earlier slice's measure.
+            // The record's size only scheduled the work, and the run measures each store that it may trim again. A
+            // store that the plan refuses keeps no size, so the report states no deficit from an earlier slice's
+            // measure.
             let measured_bytes = matches!(decision, Decision::Trim { .. } | Decision::Evict { .. })
                 .then_some(store.measured_bytes);
             Entry {
@@ -1927,9 +1932,9 @@ impl ProgramSelection {
         self.select_from_mise(&mise, &target, name, serves)
     }
 
-    /// The file that the command runs for `program`, bound: the installation that Suds selects for a shim of mise,
-    /// or the file that the search finds. None where neither the search nor mise holds the program. The command reads the engine's
-    /// usage through Docker before any plan, and the trims of Docker later bind the same file or refuse.
+    /// The file that the command runs for `program`, bound: the installation that Suds selects for a shim of mise, or
+    /// the file that the search finds. None where neither the search nor mise holds the program. The command reads the
+    /// engine's usage through Docker before any plan, and the trims of Docker later bind the same file or refuse.
     pub fn resolve(&mut self, program: &Path) -> Result<Option<Executable>, String> {
         let found = match self.program(program, &mut |_, _| Ok(())) {
             Ok((found, ())) => found,
@@ -2678,7 +2683,7 @@ pub fn seal(plan: &mut StoresPlan) -> Result<(), String> {
 
 /// The plan that the journal records as `id`, as a person inspected it. A record whose content no longer matches its
 /// identifier refuses the whole plan. A store that a trim or an eviction began after the record holds no longer what
-/// the plan measured, so its entry reads as blocked, and the record itself stays as it was.
+/// the plan measured, so its entry reads as blocked, and the record itself stays unchanged.
 pub fn recorded(journal: &Journal, id: &str) -> Result<StoresPlan, String> {
     let records = journal.records();
     let Some((position, plan)) =
@@ -2740,8 +2745,7 @@ fn qualify_reader_exclusion(plan: &mut StoresPlan, programs: &Programs) {
 }
 
 /// Blocks each trim of `plan` whose program cannot prove that no other process reads or writes an entry that it
-/// removes, before any question to the program, so a run spends none of its budget on a trim that the boundary would
-/// refuse.
+/// removes. A run then spends none of its budget on a question to a program whose trim the boundary would refuse.
 pub fn block_trims_without_reader_exclusion(plan: &mut StoresPlan) {
     for entry in &mut plan.entries {
         block_trim_without_reader_exclusion(entry);
@@ -2768,10 +2772,9 @@ pub fn reader_exclusion_refusal(id: &str) -> String {
     )
 }
 
-/// Runs each trim of `plan` and measures each store again through `measure`. Each trim first passes the boundary of
-/// every store mutation, which a scheduled run's trims pass too, with the stores found in `environment`, and then asks
-/// `mutation`, which refuses it where a pass that counted the store cannot take its mark. One failure leaves the other
-/// trims to proceed, and a journal failure stops the run.
+/// Runs each trim of `plan` and measures each store again through `measure`. Each trim first passes `boundary`, which
+/// every store mutation passes. Then `mutation` refuses it where a pass that counted the store cannot take its mark.
+/// One failure leaves the other trims to proceed, and a journal failure stops the run.
 pub fn apply(
     journal: &mut Journal,
     plan: &StoresPlan,
@@ -2831,6 +2834,7 @@ pub fn apply_with_tracker(
 /// Like [`apply_with_tracker`], calling `before_removal` for an eviction immediately before its first removal, and
 /// for a trim through another program immediately before the program starts. A failure of that call refuses the
 /// trim, which then removes nothing.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_gated(
     journal: &mut Journal,
     plan: &StoresPlan,
@@ -3090,10 +3094,9 @@ pub(crate) fn measure_directory(
     measure_directory_with_change(path, tracker, when).map(|(bytes, _)| bytes)
 }
 
-/// Like [`measure_directory`], with the time of the newest change beneath `path`, in RFC 3339 form and UTC.
-/// The first checkout beneath the store at `path`, walked within `tracker`, or none. A trim that removes the whole store
-/// would remove a checkout inside it along with the store's entries, and a marker proves the store's layout, not that
-/// every entry beneath it is the store's own. A walk that could not read an entry, met a mount point, or stopped
+/// The first checkout beneath the store at `path`, walked within `tracker`, or none. A trim that removes the whole
+/// store would remove a checkout inside it along with the store's entries, and a marker proves the store's layout, not
+/// that every entry beneath it is the store's own. A walk that could not read an entry, met a mount point, or stopped
 /// cannot exclude a checkout, so it is an error.
 pub(crate) fn checkout_beneath(
     path: &Path,
@@ -3132,6 +3135,7 @@ pub(crate) fn checkout_beneath(
     Ok(None)
 }
 
+/// Like [`measure_directory`], with the time of the newest change beneath `path`, in RFC 3339 form and UTC.
 pub(crate) fn measure_directory_with_change(
     path: &Path,
     tracker: &Arc<BudgetTracker>,
@@ -3257,18 +3261,19 @@ mod tests {
 mod launch_tests {
     use super::*;
 
-    /// A run reduces Go's build cache itself and each store that its program trims, and no store that only reports
-    /// its size.
+    /// A run reduces Go's build cache itself and each store whose program it qualifies, and no store that only
+    /// reports its size.
     #[test]
     fn a_run_reduces_only_a_store_that_it_can_trim() {
-        for id in [
-            "go.build-cache",
-            "go.module-cache",
-            "ccache.cache",
-            "npm.cache",
-            "pnpm.store",
-        ] {
-            assert!(reduces(id), "{id}");
+        let trimmed = ["go.module-cache", "ccache.cache", "npm.cache", "pnpm.store"];
+        let qualified = Programs {
+            excluding_readers: trimmed.iter().map(|id| (*id).to_owned()).collect(),
+            ..Programs::default()
+        };
+        assert!(reduces("go.build-cache", &Programs::default()));
+        for id in trimmed {
+            assert!(reduces(id, &qualified), "{id}");
+            assert!(!reduces(id, &Programs::default()), "{id}");
         }
         for id in [
             "cargo.registry",
@@ -3276,7 +3281,7 @@ mod launch_tests {
             "vcpkg.binary-cache",
             "bazel.output-bases",
         ] {
-            assert!(!reduces(id), "{id}");
+            assert!(!reduces(id, &qualified), "{id}");
         }
     }
 

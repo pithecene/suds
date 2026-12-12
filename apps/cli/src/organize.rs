@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use suds_core::organize::execute::{self, RunReport};
-use suds_core::organize::journal::{self, Journal, JournalState, RunKind, RunStatus, RunSummary};
+use suds_core::organize::journal::{
+    self, Event, Journal, JournalState, RunKind, RunStatus, RunSummary,
+};
 use suds_core::organize::plan::{MovePlan, MoveRequest, PRECONDITIONS, plan_move};
 use suds_core::roots;
 
@@ -331,6 +333,14 @@ pub(crate) fn journal_directory(option: &JournalOption) -> Result<PathBuf, Strin
         }
         None => journal::default_directory().map_err(|err| err.to_string()),
     }
+}
+
+/// Appends `event`, a plan that a person may apply by its identifier, to
+/// the journal that `option` names.
+pub(crate) fn record_plan(option: &JournalOption, event: Event) -> Result<(), String> {
+    let directory = journal_directory(option)?;
+    let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
+    journal.append(event).map_err(|err| err.to_string())
 }
 
 /// The working directory when any path is relative, and an empty path, to

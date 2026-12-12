@@ -16,7 +16,7 @@ use suds_core::registry::{self, Reading, Standings};
 use suds_core::state::Directories;
 
 use crate::cli::ReclaimArgs;
-use crate::organize::journal_directory;
+use crate::organize::{journal_directory, record_plan};
 use crate::output::{emit, finish, planned, ran};
 use crate::table::{escape, format_bytes, write_rows};
 use crate::{now_seconds, workspaces_of};
@@ -53,11 +53,7 @@ fn run(args: &ReclaimArgs) -> Result<ExitCode, String> {
     };
     let plan = plan_reclaim(&scan, &observed, &Git::default(), policy, now);
     if args.save {
-        let directory = journal_directory(&args.journal)?;
-        let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
-        journal
-            .append(Event::ReclaimPlanned { plan: plan.clone() })
-            .map_err(|err| err.to_string())?;
+        record_plan(&args.journal, Event::ReclaimPlanned { plan: plan.clone() })?;
     }
     planned(emit(args.format, &plan, |out, plan| {
         write_plan(out, plan, args.save)

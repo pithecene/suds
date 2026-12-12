@@ -16,7 +16,7 @@ use suds_core::stores::{
 
 use crate::cli::StoresArgs;
 use crate::now_seconds;
-use crate::organize::journal_directory;
+use crate::organize::{journal_directory, record_plan};
 use crate::output::{emit, finish, planned, ran};
 use crate::table::{escape, format_bytes, write_rows};
 
@@ -76,11 +76,7 @@ fn run(args: &StoresArgs) -> Result<ExitCode, String> {
     // A saved plan's identifier binds its whole content, so the person who reads this plan applies exactly it.
     if args.save {
         stores::seal(&mut plan)?;
-        let directory = journal_directory(&args.journal)?;
-        let mut journal = Journal::open(&directory).map_err(|err| err.to_string())?;
-        journal
-            .append(Event::StoresPlanned { plan: plan.clone() })
-            .map_err(|err| err.to_string())?;
+        record_plan(&args.journal, Event::StoresPlanned { plan: plan.clone() })?;
     }
     planned(emit(args.format, &plan, |out, plan| {
         write_plan(out, plan, args.save)

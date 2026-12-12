@@ -9,10 +9,19 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **A person applies a saved plan of stores**: `suds stores --save` records the plan in the journal and prints its identifier. `suds stores --apply PLAN` runs that plan alone. Suds refuses a plan whose record changed after Suds saved it, and it blocks each store that a trim began on since then. Before this change, `suds stores --apply` planned and applied in one step, so a person applied a plan that they had not read.
+- **Suds starts no program that cannot exclude a store's readers**: each trim of a store through its own program reads as blocked, whoever applies the plan. No program of this release proves that no other process reads or writes an entry that it removes. Suds still evicts Go's build cache itself. Before this change, `suds stores --apply` started each store's program, such as `ccache --cleanup`, while a build could read the store.
+
 ### Fixed
 
-- **Maintenance trims every store through its own program**: `suds maintain` with the standing approval trims pnpm's store, ccache, npm's cache, Go's module cache, uv, Conan, pip, and mise through each store's own program, and no longer only Go's build cache. Each trim's program runs in a process group of its own under the run's budget, and the run's deadline or its cancellation kills the group. A pass that spans several runs records each shared store that it measured whole above its budget, and the next run trims the store before its scan, unless a build changed the store within the idle time. Before this change, a run trimmed no store through a program outside Suds, because such a program could hold the run past its budget, so these stores grew past their budgets until a person ran `suds stores --apply`.
+- **Every mutation of a store passes one boundary**: a person's eviction and a scheduled one pass the same checks under the registry's lock, immediately before the first removal. The boundary refuses a store that holds a checkout, or that a held checkout overlaps. It also refuses a mount point at or beneath the store or a held checkout, and a directory other than the one that the plan measured. Before this change, `suds stores --apply` made none of these checks.
 - **A run with nothing to do reads as complete**: a reclaim or a store trim whose plan holds no step records the status `complete` in the journal. The desktop application shows such a run as having nothing to do, whichever status an earlier release recorded. Before this change, the journal recorded such a run as refused, so a maintenance run that found nothing to reclaim read as a refusal.
+
+### Upgrade Notes
+
+- **Save a plan of stores before applying it**: run `suds stores --save`, read the plan, and then run `suds stores --apply PLAN` with the identifier that it prints. A script that runs `suds stores --apply` without an identifier fails, because the option now takes one.
 
 ## [0.1.16] - 2026-12-11
 

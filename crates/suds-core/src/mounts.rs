@@ -1,14 +1,14 @@
-//! The mount points of the system, which the boundary of a store's mutation reads to exclude an overlap that no path
-//! shows: a bind mount, or another mount, within the store or within a checkout that a client holds.
+//! The mount points of the system. The boundary of a store's mutation reads them to exclude an overlap that no path
+//! shows, such as a bind mount within the store or within a checkout that a client holds.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::budget::BudgetTracker;
 
-/// The first mount point that lies at or beneath one of `roots`, with that root, or none. A mount at a root or
-/// beneath it can carry entries of another directory into it, so the caller cannot exclude an overlap through paths
-/// alone. A root that no longer exists holds no mount.
+/// The first mount point that lies at or beneath one of `roots`, with that root, or none. A mount at or beneath a root
+/// can carry another directory's entries into it, so paths alone cannot exclude an overlap. A root that no longer
+/// exists holds no mount.
 pub fn mount_beneath(
     roots: &[&Path],
     tracker: &Arc<BudgetTracker>,

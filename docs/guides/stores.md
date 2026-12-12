@@ -56,11 +56,11 @@ program's end.
 | `docker.build-cache` | 10 GiB | `docker builder prune --force` with the builder's size option | The build cache beyond the budget |
 | `docker.anonymous-volumes` | 1 GiB | `docker volume prune --force` | Each anonymous volume that no container uses |
 
-Each command names the store that Suds measured. The commands of Go,
-mise, Conan, uv, pip, npm, and ccache receive it in `GOCACHE`,
-`GOMODCACHE`, `MISE_DATA_DIR`, `CONAN_HOME`, `UV_CACHE_DIR`,
-`PIP_CACHE_DIR`, `npm_config_cache`, or `CCACHE_DIR`, and the command of
-pnpm receives it as an argument. ccache receives the budget in
+Each command names the store that Suds measured. Go, mise, Conan, uv,
+pip, npm, and ccache read it from `GOCACHE`, `GOMODCACHE`,
+`MISE_DATA_DIR`, `CONAN_HOME`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`,
+`npm_config_cache`, or `CCACHE_DIR`. The command of pnpm receives it as
+an argument. ccache receives the budget in
 `CCACHE_MAXSIZE` for that run alone, so its configuration stays as it
 was. ccache reads a limit of zero as no limit, so a budget below a
 kibibyte reaches ccache as one kibibyte. Each command runs in the root directory, so no project's

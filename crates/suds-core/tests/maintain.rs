@@ -1503,50 +1503,9 @@ fn bounded_runs_over_passes_of_several_slices_reach_the_eviction() {
         .environment
         .variables
         .insert("GOCACHE".to_owned(), cache.into());
-    // Every checkout tracks these files, so no slice measures every checkout.
-    for index in 0..200 {
-        fs::write(fixture.repo.join(format!("source-{index}.txt")), "s").unwrap();
-    }
-    git(&fixture.repo, &["add", "."]);
-    git(&fixture.repo, &["commit", "-m", "sources"]);
-    for branch in ["one", "two", "three", "four"] {
-        fixture.linked(branch);
-    }
-    let mut settings = fixture.settings(true);
-    settings.budgets.insert("go.build-cache".to_owned(), 0);
-    // A slice measures at most 600 entries, so each pass over this workspace spans several runs.
-    let budget = suds_core::budget::Budget {
-        max_entries: Some(1000),
-        pace_every: 0,
-        background_priority: false,
-        ..suds_core::budget::Budget::for_maintenance()
-    };
-    let git = Git::default();
-    let mut evictions = Vec::new();
-    for run in 0..8 {
-        let mut clock = || LATER;
-        let report = suds_core::maintain::maintain_with_budget(
-            &settings,
-            &fixture.context(&git),
-            &budget,
-            &mut clock,
-        )
-        .unwrap();
-        // No run completes a pass alone, so no run reaches its own stores phase.
-        assert!(report.stores.is_none(), "run {run}");
-        let reason = report.stores_skipped.as_deref().unwrap();
-        assert!(
-            reason.contains("more than one slice"),
-            "run {run}: {reason}"
-        );
-        if let Some(pending) = &report.pending_stores {
-            assert_eq!(pending.authority, Authority::StandingApproval);
-            let outcome = &pending.stores[0];
-            assert_eq!(outcome.store, "go.build-cache");
-            evictions.push((run, outcome.state));
-        }
+    let evictions = bounded_runs(&mut fixture, "go.build-cache", &mut |run| {
         assert!(recent.exists(), "run {run}");
-    }
+    });
     // A later pass measures the cache again above its budget, since the entry that a build used stays.
     let states: Vec<TrimState> = evictions.iter().map(|(_, state)| *state).collect();
     assert_eq!(
@@ -1598,6 +1557,32 @@ fn run_over_pending(
     let mut settings = fixture.settings(standing_approval);
     settings.budgets.insert("go.build-cache".to_owned(), budget);
     maintain(&settings, &fixture.context(&Git::default()))
+}
+
+/// Registers a checkout that a client holds at `checkout`, which the call creates.
+fn hold_checkout(fixture: &Fixture, checkout: &Path) {
+    fs::create_dir_all(checkout).unwrap();
+    suds_core::registry::register(
+        &fixture.directories.registry(),
+        checkout,
+        "bosun",
+        Some("wf-held"),
+        None,
+        100,
+    )
+    .unwrap();
+}
+
+/// Checks that the boundary blocked `outcome` for a reason that contains `fragment`.
+fn assert_blocked(outcome: &suds_core::stores::StoreOutcome, fragment: &str) {
+    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(fragment)),
+        "{outcome:?}"
+    );
 }
 
 /// The single outcome of the pending evictions in `report`.
@@ -1749,25 +1734,18 @@ fn a_link_in_place_of_the_pending_evictions_fails_the_run() {
 /// discovery's walk, although the path and the cache's own identity still match the record.
 #[test]
 fn a_pending_eviction_through_a_replaced_parent_removes_nothing() {
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
     let home = fixture.environment.home.clone().unwrap();
     let parent = home.join("caches");
     fs::create_dir_all(&parent).unwrap();
     let (cache, stale, _) = stale_go_cache(&parent);
-    fixture
-        .environment
-        .variables
-        .insert("GOCACHE".to_owned(), cache.clone().into());
-    let meta = fs::symlink_metadata(&cache).unwrap();
-    let pending = suds_core::state::PendingEviction {
-        id: "go.build-cache".to_owned(),
-        path: suds_core::organize::native::NativePath::new(cache.clone()),
-        device: meta.dev(),
-        inode: meta.ino(),
-        measured_bytes: 4 * 65536,
-        measured_at: "2096-10-02T07:06:40Z".to_owned(),
-    };
+    let pending = named_pending(
+        &mut fixture.environment,
+        "go.build-cache",
+        "GOCACHE",
+        &cache,
+        4 * 65536,
+    );
     let moved = home.join("moved");
     fs::rename(&parent, &moved).unwrap();
     std::os::unix::fs::symlink(&moved, &parent).unwrap();
@@ -2668,6 +2646,30 @@ fn stale_ccache(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
     (store, log)
 }
 
+/// The pending record of the store `id` at `path`, measured at `measured_bytes`, which `variable` names in
+/// `environment`.
+fn named_pending(
+    environment: &mut suds_core::development::Environment,
+    id: &str,
+    variable: &str,
+    path: &Path,
+    measured_bytes: u64,
+) -> suds_core::state::PendingEviction {
+    use std::os::unix::fs::MetadataExt;
+    environment
+        .variables
+        .insert(variable.to_owned(), path.as_os_str().to_owned());
+    let meta = fs::symlink_metadata(path).unwrap();
+    suds_core::state::PendingEviction {
+        id: id.to_owned(),
+        path: suds_core::organize::native::NativePath::new(path.to_path_buf()),
+        device: meta.dev(),
+        inode: meta.ino(),
+        measured_bytes,
+        measured_at: "2096-10-02T07:06:40Z".to_owned(),
+    }
+}
+
 /// The record of a pending trim of the ccache store at `store`.
 fn pending_ccache(store: &Path) -> suds_core::state::PendingEviction {
     use std::os::unix::fs::MetadataExt;
@@ -2720,14 +2722,7 @@ fn a_pending_trim_without_reader_exclusion_starts_no_program() {
     fixture.programs.excluding_readers = Vec::new();
     let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
     let outcome = pending_outcome(&report);
-    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
-    assert!(
-        outcome
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("cannot prove")),
-        "{outcome:?}"
-    );
+    assert_blocked(outcome, "cannot prove");
     assert!(!log.exists());
     assert!(store.join("stale-a").exists());
 }
@@ -2755,13 +2750,43 @@ fn a_pending_trim_keeps_a_store_that_a_build_changed_recently() {
     assert!(store.join("stale-b").exists());
 }
 
-/// Bounded runs reach the trim of a store that its own program trims on a workspace whose every pass spans several
-/// slices: a slice that measures the store whole above its budget leaves its trim pending, and the next approved run
-/// performs it before its own scan.
+/// Bounded runs reach the trim of a qualified store's program on a workspace whose every pass spans several slices. A
+/// slice that measures the store whole above its budget leaves its trim pending, and the next approved run performs
+/// it before its own scan.
 #[test]
 fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
     let mut fixture = Fixture::new();
     let (store, log) = stale_ccache(&mut fixture);
+    let trims = bounded_runs(&mut fixture, "ccache.cache", &mut |_| {});
+    assert_eq!(
+        trims.first().map(|(_, state)| *state),
+        Some(TrimState::Freed),
+        "{trims:?}"
+    );
+    assert!(fs::read_to_string(&log).unwrap().starts_with("--cleanup"));
+    assert!(!store.join("stale-a").exists());
+}
+
+/// Bounded runs keep no pending trim of a store whose program cannot prove that it excludes the store's readers,
+/// since the boundary blocks that trim in every run, and the store keeps its entries.
+#[test]
+fn bounded_runs_keep_no_trim_that_the_boundary_blocks() {
+    let mut fixture = Fixture::new();
+    let (store, log) = stale_ccache(&mut fixture);
+    fixture.programs.excluding_readers = Vec::new();
+    let trims = bounded_runs(&mut fixture, "ccache.cache", &mut |_| {});
+    assert!(trims.is_empty(), "{trims:?}");
+    assert!(!log.exists());
+    assert!(store.join("stale-a").exists());
+}
+
+/// Each pending outcome of `store` over eight bounded runs on a workspace whose every pass spans several slices. The
+/// store's budget is nothing, and `after_run` checks the workspace after each run.
+fn bounded_runs(
+    fixture: &mut Fixture,
+    store: &str,
+    after_run: &mut dyn FnMut(usize),
+) -> Vec<(usize, TrimState)> {
     // Every checkout tracks these files, so no slice measures every checkout.
     for index in 0..200 {
         fs::write(fixture.repo.join(format!("source-{index}.txt")), "s").unwrap();
@@ -2772,7 +2797,8 @@ fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
         fixture.linked(branch);
     }
     let mut settings = fixture.settings(true);
-    settings.budgets.insert("ccache.cache".to_owned(), 0);
+    settings.budgets.insert(store.to_owned(), 0);
+    // A slice measures at most 600 entries, so each pass over this workspace spans several runs.
     let budget = suds_core::budget::Budget {
         max_entries: Some(1000),
         pace_every: 0,
@@ -2780,7 +2806,7 @@ fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
         ..suds_core::budget::Budget::for_maintenance()
     };
     let git = Git::default();
-    let mut trims = Vec::new();
+    let mut outcomes = Vec::new();
     for run in 0..8 {
         let mut clock = || LATER;
         let report = suds_core::maintain::maintain_with_budget(
@@ -2790,24 +2816,26 @@ fn bounded_runs_over_passes_of_several_slices_reach_a_program_trim() {
             &mut clock,
         )
         .unwrap();
+        // No run completes a pass alone, so no run reaches its own stores phase.
         assert!(report.stores.is_none(), "run {run}");
+        let reason = report.stores_skipped.as_deref().unwrap();
+        assert!(
+            reason.contains("more than one slice"),
+            "run {run}: {reason}"
+        );
         if let Some(pending) = &report.pending_stores {
+            assert_eq!(pending.authority, Authority::StandingApproval);
             let outcome = &pending.stores[0];
-            assert_eq!(outcome.store, "ccache.cache");
-            trims.push((run, outcome.state));
+            assert_eq!(outcome.store, store);
+            outcomes.push((run, outcome.state));
         }
+        after_run(run);
     }
-    assert_eq!(
-        trims.first().map(|(_, state)| *state),
-        Some(TrimState::Freed),
-        "{trims:?}"
-    );
-    assert!(fs::read_to_string(&log).unwrap().starts_with("--cleanup"));
-    assert!(!store.join("stale-a").exists());
+    outcomes
 }
 
-/// Each pending store is measured and trimmed before the next is measured, so a later store whose measure spends the
-/// run's budget leaves an earlier store's trim done.
+/// The run measures and trims each pending store before it measures the next, so a later store whose measure spends
+/// the run's budget leaves an earlier store's trim done.
 #[test]
 fn a_pending_store_that_spends_the_budget_leaves_an_earlier_trim_done() {
     let mut fixture = Fixture::new();
@@ -2859,14 +2887,13 @@ fn a_pending_store_that_spends_the_budget_leaves_an_earlier_trim_done() {
 /// store's layout again immediately before its program starts.
 #[test]
 fn a_store_that_lost_its_marker_before_its_trim_starts_no_program() {
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
     let (ccache, _) = stale_ccache(&mut fixture);
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
     let gomod = root.join("gomod");
     fs::create_dir_all(gomod.join("cache/download")).unwrap();
     fs::write(gomod.join("cache/download/module.zip"), vec![1u8; 65536]).unwrap();
-    // A payload outside the marker keeps the store over its budget once the marker is gone, so only the layout changes.
+    // A payload outside the marker keeps the store over its budget once the marker goes, so only the layout changes.
     fs::create_dir_all(gomod.join("cache/vcs")).unwrap();
     fs::write(gomod.join("cache/vcs/payload"), vec![1u8; 65536]).unwrap();
     // The ccache program removes the module cache's marker as it runs, and Go records each start.
@@ -2885,19 +2912,13 @@ fn a_store_that_lost_its_marker_before_its_trim_starts_no_program() {
         "755",
     );
     fixture.programs.go = go;
-    fixture
-        .environment
-        .variables
-        .insert("GOMODCACHE".to_owned(), gomod.clone().into());
-    let meta = fs::symlink_metadata(&gomod).unwrap();
-    let gomod_pending = suds_core::state::PendingEviction {
-        id: "go.module-cache".to_owned(),
-        path: suds_core::organize::native::NativePath::new(gomod.clone()),
-        device: meta.dev(),
-        inode: meta.ino(),
-        measured_bytes: 65536,
-        measured_at: "2096-10-02T07:06:40Z".to_owned(),
-    };
+    let gomod_pending = named_pending(
+        &mut fixture.environment,
+        "go.module-cache",
+        "GOMODCACHE",
+        &gomod,
+        65536,
+    );
     let path = fixture.directories.maintain_evictions();
     suds_core::state::write_pending_evictions(&path, &[pending_ccache(&ccache), gomod_pending])
         .unwrap();
@@ -2922,27 +2943,10 @@ fn a_store_that_lost_its_marker_before_its_trim_starts_no_program() {
 fn a_store_that_holds_a_registered_checkout_starts_no_trim() {
     let mut fixture = Fixture::new();
     let (store, log) = stale_ccache(&mut fixture);
-    let checkout = store.join("project");
-    fs::create_dir_all(&checkout).unwrap();
-    suds_core::registry::register(
-        &fixture.directories.registry(),
-        &checkout,
-        "bosun",
-        Some("wf-held"),
-        None,
-        100,
-    )
-    .unwrap();
+    hold_checkout(&fixture, &store.join("project"));
     let report = run_over_pending_ccache(&fixture, &pending_ccache(&store));
     let outcome = pending_outcome(&report);
-    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
-    assert!(
-        outcome
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("overlaps the store")),
-        "{outcome:?}"
-    );
+    assert_blocked(outcome, "overlaps the store");
     assert!(!log.exists());
     assert!(store.join("stale-a").exists());
 }
@@ -2962,14 +2966,7 @@ fn a_store_that_a_process_holds_starts_no_trim() {
     holder.kill().unwrap();
     holder.wait().unwrap();
     let outcome = pending_outcome(&report);
-    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
-    assert!(
-        outcome
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("holds")),
-        "{outcome:?}"
-    );
+    assert_blocked(outcome, "holds");
     assert!(!log.exists());
     assert!(store.join("stale-a").exists());
 }
@@ -3027,7 +3024,6 @@ fn a_whole_store_trim_of_a_store_that_is_a_checkout_starts_no_program() {
 /// Plans the module cache's trim with a checkout at `checkout` beneath the cache, and checks that the program never
 /// starts, that the refusal names `fragment`, and that the checkout keeps its file.
 fn whole_store_trim_over_a_checkout_at(checkout: &str, fragment: &str) {
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new();
     let root = fs::canonicalize(fixture._dir.path()).unwrap();
     let gomod = root.join("gomod");
@@ -3049,19 +3045,13 @@ fn whole_store_trim_over_a_checkout_at(checkout: &str, fragment: &str) {
     fixture.programs.search = Some(programs);
     // The stub stands for a qualified adapter, so the run reaches the checks that follow the one of its readers.
     fixture.programs.excluding_readers = vec!["go.module-cache".to_owned()];
-    fixture
-        .environment
-        .variables
-        .insert("GOMODCACHE".to_owned(), gomod.clone().into());
-    let meta = fs::symlink_metadata(&gomod).unwrap();
-    let pending = suds_core::state::PendingEviction {
-        id: "go.module-cache".to_owned(),
-        path: suds_core::organize::native::NativePath::new(gomod.clone()),
-        device: meta.dev(),
-        inode: meta.ino(),
-        measured_bytes: 65536,
-        measured_at: "2096-10-02T07:06:40Z".to_owned(),
-    };
+    let pending = named_pending(
+        &mut fixture.environment,
+        "go.module-cache",
+        "GOMODCACHE",
+        &gomod,
+        65536,
+    );
     let path = fixture.directories.maintain_evictions();
     suds_core::state::write_pending_evictions(&path, &[pending]).unwrap();
     let mut settings = fixture.settings(true);
@@ -3086,17 +3076,7 @@ fn whole_store_trim_over_a_checkout_at(checkout: &str, fragment: &str) {
 fn a_held_checkout_inside_the_go_cache_keeps_its_eviction() {
     let mut fixture = Fixture::new();
     let (stale, pending, settings) = cache_over_budget(&mut fixture);
-    let checkout = pending.path.as_path().join("held");
-    fs::create_dir_all(&checkout).unwrap();
-    suds_core::registry::register(
-        &fixture.directories.registry(),
-        &checkout,
-        "bosun",
-        Some("wf-held"),
-        None,
-        100,
-    )
-    .unwrap();
+    hold_checkout(&fixture, &pending.path.as_path().join("held"));
     suds_core::state::write_pending_evictions(
         &fixture.directories.maintain_evictions(),
         std::slice::from_ref(&pending),
@@ -3104,13 +3084,6 @@ fn a_held_checkout_inside_the_go_cache_keeps_its_eviction() {
     .unwrap();
     let report = run_one_slice(&fixture, &settings);
     let outcome = pending_outcome(&report);
-    assert_eq!(outcome.state, TrimState::Blocked, "{outcome:?}");
-    assert!(
-        outcome
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("overlaps the store")),
-        "{outcome:?}"
-    );
+    assert_blocked(outcome, "overlaps the store");
     assert!(stale.iter().all(|path| path.exists()));
 }

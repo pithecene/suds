@@ -1417,6 +1417,7 @@ fn maintain_locked(
             &evictions_path,
             &measured,
             &budgets_of(settings),
+            context.programs,
             initial_now,
         )
     };
@@ -1585,9 +1586,9 @@ fn maintain_locked(
     report.directories_deferred = tracker.directories_deferred();
     report.draining_workers = tracker.draining_workers();
 
-    // Automatic maintenance reads no container engine, since `docker system df` takes no budget. It trims a store
-    // through the store's own program under the run's budget, which kills the program at the run's stop, and it
-    // evicts Go's build cache itself. It reaches the stores on a complete initial pass with remaining budget.
+    // Automatic maintenance reads no container engine, since `docker system df` takes no budget. A store's own
+    // program trims the store under the run's budget only where the program excludes the store's readers, and Suds
+    // evicts Go's build cache itself. The phase reaches the stores on a complete initial pass with remaining budget.
     let stores_allowed = single_pass_complete && !facts.deny(&tracker, Phase::Stores);
     if !stores_allowed {
         let reason = if single_pass_complete {
@@ -1767,11 +1768,10 @@ fn run_pending_evictions(
     // Each trim through a store's own program starts the file that the selection binds, and the selection's questions
     // run under the run's budget.
     let mut selection = ProgramSelection::with_tracker(context.programs, tracker);
-    // Each store is measured, qualified and trimmed before the next is measured, so a later store whose measure
-    // spends the budget leaves every earlier store's trim done. The record's size only scheduled the work. The store's
-    // size now decides it and states what it freed, since its program may have trimmed the store, or the owner may
-    // have changed its budget, since. A trim through the store's own program also keeps a store that a build changed
-    // within the idle time, as the stores phase does.
+    // The phase measures, qualifies and trims each store before it measures the next, so a later store whose measure
+    // spends the budget leaves every earlier trim done. The store's present size, not the record's, decides the trim,
+    // since the store or its budget may have changed after the record. The phase also leaves a store that a build
+    // changed within the idle time, as the stores phase leaves one.
     let mut prepare = |entry: &mut stores::Entry| {
         if let Some(directory) = entry.path.clone().filter(|_| {
             matches!(
@@ -1878,12 +1878,10 @@ fn lock_registry_for_trims(
     )
 }
 
-/// The boundary of every mutation of a store, a scheduled run's and a person's alike. It checks, immediately before a
-/// trim's program starts and under the registry's lock `registry`, which it takes at its first trim, that the trim may
-/// run:
-/// no checkout that a client holds contains the store or lies inside it, and the store still has the layout that its
-/// program writes, with the marker that the plan bound. A marker that vanished while an earlier trim ran, or a
-/// registry that Suds cannot read, holds the trim.
+/// The boundary of every mutation of a store, a scheduled run's and a person's alike. It runs immediately before the
+/// first removal, under the registry's lock `registry`, which it takes at its first mutation. A mutation fails where a
+/// held checkout overlaps the store or a mount lies beneath either. A trim also fails on a program that cannot exclude
+/// the store's readers, a checkout or a process inside the store, or a store whose layout or identity changed.
 pub fn store_gate(
     directories: &Directories,
     environment: &development::Environment,
@@ -1894,12 +1892,12 @@ pub fn store_gate(
     match &entry.decision {
         // A check of the processes holds at its moment alone, and a build outside the registry can open an entry after
         // it. So only a program that proves that no other process reads or writes what it removes may trim, whoever
-        // approved the run, and the boundary refuses any other before it spends a lock or a read.
+        // approved the run. The boundary refuses any other before it spends a lock or a read.
         stores::Decision::Trim { trim } if !trim.excludes_readers => {
             return Err(stores::reader_exclusion_refusal(&entry.id));
         }
         // Suds evicts from Go's build cache under Go's own rules for each entry, so an eviction skips the checks of a
-        // program's trim, and it shares the registry's lock and the overlap's checks below.
+        // program's trim. It shares the registry's lock and the checks of overlaps and mounts.
         stores::Decision::Trim { .. } | stores::Decision::Evict { .. } => {}
         _ => return Ok(()),
     }
@@ -1940,8 +1938,8 @@ pub fn store_gate(
             ));
         }
     }
-    // A mount at or beneath the store or a held checkout can carry one's entries into the other, as a bind mount of a
-    // checkout's directory into a cache bucket does, and no comparison of paths shows it. So any such mount refuses.
+    // A mount at or beneath the store or a held checkout can carry one's entries into the other. No comparison of
+    // paths shows a bind mount of a checkout's directory into a cache bucket, so any such mount refuses.
     let mut roots = vec![path.as_path()];
     roots.extend(
         standings
@@ -1956,7 +1954,7 @@ pub fn store_gate(
             root.display()
         ));
     }
-    // The eviction changes what the published reading measured, as a trim does.
+    // The eviction, like a trim, changes what the published reading measured.
     if eviction {
         return invalidate_pressure(
             &directories.pressure(),
@@ -1981,8 +1979,8 @@ pub fn store_gate(
             ));
         }
     }
-    // The checks above can take a while, as the listing of every open file does, so the proof of the store's layout
-    // comes last: the store is still the directory that the plan measured, with the marker that the plan bound.
+    // The listing of every open file can take a while, so the proof of the store's layout comes last. It proves that
+    // the store is still the directory that the plan measured, with the marker that the plan bound.
     let marker = development::store_layout(environment, &entry.id, path.as_path(), entry.identity)?;
     if entry.marker_identity.is_some() && marker != entry.marker_identity {
         return Err(format!(
@@ -1999,8 +1997,8 @@ pub fn store_gate(
 }
 
 /// Blocks each trim of `plan` through a store's own program where a checkout contains the store, wherever its path
-/// leads. A client may hold that checkout, the run may not have read the registry yet, and the program removes what it
-/// chooses, so an unattended run leaves such a store to a person, as it leaves Go's build cache inside a checkout.
+/// leads. A client may hold that checkout, and the run may not have read the registry yet. The program removes what
+/// it chooses, so an unattended run leaves such a store to a person, as it leaves Go's build cache inside a checkout.
 fn block_trims_inside_checkouts(plan: &mut stores::StoresPlan) {
     for entry in &mut plan.entries {
         block_trim_inside_checkout(entry);
@@ -2043,6 +2041,7 @@ fn record_pending_evictions(
     path: &Path,
     measured: &[&Store],
     budgets: &Budgets,
+    programs: &stores::Programs,
     now: i64,
 ) -> Result<(), String> {
     // A directory without its program's marker proves no store, and a machine has no trim, so only a shared store that
@@ -2054,7 +2053,7 @@ fn record_pending_evictions(
         .filter(|store| {
             store.status == StoreStatus::Present
                 && store.class != StoreClass::Machine
-                && stores::reduces(&store.id)
+                && stores::reduces(&store.id, programs)
         })
         .collect();
     if caches.is_empty() {
@@ -2085,11 +2084,10 @@ fn record_pending_evictions(
     state::write_pending_evictions(path, &pending)
 }
 
-/// Marks the published reading at `path` incomplete before a removal of at most `removed_bytes` changes what it
-/// measured, so a run that removes and then stops before its next reading leaves no total that reads as current. An
-/// incomplete reading's usage is a lower bound, so the usage falls by what the removal can free; the level stands,
-/// since a fall needs a complete reading. A reading that Suds cannot read refuses the removal, and only a missing one
-/// leaves nothing to mark.
+/// Marks the published reading at `path` incomplete before a removal of up to `removed_bytes`. A run that stops
+/// before its next reading then leaves no total that reads as current. The usage of an incomplete reading is a lower
+/// bound, so it falls by what the removal can free, and the level stands until a complete reading. An unreadable
+/// reading refuses the removal, and a missing one leaves nothing to mark.
 fn invalidate_pressure(path: &Path, removed_bytes: u64) -> Result<(), String> {
     let Some(text) = crate::state::read_state_file(path)? else {
         return Ok(());

@@ -119,7 +119,7 @@ level, `suds pressure` names it first:
 hard: the filesystem is 99% full (19.0 GiB free of 1.9 TiB); development storage 96.7 GiB of 250.0 GiB at 2026-11-29T10:00:00Z, and no filesystem limit enforces the ceiling
 ```
 
-The level rises at once. It falls only after both the usage and the
+The level rises immediately. It falls only after both the usage and the
 filesystem have stayed lower for five minutes, so a reading near a threshold
 holds one level. An inspection that did not read every entry never lowers
 the level. The ceiling is
@@ -128,17 +128,17 @@ another. Each reading says in its `enforced` field whether a filesystem
 limit enforces the ceiling, as [Arena](arena.md) describes.
 
 With the owner's standing approval in the settings, `maintain` reclaims
-derived state and evicts from Go's build cache. It trims a store through
-the store's own program only where that program proves that no other
-process reads or writes an entry that it removes. A check of the
-processes holds at its moment alone, and no program of this release
-proves that, so the run trims no such store, and neither does
-`suds stores --apply`, as [Store Budgets](stores.md) describes. The
+derived state and evicts from Go's build cache. A store's own program
+trims the store only where the program proves that no other process reads
+or writes an entry that it removes. A check of the processes holds at its
+moment alone, and no program of this release proves that. So no run trims
+such a store, and `suds stores --apply` trims none either, as
+[Store Budgets](stores.md) describes. The
 journal records the standing approval as the run's authority. The run
 reads no container engine, so it trims none of Docker's storage.
 
 Immediately before an eviction's first removal, the run takes the
-registry's lock and refuses the eviction where a checkout that a client
+registry's lock. The run refuses the eviction where a checkout that a client
 holds overlaps the cache, or where a mount point lies at or beneath the
 cache or a held checkout. The lock holds until the eviction ends. The
 boundary also marks the published pressure reading incomplete. A run that
@@ -147,17 +147,19 @@ that reads as current, and the level stands until a complete reading.
 
 A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its
-stores phase. A run that measures a shared store whole above its budget,
-and that skips its stores phase, records the store in
-`maintain-evictions.json` in the state directory. The next run with the
+stores phase. A run that measures Go's build cache whole above its budget,
+and that skips its stores phase, records the cache in
+`maintain-evictions.json` in the state directory. It records a store that
+another program trims only where that program qualifies, and no program of
+this release qualifies. The next run with the
 standing approval evicts or trims it before its scan, as `pending_stores`
 in its report shows, although the pass that the run continues stays
-unfinished. That run measures the store again first. It measures and trims
-each store before it measures the next, so a store whose measure spends the
-budget leaves the trims before it done. It keeps the entries
-of Go's build cache that a build used within the idle time, and it keeps
+unfinished. That run measures the store again first, and it measures and trims
+each store before it measures the next. So a store whose measure spends the
+budget leaves the trims before it done. The run keeps the entries
+of Go's build cache that a build used within the idle time. It also keeps
 any other store whose newest change falls within the idle time, as the
-stores phase does. The record binds the
+stores phase keeps one. The record binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the store, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a store that outgrew

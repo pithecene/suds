@@ -510,7 +510,7 @@ fn report_skipped_stores(
 ) {
     // A store whose pending eviction this run attempted states its outcome there, so no earlier measure stands
     // beside it. A held eviction states no size, so the pass's measure of the store, with its time, still stands.
-    let attempted: Vec<(String, Option<NativePath>)> = report
+    let attempted: Vec<StoreIdentity> = report
         .pending_stores
         .iter()
         .flat_map(|run| &run.stores)
@@ -1627,7 +1627,7 @@ fn maintain_locked(
         // An observation's pass that counted a cache holds its eviction here too, and the cache's record waits for a
         // later run. The run's own pass ended with this slice, so it holds nothing.
         let mut held: Vec<&Store> = Vec::new();
-        let mut attempted: Vec<(String, Option<NativePath>)> = Vec::new();
+        let mut attempted: Vec<StoreIdentity> = Vec::new();
         for entry in &mut stores_plan.entries {
             if !matches!(entry.decision, stores::Decision::Evict { .. }) {
                 continue;
@@ -1764,6 +1764,9 @@ fn maintain_locked(
     Ok(report)
 }
 
+/// A store by its identifier and its path, as a pending eviction names it.
+type StoreIdentity = (String, Option<NativePath>);
+
 /// Runs the evictions at `path` that earlier runs left pending. Each attempt ends its record, a stop included, since a
 /// cache that outgrew the run's budget would otherwise spend every later run's budget before its scan. A later slice
 /// that measures the cache whole above its budget records it again. An eviction from a cache that a pass in progress
@@ -1776,7 +1779,7 @@ fn run_pending_evictions(
     path: &Path,
     pass: Result<Option<MaintainCursor>, String>,
     observation: &mut ObservationGuard,
-) -> Result<(Option<StoresReport>, Vec<(String, Option<NativePath>)>), String> {
+) -> Result<(Option<StoresReport>, Vec<StoreIdentity>), String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
         return Ok((None, Vec::new()));
@@ -1799,7 +1802,7 @@ fn run_pending_evictions(
             .filter(|cursor| !cursor.measurement_invalidated)
             .map(Pass::of)
     });
-    let mut unjudged: Vec<(String, Option<NativePath>)> = Vec::new();
+    let mut unjudged: Vec<StoreIdentity> = Vec::new();
     let mut waiting: Vec<PendingEviction> = Vec::new();
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
     // Go may have trimmed the cache, or the owner may have changed its budget, since.

@@ -11,11 +11,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::budget::BudgetTracker;
+use crate::budget::{BudgetTracker, StopCause};
 use crate::coordination::Mutation;
 
 use crate::development::{self, Ecosystem};
@@ -234,9 +235,6 @@ pub fn apply_with_bounds(
             });
             continue;
         }
-        // The launches that the run's limit refused before this candidate's first helper, its process listing included,
-        // so a refusal can name the limit as its cause.
-        let refused_before = bounds.map(|b| b.tracker.refused_launches());
         let liveness = observe();
         let standings = registry();
         let judge = Judge {
@@ -300,12 +298,21 @@ pub fn apply_with_bounds(
                         hook(candidate);
                     }
                     let _coord = match (registry_path, bounds) {
-                        (Some(path), Some(bounds)) => Some(registry::lock_bounded(
-                            path,
-                            bounds.tracker.cancel_flag(),
-                            bounds.lock_timeout,
-                            &run,
-                        )?),
+                        (Some(path), Some(bounds)) => Some(
+                            registry::lock_bounded(
+                                path,
+                                bounds.tracker.cancel_flag(),
+                                bounds.lock_timeout,
+                                &run,
+                            )
+                            .inspect_err(|_| {
+                                // A cancellation that ended the wait is the run's stop, and the run records it as a
+                                // check that meets the stop does.
+                                if bounds.tracker.cancel_flag().load(Ordering::Acquire) {
+                                    bounds.tracker.note_stop(StopCause::Cancelled);
+                                }
+                            })?,
+                        ),
                         (Some(path), None) => Some(registry::lock(path)?),
                         (None, _) => None,
                     };
@@ -391,15 +398,13 @@ pub fn apply_with_bounds(
                 })
             }
         };
-        // A refusal before the deletion is the run's own stop where a check met the stop, or its launch limit refused a
-        // helper of this candidate's checks. Each check that the stop refuses records the stop's cause, so the run reads
-        // that record and samples no clock: a deadline that passes after an unrelated refusal changes nothing.
+        // A refusal before the deletion is the run's own stop only where a check met the stop and recorded its cause, so
+        // the run reads that record and samples no clock. Any other refusal, a refused helper launch included, leaves
+        // the checkout in its place: a retry in the same pass could meet the same refusal in every run and keep the pass
+        // from ending, while the next pass reconsiders the checkout anyway.
         let stopped_by_run = outcome.is_err()
             && !started
-            && bounds.is_some_and(|b| {
-                b.tracker.stop_cause().is_some()
-                    || Some(b.tracker.refused_launches()) != refused_before
-            });
+            && bounds.is_some_and(|b| b.tracker.stop_cause().is_some());
         let refusal = match outcome {
             Ok(evidence) => {
                 journal.append(Event::Removed {

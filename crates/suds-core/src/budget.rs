@@ -136,8 +136,6 @@ pub struct BudgetTracker {
     /// The limit that first stopped the operation, as a `StopCause` code, or 0 while none has. The outcome folds the
     /// entry limit and the deadline into `exhausted`, and a report must still name the one that held.
     first_stop: AtomicU8,
-    /// The helper launches that a runner carrying this tracker refused for its launch limit.
-    refused_launches: AtomicU64,
     started: Instant,
 }
 
@@ -193,19 +191,8 @@ impl BudgetTracker {
             cancelled: AtomicBool::new(false),
             draining_workers: AtomicUsize::new(0),
             first_stop: AtomicU8::new(0),
-            refused_launches: AtomicU64::new(0),
             started: Instant::now(),
         })
-    }
-
-    /// Notes a helper launch that a runner refused for its launch limit, which bounds the operation as its budget does.
-    pub(crate) fn note_refused_launch(&self) {
-        self.refused_launches.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// The helper launches that a runner carrying this tracker refused for its launch limit.
-    pub fn refused_launches(&self) -> u64 {
-        self.refused_launches.load(Ordering::Acquire)
     }
 
     /// Sets or clears a phase-local entry cap within this tracker's unified

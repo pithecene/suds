@@ -2414,3 +2414,65 @@ fn a_termination_signal_during_the_gate_alone() {
     assert!(first.path.as_path().exists());
     assert!(report.removals.iter().all(|removal| !removal.removed));
 }
+
+/// A cancellation that ends the wait for the registry's lock is the run's stop: the run records its cause, and the
+/// refused removal reads as stopped by the run, so its checkout returns to the pass for a later run.
+#[test]
+fn a_cancellation_during_the_lock_wait_reads_as_the_run_stop() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use suds_core::budget::{Budget, BudgetTracker, StopCause};
+    use suds_core::reclaim::execute::{ApplyHooks, ExecutionBounds, apply_with_bounds};
+
+    let fixture = Fixture::new();
+    fixture.record(&fixture.linked, registry::Event::Released);
+    let plan = fixture.plan(&nobody(), false);
+    assert_eq!(find(&plan, &fixture.linked).decision, Decision::Remove);
+    let tracker = BudgetTracker::new(Budget::default());
+    let bounds = ExecutionBounds {
+        tracker: Arc::clone(&tracker),
+        lock_timeout: std::time::Duration::from_secs(2),
+        max_entries_per_candidate: None,
+    };
+    let cancel = |_: &suds_core::reclaim::plan::Candidate| {
+        tracker.cancel_flag().store(true, Ordering::Release);
+    };
+    let mut cancel = cancel;
+    let registry_path = fixture.registry();
+    let mut journal = open_journal(&fixture.journal);
+    let report = apply_with_bounds(
+        &mut journal,
+        &plan,
+        Conditions {
+            authority: Authority::Person,
+            observe: &mut nobody,
+            registry: &mut || fixture.standings(),
+            registry_path: Some(&registry_path),
+            git: &Git::default(),
+            now: now() + 2 * IDLE_SECONDS,
+        },
+        ApplyHooks {
+            before_lock: Some(&mut cancel),
+            under_lock_before_remove: None,
+            before_removal: None,
+        },
+        Some(&bounds),
+    )
+    .unwrap();
+    assert!(fixture.linked.exists());
+    let removal = report
+        .removals
+        .iter()
+        .find(|r| r.path.as_path() == fixture.linked)
+        .unwrap();
+    assert!(!removal.removed);
+    assert!(
+        removal
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("cancelled waiting for coordination lock")),
+        "{removal:?}"
+    );
+    assert!(removal.stopped_by_run, "{removal:?}");
+    assert_eq!(tracker.stop_cause(), Some(StopCause::Cancelled));
+}

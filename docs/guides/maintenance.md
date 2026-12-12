@@ -177,13 +177,16 @@ the same pass would meet blocks that the pass already charged, and the pass
 would end without a complete reading. The next pass reconsiders the
 checkout's build state. Another refusal, such as the cap on one
 candidate's verification, would repeat in the same pass, so its checkout
-keeps its place too. A removal that began and failed may have changed what
+keeps its place too. A launch that the run's limit refused keeps the
+checkout in its place as well: only a refusal where a check met the run's
+stop sends the checkout back for a later run of the pass. A removal that began and failed may have changed what
 the pass counted, so it marks the pass. A run of either mode
 whose own cursor Suds cannot read, such as a link or a FIFO in its place,
 fails before any removal. A reclaiming run that cannot read the
-observation's cursor instead holds each eviction that the observation might
-have counted, and it reports itself incomplete with
-`pending_stores_unjudged`.
+observation's cursor holds each pending eviction that the observation might
+have counted, and each held eviction leaves the run incomplete with
+`pending_stores_unjudged`. A checkout removal that meets the unreadable
+cursor is refused, as `removals_failed` reports.
 
 Each mode keeps its own pass. An observation continues its pass in
 `maintain-cursor-observe.json`. A run observes under `--observe`, under a

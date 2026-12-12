@@ -11,7 +11,7 @@ and Suds adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **A pass that counted Go's build cache ends complete**: an eviction from the cache now waits until each pass in progress that counted the cache ends, the reclaiming run's own pass and an observation's pass alike, and the first run after that pass evicts the cache. Before this change, the eviction ran during the pass and left the pass's total stale. On a workspace whose every pass spans several runs, nearly every pass counted the cache above its budget, so no pass ended complete, and a held hard level never fell.
+- **A pass that counted Go's build cache ends complete**: an eviction from the cache now waits while a pass in progress that counted the cache remains, the reclaiming run's own pass and an observation's pass alike, and keeps its record. The first run with the standing approval in which no such pass remains attempts it, and the report keeps the size that the pass measured beside the held eviction. Before this change, the eviction ran during the pass and left the pass's total stale. On a workspace whose every pass spans several runs, nearly every pass counted the cache above its budget, so no pass ended complete, and a held hard level never fell.
 
 ## [0.1.16] - 2026-12-11
 

@@ -155,11 +155,7 @@ impl ObservationGuard {
         &mut self,
         counted: &dyn Fn(&Pass) -> Result<bool, String>,
     ) -> Result<(), String> {
-        let read = self.pass.get_or_insert_with(|| {
-            state::read_maintain_cursor_before_removal(&self.path)
-                .map(|cursor| cursor.map(Pass::of))
-        });
-        let pass = match read {
+        let pass = match Self::reading(&self.path, &mut self.pass) {
             Err(failure) => return Err(failure.clone()),
             Ok(pass) => pass,
         };
@@ -175,6 +171,30 @@ impl ObservationGuard {
             pass.cursor = stale;
         }
         state::sync_parent(&self.path)
+    }
+
+    /// Whether the observation's pass counted what a removal would change, by `counted`, from the same reading that
+    /// guards each removal of the run. A pass that carries the stale mark already loses nothing more to a removal. A
+    /// failure to read the pass is an error.
+    pub(crate) fn counts(
+        &mut self,
+        counted: &dyn Fn(&Pass) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        match Self::reading(&self.path, &mut self.pass) {
+            Err(failure) => Err(failure.clone()),
+            Ok(Some(pass)) if !pass.cursor.measurement_invalidated => counted(pass),
+            Ok(_) => Ok(false),
+        }
+    }
+
+    /// The first reading of the pass in this run, which reads no link and waits for no writer.
+    fn reading<'a>(
+        path: &Path,
+        pass: &'a mut Option<Result<Option<Pass>, String>>,
+    ) -> &'a mut Result<Option<Pass>, String> {
+        pass.get_or_insert_with(|| {
+            state::read_maintain_cursor_before_removal(path).map(|cursor| cursor.map(Pass::of))
+        })
     }
 }
 

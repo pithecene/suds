@@ -135,20 +135,25 @@ A run completes its pass alone only on a workspace that its budget covers.
 On a larger one, each pass spans several runs, and none of them reaches its
 stores phase. A run that measures Go's build cache whole above its budget,
 and that skips its stores phase, records the cache in
-`maintain-evictions.json` in the state directory. The next run with the
-standing approval evicts it before its scan, as `pending_stores` in its
-report shows, although the pass that the run continues stays unfinished.
-That run measures the cache again first, and it keeps the entries that a
+`maintain-evictions.json` in the state directory. A later run with the
+standing approval attempts the eviction before its scan, as
+`pending_stores` in its report shows. A pass in progress that counted the
+cache holds the eviction, whether it is the pass that the run continues or
+an observation's pass: a removal would leave that pass's total stale, a
+stale pass never ends in a complete reading, and a held level could then
+never fall. A held eviction removes nothing, reads as protected in the
+report beside the size that the pass measured, and keeps its record. The
+first run with the standing approval in which no such pass remains
+attempts it, and a run that observes never does. A run that finishes its
+pass alone also holds an eviction from a cache that an observation's pass
+counted, and records the cache for a later run. A pass that already
+carries the stale mark holds nothing, since a removal loses it nothing
+more. The run that attempts the eviction measures the cache again first, and it keeps the entries that a
 build used within the idle time. The record binds the
 directory that the run measured, and that directory must still be the one
 that discovery names for the cache, by a route that discovery accepts. Each
 attempt ends the record, a budget's stop included, so a cache that outgrew
-the budget cannot spend every later run's budget before its scan. A pass
-in progress that already counted the cache holds its eviction, and so does
-an observation's pass that counted it: a removal would leave that pass's
-total stale, and a stale pass never ends in a complete reading, so a held
-level could never fall. The record then stays, and the first run after
-that pass ends evicts the cache before its slice starts the next pass. The
+the budget cannot spend every later run's budget before its scan. The
 run's budget and its cancellation bound every eviction of the cache, as
 they bound the scan. A stop before the first removal leaves the cache as
 the run measured it. A stop after a removal ends the eviction there, and
@@ -156,14 +161,10 @@ the report then states the cache's size as unknown. A later
 slice that counts the cache whole above its budget records it again. That
 count only schedules the eviction: a slice may count the cache whole
 although part of it was unreadable, and the run removes nothing until its
-own measure of the cache succeeds. A removal from a cache that a pass in
-progress counted anyway, as when a pass counted it after the run judged
-the pass, leaves that pass's total stale. Immediately before
-its first removal, the run saves that mark in the pass's cursor and syncs
-the cursor's directory, and it removes nothing when either fails. The pass still finishes its traversal,
-but its readings count only each run's own bytes and never pass for
-complete, so the next pass measures the storage again. An eviction in which
-no entry reaches its removal saves no mark. A link, a FIFO, or another file that Suds
+own measure of the cache succeeds. Immediately before its first removal,
+the run syncs the state directory, so a stale mark that an earlier run
+saved survives any power loss that keeps the removal, and it removes
+nothing when the sync fails. A link, a FIFO, or another file that Suds
 cannot read in place of the record fails a run with the standing approval,
 which reads the record.
 

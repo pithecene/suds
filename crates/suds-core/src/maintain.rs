@@ -507,11 +507,12 @@ fn report_skipped_stores(
     current: Vec<state::StoreMeasure>,
 ) {
     // A store whose pending eviction this run attempted states its outcome there, so no earlier measure stands
-    // beside it.
+    // beside it. A held eviction states no size, so the pass's measure of the store, with its time, still stands.
     let attempted: Vec<(String, Option<NativePath>)> = report
         .pending_stores
         .iter()
         .flat_map(|run| &run.stores)
+        .filter(|outcome| outcome.state != TrimState::Protected)
         .map(|outcome| (outcome.store.clone(), outcome.path.clone()))
         .collect();
     report.unscheduled_stores = unscheduled_outcomes(prior, current, reason)
@@ -1046,19 +1047,17 @@ fn maintain_locked(
     // One reading of the cursor decides both the eviction and the scan's resumption, so the two cannot disagree.
     let existing_cursor = state::read_maintain_cursor(&cursor_path)
         .filter(|cursor| cursor.roots == settings.roots && cursor.mode == cursor_mode);
-    let (pending_stores, evicted_counted_store) = if cursor_mode == MaintainCursorMode::Reclaim {
+    let pending_stores = if cursor_mode == MaintainCursorMode::Reclaim {
         run_pending_evictions(
             settings,
             context,
             &tracker,
             &evictions_path,
-            existing_cursor
-                .as_ref()
-                .map(|cursor| (cursor_path.as_path(), cursor)),
+            existing_cursor.as_ref(),
             &mut observation,
         )?
     } else {
-        (None, false)
+        None
     };
     let stopped_before_scan = tracker.stop_cause().is_some();
     // A pending eviction changed the free space, so the reading after maintenance starts from a sample taken after it.
@@ -1088,10 +1087,9 @@ fn maintain_locked(
     let prior_had_errors = existing_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.had_errors);
-    let prior_invalidated = evicted_counted_store
-        || existing_cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.measurement_invalidated);
+    let prior_invalidated = existing_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.measurement_invalidated);
     let prior_dedup = existing_cursor
         .as_ref()
         .map(|cursor| dedup_from_cursor(&cursor.dedup));
@@ -1599,7 +1597,26 @@ fn maintain_locked(
             idle_seconds,
             now: context.now,
         };
-        let stores_plan = stores::plan_stores(&scan, &inputs);
+        let mut stores_plan = stores::plan_stores(&scan, &inputs);
+        // An observation's pass that counted a cache holds its eviction here too, and the cache's record waits for a
+        // later run. The run's own pass ended with this slice, so it holds nothing.
+        let mut held: Vec<&Store> = Vec::new();
+        for entry in &mut stores_plan.entries {
+            if !matches!(entry.decision, stores::Decision::Evict { .. }) {
+                continue;
+            }
+            let Some(reason) = hold_reason(None, &mut observation, entry) else {
+                continue;
+            };
+            held.extend(scan.stores.iter().filter(|store| {
+                store.id == entry.id
+                    && entry.path.as_ref().map(NativePath::as_path) == Some(store.path.as_path())
+            }));
+            entry.decision = stores::Decision::Keep { reason };
+        }
+        if !held.is_empty() {
+            record_pending_evictions(&evictions_path, &held, &budgets, context.now)?;
+        }
         let docker = &context.programs.docker;
         report.stores = Some(
             stores::apply_gated(
@@ -1713,12 +1730,12 @@ fn run_pending_evictions(
     context: &Context<'_>,
     tracker: &Arc<BudgetTracker>,
     path: &Path,
-    pass: Option<(&Path, &MaintainCursor)>,
+    pass: Option<&MaintainCursor>,
     observation: &mut ObservationGuard,
-) -> Result<(Option<StoresReport>, bool), String> {
+) -> Result<Option<StoresReport>, String> {
     let pending = state::read_pending_evictions(path)?;
     if pending.is_empty() {
-        return Ok((None, false));
+        return Ok(None);
     }
     let budgets = budgets_of(settings);
     let engine = Err("a pending eviction reads no container engine".to_owned());
@@ -1732,15 +1749,10 @@ fn run_pending_evictions(
     };
     let mut plan = stores::plan_pending(&pending, context.environment, &inputs);
     let docker = &context.programs.docker;
-    // Each pass that a removal could leave stale: the run's own, and the observation's, which a reading that fails
-    // leaves to the guard before each removal.
-    let own_pass = pass.map(|(_, cursor)| Pass::of(cursor.clone()));
-    let observed_pass = state::read_maintain_cursor(
-        &context
-            .directories
-            .maintain_cursor(MaintainCursorMode::Observe),
-    )
-    .map(Pass::of);
+    // A pass that carries the stale mark already loses nothing more to a removal, so it holds no eviction.
+    let own_pass = pass
+        .filter(|cursor| !cursor.measurement_invalidated)
+        .map(|cursor| Pass::of(cursor.clone()));
     let mut waiting: Vec<PendingEviction> = Vec::new();
     // The record's size only scheduled the eviction. The cache's size now decides it and states what it freed, since
     // Go may have trimmed the cache, or the owner may have changed its budget, since.
@@ -1748,7 +1760,8 @@ fn run_pending_evictions(
     let mut stopped: Vec<(usize, stores::StoreOutcome)> = Vec::new();
     let mut planned = Vec::new();
     for (position, mut entry) in std::mem::take(&mut plan.entries).into_iter().enumerate() {
-        if let Some(reason) = counted_by_a_pass(&entry, [own_pass.as_ref(), observed_pass.as_ref()])
+        if matches!(entry.decision, stores::Decision::Evict { .. })
+            && let Some(reason) = hold_reason(own_pass.as_ref(), observation, &entry)
         {
             waiting.push(pending[position].clone());
             stopped.push((position, waiting_outcome(entry, reason)));
@@ -1795,27 +1808,10 @@ fn run_pending_evictions(
     plan.entries = planned;
     let mut journal =
         Journal::open(&context.directories.journal()).map_err(|err| err.to_string())?;
-    // A removal from a cache that a pass in progress counted leaves the pass's total stale. Before its first removal,
-    // the run saves the mark and syncs its directory, so a power loss cannot keep a removal without the mark. The sync
-    // also covers a mark that an earlier run saved without one. An eviction that reaches no removal saves no mark. The
-    // run's own pass and the observation's pass each take the mark where they counted the cache.
-    let mut marked = false;
-    let own = pass.map(|(cursor_path, cursor)| (cursor_path, cursor, Pass::of(cursor.clone())));
+    // No pass that counted a cache reaches its removal, since each such eviction waits. The guard still syncs the
+    // state directory before the first removal, so a mark that an earlier run saved survives any power loss that keeps
+    // the removal.
     let mut before_removal = |entry: &stores::Entry| -> Result<(), String> {
-        if let Some((cursor_path, cursor, judged)) = &own
-            && !marked
-            && counted_entry(judged, entry)?
-        {
-            if !cursor.measurement_invalidated {
-                let stale = MaintainCursor {
-                    measurement_invalidated: true,
-                    ..(*cursor).clone()
-                };
-                state::write_maintain_cursor(cursor_path, &stale)?;
-            }
-            state::sync_parent(cursor_path)?;
-            marked = true;
-        }
         observation.before_removal(&|judged| counted_entry(judged, entry))
     };
     let mut report = stores::apply_gated(
@@ -1832,29 +1828,36 @@ fn run_pending_evictions(
     for (position, outcome) in stopped {
         report.stores.insert(position, outcome);
     }
-    state::write_pending_evictions(path, &waiting)?;
-    Ok((Some(report), marked))
+    // A run in which every eviction waits leaves the record as it found it, and writes nothing.
+    if waiting != pending {
+        state::write_pending_evictions(path, &waiting)?;
+    }
+    Ok(Some(report))
 }
 
-/// Why the eviction of `entry` waits, where one of `passes` counted its cache, or none. A failure to judge a pass also
-/// holds the eviction, since the removal could otherwise leave that pass stale.
-fn counted_by_a_pass(entry: &stores::Entry, passes: [Option<&Pass>; 2]) -> Option<String> {
-    for pass in passes.into_iter().flatten() {
-        match counted_entry(pass, entry) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Some(
-                    "a pass in progress counted the cache, so the eviction waits until that pass ends".to_owned(),
-                );
-            }
-            Err(err) => {
-                return Some(format!(
-                    "the eviction waits, since Suds could not judge a pass: {err}"
-                ));
-            }
-        }
+/// Why the eviction of `entry` waits, or none. It waits where the run's own pass `own`, which carries no stale mark, or
+/// the observation's unmarked pass counted its cache: the removal would leave that pass's total stale, and a stale pass never
+/// ends in a complete reading, so a held level could never fall. A failure to judge a pass holds the eviction too.
+fn hold_reason(
+    own: Option<&Pass>,
+    observation: &mut ObservationGuard,
+    entry: &stores::Entry,
+) -> Option<String> {
+    let own_counted = own.map_or(Ok(false), |pass| counted_entry(pass, entry));
+    let counted = match own_counted {
+        Ok(false) => observation.counts(&|pass| counted_entry(pass, entry)),
+        other => other,
+    };
+    match counted {
+        Ok(false) => None,
+        Ok(true) => Some(
+            "a pass in progress counted the cache, so the eviction waits until that pass ends"
+                .to_owned(),
+        ),
+        Err(err) => Some(format!(
+            "the eviction waits, since Suds could not judge a pass in progress: {err}"
+        )),
     }
-    None
 }
 
 /// The outcome of `entry`, whose eviction waits for `reason` and removes nothing in this run.
